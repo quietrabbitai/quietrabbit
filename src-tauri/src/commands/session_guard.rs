@@ -161,7 +161,8 @@ mod tests {
         let ipc = std::fs::read_to_string(src_dir().join("ipc.rs")).unwrap();
         let start = ipc.find("collect_commands![").unwrap();
         let end = start + ipc[start..].find("])").unwrap();
-        let re = regex::Regex::new(r"commands::(\w+)::(\w+),").unwrap();
+        // A generic command is registered with its runtime (`name::<tauri::Wry>`).
+        let re = regex::Regex::new(r"commands::(\w+)::(\w+)(?:::<[\w:]+>)?,").unwrap();
         re.captures_iter(&ipc[start..end])
             .map(|c| (c[1].to_owned(), c[2].to_owned()))
             .collect()
@@ -187,6 +188,10 @@ mod tests {
             commands.len() > 150,
             "ipc.rs parse found only {}",
             commands.len()
+        );
+        assert!(
+            commands.contains(&("ingest".to_owned(), "store_ingested_document".to_owned())),
+            "a command registered with its runtime is scanned too"
         );
         let mut unchecked = Vec::new();
         let mut listed_and_checked = Vec::new();
@@ -563,6 +568,8 @@ mod tests {
             ("commands/consent.rs", 1),
             ("commands/execution.rs", 3),
             ("commands/messages.rs", 2),
+            // items.id=908: the disclosure logger of a new draft version.
+            ("conductor/fact_check_apply.rs", 1),
             ("conductor/scheduled_sweep.rs", 1),
         ];
         let found: Vec<(String, usize)> = production_files()

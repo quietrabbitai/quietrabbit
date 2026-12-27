@@ -30,12 +30,15 @@
 // -- Jason, 2026-09-24: consistent with every other view here using the
 // local filter, not the app-wide one.
 
+import { isDamagedFileText } from '../lib/commandError'
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { commands, type ChatInfo, type PersonaInfo } from '../bindings'
 import { LibraryPane } from '../library/LibraryPane'
 import { latestReads } from '../lib/reads'
+import { ChatSearch } from './ChatSearch'
+import { openAtMessage } from '../chat/openAtMessage'
 import { MyFactsView } from './MyFactsView'
 import { SharedLogView } from './SharedLogView'
 import { PersonaPillRow } from './persona/PersonaPillRow'
@@ -228,7 +231,10 @@ export function HistoryScreen({
             <ChatHistoryAction
               key={libraryFilter}
               personaId={libraryFilter}
-              onResumeChat={(chat) => onOpenPersonaChat(libraryFilter, chat)}
+              onResumeChat={(chat, messageId) => {
+                openAtMessage.request(chat.context_key, messageId)
+                onOpenPersonaChat(libraryFilter, chat)
+              }}
             />
           ))}
         {view === 'shared' &&
@@ -264,11 +270,15 @@ function ChatHistoryAction({
   onResumeChat,
 }: {
   personaId: string
-  onResumeChat: (chat: ChatInfo) => void
+  /** Opens a chat, at a message when one is named (a search result). */
+  onResumeChat: (chat: ChatInfo, messageId: string | null) => void
 }) {
   const { t } = useTranslation()
   const [chats, setChats] = useState<ChatInfo[]>([])
   const [error, setError] = useState<string | null>(null)
+  const [query, setQuery] = useState('')
+  const searching = query.trim() !== ''
+  const [footer, setFooter] = useState<HTMLDivElement | null>(null)
 
   // Handoff 4 task 16 (FE-4): a refetch on chat activity can overtake an
   // earlier one; only the newest list is shown.
@@ -322,20 +332,31 @@ function ChatHistoryAction({
 
   return (
     <div className="history-screen__chat-history">
-      {error && (
+      <ChatSearch
+        personaId={personaId}
+        query={query}
+        onQueryChange={setQuery}
+        onOpen={onResumeChat}
+        fileDamaged={isDamagedFileText(error)}
+        footer={footer}
+      />
+      {isDamagedFileText(error) && (
+        <p className="history-screen__empty">{t('screenErrors.hiddenWhileDamaged')}</p>
+      )}
+      {error && !isDamagedFileText(error) && (
         <p role="alert">{t('navShell.chatHistoryList.loadError', { message: sharedErrorText(t, error) })}</p>
       )}
-      {chats.length === 0 && !error && (
+      {!searching && chats.length === 0 && !error && (
         <p className="history-screen__empty">{t('navShell.chatHistoryList.empty')}</p>
       )}
-      {chats.length > 0 && (
+      {!searching && chats.length > 0 && (
         <ul className="chat-history-list__items">
           {chats.map((chat) => (
             <li key={chat.id}>
               <button
                 type="button"
                 className="chat-history-list__item"
-                onClick={() => onResumeChat(chat)}
+                onClick={() => onResumeChat(chat, null)}
               >
                 <span className="chat-history-list__item-title">
                   {chat.title ?? t('navShell.chatHistoryList.untitled')}
@@ -348,6 +369,7 @@ function ChatHistoryAction({
           ))}
         </ul>
       )}
+      <div ref={setFooter} className="history-screen__chat-foot" />
     </div>
   )
 }

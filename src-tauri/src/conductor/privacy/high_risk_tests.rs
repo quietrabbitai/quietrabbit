@@ -756,6 +756,23 @@ fn a_megabyte_of_hostile_text_is_read_quickly() {
         ("pins with no space", fill("pin=")),
         ("keys with no space", fill("sk-")),
         ("one long value", format!("password: {}", fill("a"))),
+        (
+            "key blocks with no end",
+            fill(concat!("-----BEGIN ", "PRIVATE KEY----- ")),
+        ),
+        ("key names in one word", fill("api_key=abcdefgh1234:")),
+        ("values around", fill("12345.")),
+        (
+            "phrases",
+            fill("password: ant bee cat dog eel fox gnu hen "),
+        ),
+        ("open quotes", fill("password: \"ab ")),
+        ("pin groups", fill("pin: 48 21 ")),
+        ("pin words", fill("pin is one two ")),
+        ("card groups, wide spaces", fill("4111\u{3000}")),
+        ("wide pin groups", fill("pin: 48\u{2009}21\u{3000}")),
+        ("wide spaces", format!("pin{}1", fill("\u{3000}"))),
+        ("password and a wide space", fill("password\u{a0}")),
     ];
     for (name, text) in cases {
         let start = std::time::Instant::now();
@@ -763,5 +780,587 @@ fn a_megabyte_of_hostile_text_is_read_quickly() {
         let took = start.elapsed();
         println!("{name}: {} bytes in {took:?}, {found:?}", text.len());
         assert!(took.as_secs() < 30, "{name}: {took:?}");
+        let start = std::time::Instant::now();
+        let hits = locate(&text);
+        let took = start.elapsed();
+        println!("{name}: {} positions in {took:?}", hits.len());
+        assert!(took.as_secs() < 30, "{name}: {took:?}");
+    }
+}
+
+#[test]
+fn a_saved_fact_is_held_by_its_content_or_its_mark() {
+    let card = "4111 1111 1111 1111";
+    assert_eq!(
+        held("card", card, None).unwrap().kind,
+        Some(Kind::CardNumber)
+    );
+    assert_eq!(held("card", card, Some(0)), None);
+    assert_eq!(held("colour", "green", None), None);
+    assert_eq!(
+        held("colour", "green", Some(1)),
+        Some(Held {
+            kind: None,
+            releasable: true
+        })
+    );
+    let phrase = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    for mark in [None, Some(0), Some(1)] {
+        let h = held("recovery phrase", phrase, mark).unwrap();
+        assert_eq!(h.kind, Some(Kind::RecoveryPhrase));
+        assert!(!h.releasable);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1087 part one: the positions, for the reviews of outgoing text
+// ---------------------------------------------------------------------------
+
+/// `text` with every hit taken out.
+fn without_hits(text: &str) -> String {
+    let mut ranges: Vec<(usize, usize)> = locate(text).iter().map(|h| (h.start, h.end)).collect();
+    ranges.sort_unstable();
+    let mut out = String::new();
+    let mut at = 0;
+    for (start, end) in ranges {
+        if start >= at {
+            out.push_str(&text[at..start]);
+        }
+        at = at.max(end);
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn assert_same_verdict(text: &str) {
+    let found = check_document(text);
+    let hits = locate(text);
+    for kind in Kind::ALL {
+        let n = hits.iter().filter(|h| h.kind == kind).count() as u32;
+        assert_eq!(n, found.count(kind), "{}: {text:?}", kind.id());
+    }
+    for h in &hits {
+        assert!(
+            h.start < h.end && text.get(h.start..h.end).is_some(),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn positions_and_counts_agree_on_every_fixture() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for kind in Kind::ALL {
+        for sentence in positives(kind, &mut rng) {
+            assert_same_verdict(&sentence);
+            let text = letter(&mut rng, Some(&sentence));
+            assert_same_verdict(&text);
+            assert!(
+                locate(&text).iter().any(|h| h.kind == kind),
+                "{}: {sentence:?}",
+                kind.id()
+            );
+        }
+    }
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    for _ in 0..1000 {
+        let text = letter(&mut rng, None);
+        assert!(locate(&text).is_empty(), "{text}");
+    }
+    let mut rng = Rng(5);
+    for _ in 0..10_000 {
+        let n = 9 + rng.next(11) as usize;
+        assert_same_verdict(&format!("ref {}", rng.digits(n)));
+    }
+}
+
+#[test]
+fn taking_the_hits_out_takes_the_whole_detail() {
+    let cases = [
+        (
+            "Please process payment for order #______ using test card number 4111 1111 1111 1111.",
+            "Please process payment for order #______ using test card number .",
+        ),
+        (
+            "My card number is 4111-1111-1111-1111, ok",
+            "My card number is , ok",
+        ),
+        ("IBAN GB82 WEST 1234 5698 7654 32 please", "IBAN  please"),
+        (
+            "My passport number is 123456789.",
+            "My passport number is .",
+        ),
+        ("1234 56789 is my passport number", " is my passport number"),
+        (
+            "My passport number is 12345.67890 now",
+            "My passport number is  now",
+        ),
+        ("password: Rm4!vexed9! and more", "password:  and more"),
+        ("The PIN is 4821 today", "The PIN is  today"),
+        ("CVV 123 thanks", "CVV  thanks"),
+        ("SSN 123-45-6789.", "SSN ."),
+    ];
+    for (text, want) in cases {
+        assert_eq!(without_hits(text), want, "{text:?}");
+    }
+
+    let key = format!("sk-{}", "a1".repeat(160));
+    assert_eq!(
+        without_hits(&format!("api key: {key} end")),
+        "api key:  end"
+    );
+
+    let block = concat!(
+        "see -----BEGIN ",
+        "RSA PRIVATE KEY-----\nMIIE0001\nabcd1234\n\
+                 -----END RSA PRIVATE KEY-----\nbye"
+    );
+    assert_eq!(without_hits(block), "see \nbye");
+    let unclosed = concat!("-----BEGIN ", "PRIVATE KEY-----\nMIIE0001\nabcd1234");
+    assert_eq!(without_hits(unclosed), "");
+
+    let mut rng = Rng(21);
+    let words = phrase(&mut rng, 16);
+    // "keep" and "this" are list words, so words that are not stand in front.
+    assert_eq!(without_hits(&format!("Zq vv: {words}.")), "Zq vv: .");
+}
+
+#[test]
+fn a_hit_shows_no_text_and_no_position() {
+    let hits = locate("card 4111 1111 1111 1111");
+    assert_eq!(format!("{hits:?}"), "[Hit { kind: CardNumber, .. }]");
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1087 round two (b): a password or PIN of several words is one value
+// ---------------------------------------------------------------------------
+
+/// (sentence, the sentence with the whole value taken out)
+const SEVERAL_WORDS: [(&str, &str); 24] = [
+    (
+        "my password is correct horse battery staple",
+        "my password is ",
+    ),
+    (
+        "My passphrase is correct horse battery staple.",
+        "My passphrase is .",
+    ),
+    ("Password: blue monkey river table", "Password: "),
+    ("Password: Blue Monkey River", "Password: "),
+    (
+        "the passcode is purple elephant dancing",
+        "the passcode is ",
+    ),
+    ("password is sunflower meadow 42", "password is "),
+    ("pwd = maple syrup waffle", "pwd = "),
+    (
+        "The password is \"the quick brown fox\" ok",
+        "The password is \"\" ok",
+    ),
+    ("password: 'open the pod bay doors'", "password: ''"),
+    (
+        "Password is \u{201c}to be or not to be\u{201d}.",
+        "Password is \u{201c}\u{201d}.",
+    ),
+    ("password: `horse on the hill`", "password: ``"),
+    (
+        "My password is correct horse battery staple, thanks",
+        "My password is , thanks",
+    ),
+    (
+        "password is blue monkey river and the door is open",
+        "password is  and the door is open",
+    ),
+    (
+        "password is blue monkey river! Keep it safe.",
+        "password is ! Keep it safe.",
+    ),
+    (
+        "Password: blue monkey river\nUsername: sam",
+        "Password: \nUsername: sam",
+    ),
+    (
+        "Password: blue monkey river Username: sam",
+        "Password:  Username: sam",
+    ),
+    (
+        "password is sunflower Please change it",
+        "password is  Please change it",
+    ),
+    // The stated maximum is eight words.
+    (
+        "password: ant bee cat dog eel fox gnu hen ibis jay",
+        "password:  ibis jay",
+    ),
+    ("my PIN is 1234 5678 ok", "my PIN is  ok"),
+    ("PIN: 48 21", "PIN: "),
+    ("PIN: 4 8 2 1.", "PIN: ."),
+    ("my pin is four eight two one", "my pin is "),
+    (
+        "The PIN is Four Eight Two One, thanks",
+        "The PIN is , thanks",
+    ),
+    ("PIN code: 4821", "PIN code: "),
+];
+
+/// Ordinary sentences about passwords and PINs: nothing is found.
+const ORDINARY_ABOUT_SECRETS: [&str; 26] = [
+    "The password is on the back of the router.",
+    "the password is in the top drawer of my desk",
+    "Your password is not the same as your PIN.",
+    "The password is case sensitive and must be long.",
+    "The password is incorrect, please try again.",
+    "The password was changed last tuesday morning.",
+    "My password is still the same as before.",
+    "The password is wrong every single time.",
+    "The password is too short to be accepted.",
+    "The passphrase is required for new staff members.",
+    "A password is needed here before you can continue.",
+    "The password was reset by the help desk yesterday.",
+    "The password is safe with me.",
+    "The password is strong enough for this site.",
+    "Please never share your password with anyone at all.",
+    "I forgot my password again and had to ring them.",
+    "The PIN is on the back of the card.",
+    "The PIN is four to six digits long.",
+    "Your PIN is one of the things we never ask for.",
+    "The PIN was sent in two parts.",
+    "PIN code: 560 001",
+    "Pin the notice to board 4 8 by the lift.",
+    "The pin is 10-12 mm wide.",
+    "Pin 2 3 and 4 to the wall.",
+    "Passwords are stored in the cabinet upstairs.",
+    "We will review password handling this quarter.",
+];
+
+#[test]
+fn a_value_of_several_words_is_taken_whole() {
+    let mut rng = Rng(77);
+    for (text, want) in SEVERAL_WORDS {
+        assert_eq!(without_hits(text), want, "{text:?}");
+        assert_same_verdict(text);
+        let found = check_document(text);
+        assert_eq!(
+            found.count(Kind::Password) + found.count(Kind::Pin),
+            1,
+            "{text:?}"
+        );
+        let planted = letter(&mut rng, Some(text));
+        assert!(!check_document(&planted).is_empty(), "{planted}");
+    }
+}
+
+#[test]
+fn ordinary_sentences_about_passwords_raise_nothing() {
+    let mut rng = Rng(78);
+    for sentence in ORDINARY_ABOUT_SECRETS {
+        for text in [sentence.to_owned(), letter(&mut rng, Some(sentence))] {
+            assert!(check_document(&text).is_empty(), "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn many_repeated_details_are_found_quickly() {
+    const MB: usize = 1 << 20;
+    let mut rng = Rng(91);
+    let mut many = String::new();
+    while many.len() < MB {
+        many.push_str(&format!("password: Kj{} then ", rng.digits(9)));
+    }
+    let cases = [
+        ("many values", many),
+        ("one value", "PIN: 4821 and 4821 ".repeat(MB / 19)),
+        ("near misses", format!("PIN: 1111 {}", "1".repeat(MB))),
+    ];
+    for (name, text) in cases {
+        let start = std::time::Instant::now();
+        let hits = locate_all(&text);
+        let took = start.elapsed();
+        println!("{name}: {} positions in {took:?}", hits.len());
+        assert!(took.as_secs() < 30, "{name}: {took:?}");
+    }
+}
+
+#[test]
+fn a_place_the_scan_judged_gets_no_second_detail() {
+    for text in [
+        "My PIN is 4821 and the CVV is 4821.",
+        "My PIN is 4111. Card 4111 1111 1111 1111.",
+    ] {
+        let hits = locate_all(text);
+        assert_eq!(hits.len(), 2, "{text:?}: {hits:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1087: a number written with unusual spaces
+// ---------------------------------------------------------------------------
+
+/// The characters that end a line (UAX 14, BK and NL). '\r' goes with '\n'.
+const LINE_BREAKS: [char; 6] = ['\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'];
+
+/// Every other white space character there is.
+fn inline_spaces() -> Vec<char> {
+    let all: Vec<char> = (0..=0x10_FFFF)
+        .filter_map(char::from_u32)
+        .filter(|c| c.is_whitespace() && !LINE_BREAKS.contains(c))
+        .collect();
+    assert_eq!(all.len(), 19, "{all:?}");
+    all
+}
+
+/// (kind, sentence with "_" between the groups of the value, what taking the value
+/// out leaves)
+const GROUPED: [(Kind, &str, &str); 14] = [
+    (Kind::CardNumber, "card 4111_1111_1111_1111 ok", "card  ok"),
+    (
+        Kind::Iban,
+        "IBAN GB82_WEST_1234_5698_7654_32 ok",
+        "IBAN  ok",
+    ),
+    (
+        Kind::NationalIdentityNumber,
+        "my social security number is 123_45_6789 ok",
+        "my social security number is  ok",
+    ),
+    // No naming words: the number's own shape is what finds it.
+    (
+        Kind::NationalIdentityNumber,
+        "ref 123_45_6789 ok",
+        "ref  ok",
+    ),
+    (
+        Kind::NationalIdentityNumber,
+        "ref AB_12_34_56_C ok",
+        "ref  ok",
+    ),
+    (
+        Kind::BankAccount,
+        "My bank account number is 1234_5678_90 ok",
+        "My bank account number is  ok",
+    ),
+    (
+        Kind::BankAccount,
+        "Bank routing and account number 021_000_021 ok",
+        "Bank routing and account number  ok",
+    ),
+    (
+        Kind::Passport,
+        "My passport number is 123_456_789 ok",
+        "My passport number is  ok",
+    ),
+    (
+        Kind::Passport,
+        "1234_56789 is my passport number",
+        " is my passport number",
+    ),
+    (
+        Kind::DriversLicence,
+        "My driving licence number is 123_456_789 ok",
+        "My driving licence number is  ok",
+    ),
+    (
+        Kind::NationalId,
+        "My national ID number is 123_456_789 ok",
+        "My national ID number is  ok",
+    ),
+    (
+        Kind::VisaNumber,
+        "My visa number is 1234_5678_9012 ok",
+        "My visa number is  ok",
+    ),
+    (Kind::Pin, "my PIN is 1234_5678 ok", "my PIN is  ok"),
+    (Kind::Pin, "PIN: 4_8_2_1.", "PIN: ."),
+];
+
+/// `template` with its "_" filled from `seps` in turn.
+fn spaced(template: &str, seps: &[char]) -> String {
+    let mut parts = template.split('_');
+    let mut out = parts.next().unwrap().to_owned();
+    for (i, part) in parts.enumerate() {
+        out.push(seps[i % seps.len()]);
+        out.push_str(part);
+    }
+    out
+}
+
+/// What is wrong with what the scan makes of `text`, if anything.
+fn wrong(kind: Kind, text: &str, want: &str) -> Option<String> {
+    assert_same_verdict(text);
+    let got = without_hits(text);
+    let count = check_document(text).count(kind);
+    (count != 1 || got != want).then(|| format!("{} {count}x {text:?} left {got:?}", kind.id()))
+}
+
+#[test]
+fn every_space_counts_like_a_plain_one_between_groups() {
+    let mut missed = Vec::new();
+    for sp in inline_spaces() {
+        for (kind, template, want) in GROUPED {
+            // A tab or '\r' ends a PIN's line: the next cell of a table is not the PIN.
+            if kind == Kind::Pin && matches!(sp, '\t' | '\r') {
+                continue;
+            }
+            missed.extend(wrong(kind, &spaced(template, &[sp]), want));
+        }
+    }
+    assert!(missed.is_empty(), "{}: {missed:#?}", missed.len());
+}
+
+#[test]
+fn one_number_may_mix_two_kinds_of_space() {
+    let mut missed = Vec::new();
+    for seps in [['\u{2009}', ' '], [' ', '\u{3000}'], ['\u{a0}', '\u{2007}']] {
+        for (kind, template, want) in GROUPED {
+            missed.extend(wrong(kind, &spaced(template, &seps), want));
+        }
+    }
+    assert!(missed.is_empty(), "{}: {missed:#?}", missed.len());
+}
+
+#[test]
+fn spoken_pin_digits_may_stand_unusual_spaces_apart() {
+    let text = "my pin is four\u{2009}eight\u{3000}two\u{a0}one, ok";
+    assert_eq!(without_hits(text), "my pin is , ok");
+}
+
+#[test]
+fn a_value_twice_with_different_spaces_is_one_detail_in_two_places() {
+    let mut missed = Vec::new();
+    for (kind, template, _) in GROUPED {
+        let (one, two) = (spaced(template, &[' ']), spaced(template, &['\u{3000}']));
+        // The second place has no naming words: the value alone.
+        let value = |text: &str| {
+            let h = locate(text)[0];
+            text[h.start..h.end].to_owned()
+        };
+        let bare = value(&two);
+        let text = format!("{one}, again {bare} end");
+        let hits = locate_all(&text);
+        let keys: Vec<String> = hits
+            .iter()
+            .map(|h| same_detail_key(h.kind, &text[h.start..h.end]))
+            .collect();
+        let both = hits.len() == 2
+            && hits.iter().all(|h| h.kind == kind)
+            && keys[0] == keys[1]
+            && hits.iter().any(|h| text[h.start..h.end] == bare);
+        if !both {
+            missed.push(format!("{text:?}: {hits:?} {keys:?}"));
+        }
+    }
+    assert!(missed.is_empty(), "{}: {missed:#?}", missed.len());
+}
+
+#[test]
+fn a_line_break_of_any_sort_is_allowed_once() {
+    let mut wrong_ones = Vec::new();
+    for br in LINE_BREAKS {
+        for (kind, template, want) in GROUPED {
+            // A PIN stays on its line.
+            if kind == Kind::Pin {
+                let text = spaced(template, &[br]);
+                if without_hits(&text).contains("5678") != template.contains("5678") {
+                    wrong_ones.push(format!("pin over {text:?}"));
+                }
+                continue;
+            }
+            // One break, the rest plain spaces. A US number wants both alike.
+            if !template.contains("123_45_") {
+                let text = spaced(template, &[br, ' ', ' ', ' ', ' ']);
+                wrong_ones.extend(wrong(kind, &text, want));
+            }
+        }
+        let ssn = format!("ref 123{br}45{br}6789 ok");
+        wrong_ones.extend(wrong(Kind::NationalIdentityNumber, &ssn, "ref  ok"));
+        // The limit is per gap between two groups.
+        for second in LINE_BREAKS {
+            let card = format!("card 4111{br}{second}1111 1111 1111 ok");
+            if !locate(&card).is_empty() {
+                wrong_ones.push(format!("two breaks joined: {card:?}"));
+            }
+        }
+        // A break and a space are not alike.
+        let mixed = format!("ref 123{br}45 6789 ok");
+        if !locate(&mixed).is_empty() {
+            wrong_ones.push(format!("unlike separators: {mixed:?}"));
+        }
+    }
+    assert!(
+        wrong_ones.is_empty(),
+        "{}: {wrong_ones:#?}",
+        wrong_ones.len()
+    );
+}
+
+#[test]
+fn a_password_straight_after_its_word_is_taken_out_across_any_space() {
+    for sp in inline_spaces() {
+        let text = format!("password{sp}Rm4!vexed9 ok");
+        assert_eq!(without_hits(&text), format!("password{sp} ok"), "{text:?}");
+    }
+    // On the next line it is not the value, and no empty place is reported.
+    for br in LINE_BREAKS {
+        let text = format!("password{br}Rm4!vexed9 ok");
+        assert!(locate(&text).is_empty(), "{text:?}");
+    }
+}
+
+#[test]
+fn what_is_not_white_space_still_parts_a_number() {
+    for c in ['\u{180e}', '\u{200b}', '\u{2060}', '\u{feff}'] {
+        let text = format!("card 4111{c}1111{c}1111{c}1111");
+        assert!(locate(&text).is_empty(), "{text:?}");
+    }
+}
+
+#[test]
+fn wide_spaces_anywhere_cut_no_character() {
+    let mut all = inline_spaces();
+    all.extend(LINE_BREAKS);
+    for &c in &all {
+        for n in [1, 2, 6, 7, 40] {
+            let pad = c.to_string().repeat(n);
+            for (_, template, _) in GROUPED {
+                let inner = spaced(&template.replace('_', &format!("_{pad}")), &[c]);
+                for text in [
+                    format!("{pad}{inner}"),
+                    format!("{inner}{pad}"),
+                    inner.clone(),
+                    format!("{pad}{}{pad}", inner.replace(' ', &pad)),
+                ] {
+                    assert_same_verdict(&text);
+                    locate_all(&text);
+                }
+            }
+        }
+    }
+    let mut rng = Rng(1087);
+    let bits = [
+        "4111", "1111", "123", "45", "6789", "GB82", "WEST", "PIN", "is", ":", "passport",
+        "number", "password", "account", "bank", "four", "-", ".", "\"", "é", "€",
+    ];
+    for _ in 0..20_000 {
+        let text: String = (0..2 + rng.next(30))
+            .map(|_| {
+                let c = all[rng.next(all.len() as u64) as usize];
+                format!("{}{c}", rng.pick(&bits))
+            })
+            .collect();
+        assert_same_verdict(&text);
+        locate_all(&text);
+    }
+}
+
+#[test]
+fn a_saved_fact_with_unusual_spaces_is_held() {
+    for sp in ['\u{2009}', '\u{3000}'] {
+        let card = spaced("4111_1111_1111_1111", &[sp]);
+        assert_eq!(
+            held("colour", &card, None).unwrap().kind,
+            Some(Kind::CardNumber),
+            "{card:?}"
+        );
     }
 }

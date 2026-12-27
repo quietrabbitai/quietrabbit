@@ -17,7 +17,7 @@ function decision(kind: ElementDecision['decision']): ElementDecision {
     user_modified_text: null,
     category: 'private_person',
     fact_key: null,
-    save_for_persona: false,
+    remember: 'no',
   }
 }
 

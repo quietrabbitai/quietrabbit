@@ -104,89 +104,92 @@ export function StrategyChooser({ personaId, contextKey, focusId, autoLocal = fa
       <h2 className="run-plan__title" id={`run-plan-title-${contextKey}`}>
         {t('plan.title')}
       </h2>
-      <p className="run-plan__lead">{t('plan.pick')}</p>
-      {state.changed && (
-        <output className="run-plan__note">{t('plan.error.plan_changed')}</output>
-      )}
-      {weak && <p className="run-plan__note">{weak}</p>}
-      <div className="run-plan__cards" role="radiogroup" aria-label={t('plan.title')}>
-        {cards.cards.map((c) => {
-          const chip = cardChip(c, facts)
-          const why = notChoosableLine(c, t)
-          const provider = providerLine(c, facts, t)
-          const note = costNote(c, t)
-          const selected = chosen === c.kind && c.choosable
-          return (
-            <label
-              key={c.kind}
-              className={`run-plan__card${selected ? ' run-plan__card--selected' : ''}${c.choosable ? '' : ' run-plan__card--unavailable'}`}
-            >
-              <span className="run-plan__card-head">
-                <input
-                  type="radio"
-                  name={`run-plan-${contextKey}`}
-                  className="run-plan__radio"
-                  checked={selected}
-                  disabled={!c.choosable || state.busy}
-                  onChange={() => change({ chosen: c.kind })}
-                />
-                <span className="run-plan__name">{cardName(c.kind, t)}</span>
-                <span className="run-plan__mode">{cardMode(c.kind, t)}</span>
-                {chip?.kind === 'local_model' && <span className="run-plan__chip">{t('plan.chip.local')}</span>}
-                {chip?.kind === 'level' && (
-                  <span
-                    className="run-plan__chip"
-                    style={{
-                      backgroundColor: privacyLevelColor(chip.level),
-                      color: privacyLevelGlyphColor(chip.level),
-                      boxShadow: privacyLevelRing(chip.level),
-                    }}
-                  >
-                    {privacyChipLabel(chip.level, t)}
-                  </span>
-                )}
-              </span>
-              {provider && <span className="run-plan__provider">{provider}</span>}
-              {cards.preselected === c.kind && <span className="run-plan__suggested">{t('plan.suggested')}</span>}
-              <dl className="run-plan__facts">
-                <dt>{t('plan.fact.cost')}</dt>
-                <dd>
-                  {costLine(c, t)}
-                  {note && <span className="run-plan__cost-note">{note}</span>}
-                </dd>
-                <dt>{t('plan.fact.time')}</dt>
-                <dd>{timeLine(c, t)}</dd>
-                <dt>{t('plan.fact.leaves')}</dt>
-                <dd>{leavesLine(c, t)}</dd>
-                <dt>{t('plan.fact.quality')}</dt>
-                <dd>{qualityLine(c, t)}</dd>
-              </dl>
-              {why && <span className="run-plan__why">{why}</span>}
-            </label>
-          )
-        })}
-      </div>
-      {card?.ceiling && (
-        <div className="run-plan__ceiling">
-          <p className="run-plan__ceiling-line">{ceilingLine(ceiling ?? card.ceiling.default, t)}</p>
-          <label className="run-plan__ceiling-label" htmlFor={`run-plan-ceiling-${contextKey}`}>
-            {t('plan.ceilingInput.label')}
-          </label>
-          <input
-            id={`run-plan-ceiling-${contextKey}`}
-            className="run-plan__ceiling-input"
-            inputMode="decimal"
-            value={ceilingText}
-            disabled={state.busy}
-            onChange={(e) => change({ ceilingText: e.target.value })}
-          />
-          {ceilingProblem(card, problem, t) && (
-            <p role="alert" className="run-plan__error">
-              {ceilingProblem(card, problem, t)}
-            </p>
-          )}
+      {/* items.id=1088: this part scrolls; the title and the buttons stay. */}
+      <div className="run-plan__body" role="group" aria-labelledby={`run-plan-title-${contextKey}`} tabIndex={0}>
+        <p className="run-plan__lead">{t('plan.pick')}</p>
+        {state.changed && (
+          <output className="run-plan__note">{t('plan.error.plan_changed')}</output>
+        )}
+        {weak && <p className="run-plan__note">{weak}</p>}
+        <div className="run-plan__cards" role="radiogroup" aria-label={t('plan.title')}>
+          {cards.cards.map((c) => {
+            const chip = cardChip(c, facts)
+            const why = notChoosableLine(c, t)
+            const provider = providerLine(c, facts, t)
+            const note = costNote(c, t)
+            const selected = chosen === c.kind && c.choosable
+            return (
+              <label
+                key={c.kind}
+                className={`run-plan__card${selected ? ' run-plan__card--selected' : ''}${c.choosable ? '' : ' run-plan__card--unavailable'}`}
+              >
+                <span className="run-plan__card-head">
+                  <input
+                    type="radio"
+                    name={`run-plan-${contextKey}`}
+                    className="run-plan__radio"
+                    checked={selected}
+                    disabled={!c.choosable || state.busy}
+                    onChange={() => change({ chosen: c.kind })}
+                  />
+                  <span className="run-plan__name">{cardName(c.kind, t)}</span>
+                  <span className="run-plan__mode">{cardMode(c.kind, t)}</span>
+                  {chip?.kind === 'local_model' && <span className="run-plan__chip">{t('plan.chip.local')}</span>}
+                  {chip?.kind === 'level' && (
+                    <span
+                      className="run-plan__chip"
+                      style={{
+                        backgroundColor: privacyLevelColor(chip.level),
+                        color: privacyLevelGlyphColor(chip.level),
+                        boxShadow: privacyLevelRing(chip.level),
+                      }}
+                    >
+                      {privacyChipLabel(chip.level, t)}
+                    </span>
+                  )}
+                </span>
+                {provider && <span className="run-plan__provider">{provider}</span>}
+                {cards.preselected === c.kind && <span className="run-plan__suggested">{t('plan.suggested')}</span>}
+                <dl className="run-plan__facts">
+                  <dt>{t('plan.fact.cost')}</dt>
+                  <dd>
+                    {costLine(c, t)}
+                    {note && <span className="run-plan__cost-note">{note}</span>}
+                  </dd>
+                  <dt>{t('plan.fact.time')}</dt>
+                  <dd>{timeLine(c, t)}</dd>
+                  <dt>{t('plan.fact.leaves')}</dt>
+                  <dd>{leavesLine(c, t)}</dd>
+                  <dt>{t('plan.fact.quality')}</dt>
+                  <dd>{qualityLine(c, t)}</dd>
+                </dl>
+                {why && <span className="run-plan__why">{why}</span>}
+              </label>
+            )
+          })}
         </div>
-      )}
+        {card?.ceiling && (
+          <div className="run-plan__ceiling">
+            <p className="run-plan__ceiling-line">{ceilingLine(ceiling ?? card.ceiling.default, t)}</p>
+            <label className="run-plan__ceiling-label" htmlFor={`run-plan-ceiling-${contextKey}`}>
+              {t('plan.ceilingInput.label')}
+            </label>
+            <input
+              id={`run-plan-ceiling-${contextKey}`}
+              className="run-plan__ceiling-input"
+              inputMode="decimal"
+              value={ceilingText}
+              disabled={state.busy}
+              onChange={(e) => change({ ceilingText: e.target.value })}
+            />
+            {ceilingProblem(card, problem, t) && (
+              <p role="alert" className="run-plan__error">
+                {ceilingProblem(card, problem, t)}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
       {state.error && (
         <p role="alert" className="run-plan__error">
           {planErrorText(state.error, t)}

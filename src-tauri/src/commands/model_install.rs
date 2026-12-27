@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::persistence::provider_store::{self, Provider};
-use crate::providers::ollama_client::OllamaClient;
+use crate::providers::ollama_client::{OllamaClient, PinCheck};
 use crate::providers::ollama_install;
 
 /// CancellationTokens for in-flight local-model pulls, keyed by task_id.
@@ -33,6 +33,8 @@ use crate::providers::ollama_install;
 #[derive(Default)]
 pub struct PullCancellationRegistry {
     tokens: std::collections::HashMap<String, CancellationToken>,
+    search_task: Option<String>,
+    image_task: Option<String>,
 }
 
 impl PullCancellationRegistry {
@@ -42,6 +44,20 @@ impl PullCancellationRegistry {
 
     fn remove(&mut self, task_id: &str) {
         self.tokens.remove(task_id);
+    }
+
+    /// The search model download that is running, if one is (items.id=1098).
+    pub(crate) fn search_download(&self) -> Option<String> {
+        self.search_task
+            .clone()
+            .filter(|id| self.tokens.contains_key(id))
+    }
+
+    /// The image reader download that is running, if one is (items.id=1090).
+    fn image_download(&self) -> Option<String> {
+        self.image_task
+            .clone()
+            .filter(|id| self.tokens.contains_key(id))
     }
 
     fn cancel(&mut self, task_id: &str) -> bool {
@@ -275,6 +291,166 @@ pub async fn delete_local_model(
         .map_err(|e| e.to_string())
 }
 
+/// items.id=1098: starts the download of the search model, or returns the one
+/// already running. Progress comes on "task-progress" as for a local model,
+/// and `cancel_local_model_install` stops it. Nothing else starts it.
+#[tauri::command]
+#[specta::specta]
+pub async fn download_chat_search_model(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    registry: tauri::State<'_, Mutex<PullCancellationRegistry>>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    crate::auth::session::require_session(&key_registry).await?;
+    let cancel_token = CancellationToken::new();
+    let task_id = {
+        let mut running = registry.lock().await;
+        if let Some(id) = running.search_download() {
+            return Ok(id);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        running.insert(id.clone(), cancel_token.clone());
+        running.search_task = Some(id.clone());
+        id
+    };
+
+    let task_id_spawned = task_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let client = app.state::<OllamaClient>();
+        if let Err(e) =
+            ollama_install::run_search_model_install(&app, &client, &task_id_spawned, cancel_token)
+                .await
+        {
+            log::warn!("commands::model_install: the search model download failed: {e}");
+        }
+        app.state::<Mutex<PullCancellationRegistry>>()
+            .lock()
+            .await
+            .remove(&task_id_spawned);
+    });
+
+    Ok(task_id)
+}
+
+/// items.id=1098: removes the search model from this computer, and with it
+/// the signed-in account's vectors. Another account's are removed by the
+/// indexer when that account is next unlocked.
+#[tauri::command]
+#[specta::specta]
+pub async fn remove_chat_search_model(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
+    client: tauri::State<'_, OllamaClient>,
+) -> Result<(), String> {
+    let user_id = crate::auth::session::require_session(&key_registry)
+        .await?
+        .user_id()
+        .to_owned();
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let key_hex = key_registry
+        .with_key(|k| crate::auth::registry::key_hex(&k.data_key))
+        .await
+        .ok_or_else(|| "not logged in".to_owned())?;
+    {
+        let _state_guard = ollama_install::MODEL_STATE_LOCK.lock().await;
+        client
+            .delete_model(crate::providers::curated_models::SEARCH_MODEL_TAG)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    // The model is gone. A database that cannot be cleared now is cleared by
+    // the indexer, so it does not fail the removal.
+    if crate::chat_search::indexer::remove_all_vectors(&pool, &user_id, &key_hex)
+        .await
+        .is_err()
+    {
+        log::warn!("commands::model_install: some search vectors could not be removed yet");
+    }
+    Ok(())
+}
+
+/// items.id=1090: where the image reader stands.
+#[derive(Debug, Clone, Serialize, Type, PartialEq, Eq)]
+pub struct ImageReaderStatus {
+    /// "installed" | "downloading" | "not_installed" | "unavailable" (the
+    /// local AI did not answer, or its copy is not the pinned one).
+    pub state: String,
+    /// The running download, for progress and cancel.
+    pub task_id: Option<String>,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn image_reader_model_status(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    registry: tauri::State<'_, Mutex<PullCancellationRegistry>>,
+    client: tauri::State<'_, OllamaClient>,
+) -> Result<ImageReaderStatus, String> {
+    crate::auth::session::require_session(&key_registry).await?;
+    let task_id = registry.lock().await.image_download();
+    let state = if task_id.is_some() {
+        "downloading"
+    } else {
+        match crate::providers::ollama_client::trusted_base_url() {
+            None => "unavailable",
+            Some(base) => match client
+                .check_pinned_digest(&base, crate::providers::curated_models::OCR_MODEL_TAG)
+                .await
+            {
+                PinCheck::Matches => "installed",
+                PinCheck::NotInstalled => "not_installed",
+                _ => "unavailable",
+            },
+        }
+    };
+    Ok(ImageReaderStatus {
+        state: state.to_owned(),
+        task_id,
+    })
+}
+
+/// items.id=1090: starts the download of the image reader, or returns the one
+/// already running. Progress comes on "task-progress" and
+/// `cancel_local_model_install` stops it. It has no providers row, so it is
+/// never offered or routed to as a chat model.
+#[tauri::command]
+#[specta::specta]
+pub async fn download_image_reader_model(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    registry: tauri::State<'_, Mutex<PullCancellationRegistry>>,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    crate::auth::session::require_session(&key_registry).await?;
+    let cancel_token = CancellationToken::new();
+    let task_id = {
+        let mut running = registry.lock().await;
+        if let Some(id) = running.image_download() {
+            return Ok(id);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        running.insert(id.clone(), cancel_token.clone());
+        running.image_task = Some(id.clone());
+        id
+    };
+
+    let task_id_spawned = task_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let client = app.state::<OllamaClient>();
+        if let Err(e) =
+            ollama_install::run_image_reader_install(&app, &client, &task_id_spawned, cancel_token)
+                .await
+        {
+            log::warn!("commands::model_install: the image reader download failed: {e}");
+        }
+        app.state::<Mutex<PullCancellationRegistry>>()
+            .lock()
+            .await
+            .remove(&task_id_spawned);
+    });
+
+    Ok(task_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +460,15 @@ mod tests {
         for tag in ["llama3.2:3b", "llama3.1:8b", "qwen2.5:7b"] {
             assert_eq!(ensure_curated_tag(&format!("ollama:{tag}"), tag), Ok(()));
         }
+    }
+
+    /// items.id=1090: the image reader is downloaded on its own. A providers
+    /// row naming it is still refused, so it is never offered as a chat model.
+    #[test]
+    fn a_row_naming_the_image_reader_is_not_installed() {
+        let tag = crate::providers::curated_models::OCR_MODEL_TAG;
+        assert!(!crate::providers::curated_models::is_curated_local_model_tag(tag));
+        assert!(ensure_curated_tag("ollama:fixture", tag).is_err());
     }
 
     #[test]

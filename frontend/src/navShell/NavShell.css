@@ -339,6 +339,21 @@
   min-height: 0;
 }
 
+.cloud-chat-access-pane__content-not-loaded {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px;
+  font-size: 13px;
+}
+
+.cloud-chat-access-pane__content-not-loaded button {
+  margin: 0 4px;
+}
+
 .cloud-chat-access-pane__content-empty {
   height: 100%;
   display: flex;

@@ -18,8 +18,15 @@
 // temporary directory. Child processes run qr-cef-helper, as in the app, so the
 // default test harness does. CEF can start only once in a process: this file
 // holds exactly one test.
+//
+// items.id=1101: no read of the page follows a fixed wait. A script and a key
+// reach the page by different routes, and a busy page runs a key sent later
+// before a script sent earlier: a late `value=''` then erased the text just
+// typed. So `js` returns once the page says the script ran, and `value` first
+// waits until the page has had every key and IME call (`input_handled`).
 #![cfg(target_os = "linux")]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +43,11 @@ use quietrabbit_lib::commands::cloud_chat_pane::{
 const DEADLINE: Duration = Duration::from_secs(90);
 const PAGE: &str = "<!doctype html><textarea id=t></textarea>\
 <form onsubmit=\"console.log('submitted');return false\"><input id=f></form>\
-<script>addEventListener('keydown',e=>console.log('key '+JSON.stringify([e.code,e.key])),true)</script>";
+<script>addEventListener('keydown',e=>console.log('key '+JSON.stringify([e.code,e.key])),true);\
+addEventListener('keyup',e=>{if(e.keyCode===135)console.log('handled')},true);\
+addEventListener('copy',()=>console.log('copied'),true)</script>";
+/// F24, a key that types nothing; `PAGE` answers its key-up.
+const LAST_KEY: i32 = 135;
 
 #[derive(Clone)]
 struct Seen {
@@ -202,10 +213,45 @@ struct Page {
 }
 
 impl Page {
+    fn said(&self, line: &str) -> usize {
+        let console = self.seen.console.lock().unwrap();
+        console.iter().filter(|l| *l == line).count()
+    }
+
+    /// Waits until the page logs `line` once more than the `before` times.
+    fn wait_said(&self, line: &str, before: usize) {
+        pump_until(&format!("'{line}' from the page"), || {
+            self.said(line) > before
+        });
+    }
+
+    /// Runs `code` and returns once the page has run it.
     fn js(&self, code: &str) {
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        let ran = format!("ran {}", RUNS.fetch_add(1, Ordering::Relaxed));
+        let code = format!("{code};console.log('{ran}')");
         self.frame
-            .execute_java_script(Some(&CefString::from(code)), None, 0);
-        pump(250);
+            .execute_java_script(Some(&CefString::from(code.as_str())), None, 0);
+        self.wait_said(&ran, 0);
+    }
+
+    /// Returns once the page has had every key and IME call sent before this:
+    /// they arrive in order, so it is enough that a last key-up arrived.
+    fn input_handled(&self) {
+        let before = self.said("handled");
+        self.key(PaneKeyEventType::KeyUp, LAST_KEY, "", 0, false, false);
+        self.wait_said("handled", before);
+    }
+
+    /// `element`'s value, after all the input sent so far.
+    fn value(&self, element: &str) -> String {
+        self.input_handled();
+        self.js(&format!(
+            "console.log('value '+JSON.stringify({element}.value))"
+        ));
+        let console = self.seen.console.lock().unwrap();
+        let line = console.iter().rev().find(|l| l.starts_with("value "));
+        serde_json::from_str(&line.expect("the page's value")[6..]).unwrap()
     }
 
     fn key(
@@ -288,13 +334,7 @@ impl Page {
         self.js(&format!("{element}.value='';{element}.focus()"));
         self.seen.console.lock().unwrap().clear();
         act(self);
-        pump(250);
-        self.js(&format!(
-            "console.log('value '+JSON.stringify({element}.value))"
-        ));
-        let console = self.seen.console.lock().unwrap();
-        let line = console.iter().rev().find(|l| l.starts_with("value "));
-        serde_json::from_str(&line.expect("the page's value")[6..]).unwrap()
+        self.value(element)
     }
 }
 
@@ -335,21 +375,18 @@ fn composed_text_reaches_the_page_once(page: &Page) {
 
     // With nothing composing, a cancel would delete what is selected.
     let select = "t.value='kept';t.focus();t.select()";
-    let value = |p: &Page| {
-        p.js("console.log('now '+t.value)");
-        let console = p.seen.console.lock().unwrap();
-        let line = console.iter().rev().find(|l| l.starts_with("now "));
-        line.expect("the value")[4..].to_owned()
-    };
     for nothing_live in [Cancel, Finish, compose("")] {
         page.js(select);
         send(page, nothing_live);
-        assert_eq!(value(page), "kept", "the selection is left alone");
+        assert_eq!(page.value("t"), "kept", "the selection is left alone");
     }
     page.js(select);
     send_text(&page.host, &compose(""));
-    pump(200);
-    assert_eq!(value(page), "", "what `Compositions` is there to prevent");
+    assert_eq!(
+        page.value("t"),
+        "",
+        "what `Compositions` is there to prevent"
+    );
 
     // The caret follows the composition.
     let mut ends = Vec::new();
@@ -357,14 +394,19 @@ fn composed_text_reaches_the_page_once(page: &Page) {
         for text in ["mm", "mmmmmm"] {
             *p.seen.caret.lock().unwrap() = None;
             send(p, compose(text));
-            pump(400);
-            let caret = p.seen.caret.lock().unwrap().clone().expect("a caret");
+            // A report of the shorter text may still come: wait for one
+            // further right.
+            let caret = || p.seen.caret.lock().unwrap().clone();
+            let after = ends.last().copied();
+            pump_until("caret further right", || {
+                caret().is_some_and(|c| after.is_none_or(|end| c.x + c.width > end))
+            });
+            let caret = caret().expect("a caret");
             assert!(caret.width > 0 && caret.height > 0, "{caret:?}");
             ends.push(caret.x + caret.width);
         }
         send(p, Cancel);
     });
-    assert!(ends[1] > ends[0], "the caret moved right: {ends:?}");
 }
 
 fn keys_behave(url: &str) {
@@ -380,12 +422,16 @@ fn keys_behave(url: &str) {
         frame: browser.main_frame().expect("frame"),
     };
     page.host.set_focus(1);
-    pump(300);
+    pump_until("focus on the page", || {
+        page.js("console.log('focus '+document.hasFocus())");
+        page.said("focus true") > 0
+    });
 
     // The headless platform's clipboard.
     page.js("t.value='CLIP';t.focus();t.select()");
+    let copied = page.said("copied");
     page.frame.copy();
-    pump(400);
+    page.wait_said("copied", copied);
 
     let shift_enter = page.typed("t", |p| {
         p.insert("a");

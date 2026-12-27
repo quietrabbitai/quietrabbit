@@ -125,6 +125,75 @@ fn choosing_needs_an_existing_folder_and_marks_it_once() {
     assert_eq!(std::fs::read(&marker).unwrap(), MARKER_TEXT);
 }
 
+/// Takes the write permission away, and says whether that had an effect (it
+/// has none for root).
+fn read_only(paths: &[&Path]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    for path in paths {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o222)).unwrap();
+    }
+    std::fs::File::create(paths[0].join("probe")).is_err()
+}
+
+fn writable(paths: &[&Path]) {
+    use std::os::unix::fs::PermissionsExt;
+    for path in paths {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o200)).unwrap();
+    }
+}
+
+#[test]
+fn a_marked_folder_that_is_read_only_can_be_chosen_and_read_but_not_written() {
+    let folder = chosen();
+    write(folder.path(), b"one").unwrap();
+    let top = folder.path().join("quietrabbit");
+    let dir = share_dir(folder.path());
+    let marker = top.join(MARKER_NAME);
+    let all = [folder.path(), &top, &dir, &marker];
+    if !read_only(&all) {
+        writable(&all);
+        return;
+    }
+    let chosen_again = os::prepare(folder.path(), data());
+    let got = read(folder.path());
+    let written = write(folder.path(), b"two");
+    writable(&all);
+    chosen_again.unwrap();
+    assert_eq!(got.unwrap().unwrap(), b"one");
+    assert!(
+        matches!(&written, Err(ShareFolderError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{written:?}"
+    );
+}
+
+#[test]
+fn a_read_only_folder_with_no_marker_or_an_empty_one_is_refused_at_choosing() {
+    for empty_marker in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let top = folder.path().join("quietrabbit");
+        let marker = top.join(MARKER_NAME);
+        let mut all = vec![folder.path().to_path_buf()];
+        if empty_marker {
+            std::fs::create_dir(&top).unwrap();
+            std::fs::write(&marker, "").unwrap();
+            all.extend([top.clone(), marker.clone()]);
+        }
+        let all: Vec<&Path> = all.iter().map(|p| p.as_path()).collect();
+        if !read_only(&all) {
+            writable(&all);
+            return;
+        }
+        let result = os::prepare(folder.path(), data());
+        writable(&all);
+        assert!(
+            matches!(&result, Err(ShareFolderError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "{result:?}"
+        );
+    }
+}
+
 #[test]
 fn a_link_at_the_marker_or_its_directory_is_refused_and_its_target_untouched() {
     let folder = tempfile::tempdir().unwrap();

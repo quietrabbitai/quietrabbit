@@ -191,6 +191,18 @@ pub const RESIDUAL_SHARED_SCHEMA: &[ResidualTable] = &[
         ],
     },
     ResidualTable {
+        name: "identity_public_keys",
+        class: ResidualClass::KeyMaterial,
+        columns: &[
+            "user_id",
+            "identity_public_key_hex",
+            "sharing_public_key_hex",
+            "sharing_key_epoch",
+            "signature_hex",
+            "updated_at",
+        ],
+    },
+    ResidualTable {
         name: "instance_config",
         class: ResidualClass::InstanceConfig,
         columns: &["key", "value"],

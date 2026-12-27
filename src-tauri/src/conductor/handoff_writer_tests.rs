@@ -103,6 +103,7 @@ fn ctx<'a>(turn: Option<&'a CurrentTurn>, collection: Collection) -> WriterConte
         turn_text: turn.map(|t| t.lend()),
         document_type: None,
         go_ahead: false,
+        user_messages: &[],
     }
 }
 

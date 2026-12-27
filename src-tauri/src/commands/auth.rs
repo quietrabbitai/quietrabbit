@@ -57,6 +57,7 @@ use std::sync::OnceLock;
 
 use tauri::State;
 
+use crate::auth::account_files::{self, AccountFile};
 use crate::auth::data_key::{self, DataKeyError};
 use crate::auth::epoch_guard;
 use crate::auth::kdf;
@@ -67,6 +68,7 @@ use crate::auth::user_store;
 use crate::commands::key_rotation::{
     answers_match, random_positions, NewRecoveryPhrase, WordAnswer,
 };
+use crate::persistence::migrations::MigrationError;
 use crate::persistence::persona_store;
 use crate::persistence::recovery_confirmation_store;
 
@@ -82,6 +84,9 @@ pub struct RecoveryPhraseStatus {
     /// The first phrase of a just-created account is still in memory, so it
     /// can be shown. False and unconfirmed: a new phrase has to be made.
     pub first_phrase_available: bool,
+    /// Unconfirmed because a damaged settings file lost the record, not
+    /// because the person never confirmed (items.id=1083).
+    pub confirmation_lost: bool,
 }
 
 /// `confirm_first_recovery_phrase`: the words were not the ones asked for. It
@@ -274,6 +279,18 @@ async fn refuse_legacy_store(pool: &sqlx::SqlitePool) -> Result<(), String> {
     }
 }
 
+/// There is no account row, yet account folders are on this computer
+/// (items.id=1083): a new account is never offered then.
+const ACCOUNT_LIST_LOST: &str = "account_list_lost";
+
+fn refuse_lost_account_list() -> Result<(), String> {
+    let root = crate::providers::utils::try_get_data_root();
+    if root.is_some_and(|r| crate::persistence::shared_spare::account_folders_exist(&r)) {
+        return Err(ACCOUNT_LIST_LOST.to_owned());
+    }
+    Ok(())
+}
+
 /// Whether this install has an account (items.id=637).
 ///
 /// RUNS BEFORE SIGN-IN: the start screen has to choose between Create account
@@ -288,6 +305,9 @@ pub async fn get_bootstrap_state(
     let has_users = user_store::has_any_users(&pool)
         .await
         .map_err(|e| e.to_string())?;
+    if !has_users {
+        refuse_lost_account_list()?;
+    }
     Ok(BootstrapState { has_users })
 }
 
@@ -365,6 +385,8 @@ async fn create_first_account(
     {
         return Err(CREATE_ACCOUNT_EXISTS.to_owned());
     }
+
+    refuse_lost_account_list()?;
 
     let salt = kdf::generate_salt().map_err(|e| e.to_string())?;
     let user_id = uuid::Uuid::new_v4().to_string();
@@ -598,9 +620,11 @@ pub async fn login(
                 // items.id=630: register the epoch BEFORE any database is
                 // opened, so its subkey is derived for the right epoch.
                 epoch_guard::set_resident(&user.id, wrapper.key_epoch);
-                if let Err(e) = establish_account_dbs(&user.id, &dek).await {
+                if let Err(answer) =
+                    establish_or_recover_account_dbs(&user.id, &dek, wrapper.key_epoch).await
+                {
                     epoch_guard::clear_resident_for(&user.id);
-                    return Err(e);
+                    return Err(answer);
                 }
                 finish_login(
                     &user.id,
@@ -797,7 +821,9 @@ async fn create_account_atomically(
     epoch_guard::set_resident(user_id, key_epoch);
 
     let result = async {
-        establish_account_dbs(user_id, &material.dek).await?;
+        establish_account_dbs(user_id, &material.dek)
+            .await
+            .map_err(|(_, e)| e.to_string())?;
 
         // items.id=289, decisions.id=677: derived once here purely to get
         // the public key for the shared.db write below (create_user_with_wrapper
@@ -850,31 +876,52 @@ async fn discard_half_built_account(user_id: &str) {
     }
 }
 
+/// establish_account_dbs at sign-in: a damaged one of the two is set aside and
+/// made again (items.id=1083), so that it never keeps the person out.
+async fn establish_or_recover_account_dbs(
+    user_id: &str,
+    dek: &[u8; kdf::MASTER_KEY_LEN],
+    key_epoch: u64,
+) -> Result<(), String> {
+    let _one = account_files::ONE_AT_A_TIME.lock().await;
+    account_files::finish_replacement(user_id, dek, key_epoch).await?;
+    // Each file is dealt with once; a settled sidecar may cost one more turn.
+    let mut tried = Vec::new();
+    loop {
+        let Err((file, e)) = establish_account_dbs(user_id, dek).await else {
+            return Ok(());
+        };
+        if tried.iter().filter(|f| **f == file).count() > 1 {
+            return Err(account_files::SIGN_IN_UNREADABLE.to_owned());
+        }
+        tried.push(file);
+        match account_files::recover(user_id, dek, key_epoch, file, &e).await {
+            account_files::Recovery::TryAgain => {}
+            account_files::Recovery::Refused(answer) => return Err(answer),
+        }
+    }
+}
+
 /// Create-or-migrate the two per-account databases every account has from
 /// its first moment (integration_keys.db, cloud_chat_cookies.db) under the
 /// DEK. Safe to repeat.
 async fn establish_account_dbs(
     user_id: &str,
     dek: &[u8; kdf::MASTER_KEY_LEN],
-) -> Result<(), String> {
+) -> Result<(), (AccountFile, MigrationError)> {
     let dek_hex = zeroize::Zeroizing::new(key_hex(dek));
     // Establishes integration_keys.db under the real key (migrate_keys_db is
     // create-or-migrate).
     crate::persistence::migrations::migrate_keys_db(user_id, &dek_hex)
         .await
-        // MigrationError's Display impl (via #[error(...)] on each
-        // variant) already produces a message -- only the Failed
-        // variant carries a plain_language field specifically,
-        // matching it alone would miss Locked/Sqlx/Io. e.to_string()
-        // via Display covers all four correctly.
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (AccountFile::Keys, e))?;
 
     // Establishes cloud_chat_cookies.db, same create-or-migrate call shape
     // as integration_keys.db just above (items.id=224 resolution,
     // decisions.id=711) -- see tier3_cookies_001.sql's own header.
     crate::persistence::migrations::migrate_tier3_cookies_db(user_id, &dek_hex)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (AccountFile::Cookies, e))?;
     Ok(())
 }
 
@@ -887,6 +934,9 @@ pub(crate) async fn finish_login(
     pool: &sqlx::SqlitePool,
     first_run: bool,
 ) -> Result<(), String> {
+    crate::persistence::shared_spare::mark_signed_in(user_id);
+    crate::persistence::shared_spare::refresh(pool).await;
+
     // items.id=778: everything below touches the account's data (interrupted-run
     // recovery, share pulls, group-key rehydration), so it holds a lease. A
     // rotation of this account under way refuses the sign-in; the callers'
@@ -1051,7 +1101,7 @@ async fn install_session(
     // auth::sharing_keypair's module header) so it follows data_key's own
     // single-slot lifecycle exactly -- both installed into the registry
     // together, both evicted together on logout/clear.
-    let (sharing_private_key, _) =
+    let (sharing_private_key, sharing_public_key) =
         sharing_keypair::derive_sharing_keypair(&data_key, user_id, key_epoch);
 
     key_registry
@@ -1066,6 +1116,9 @@ async fn install_session(
     // items.id=629: from here every store open for this account compares
     // the epoch it unlocked under against the stored one (auth::epoch_guard).
     epoch_guard::set_resident(user_id, key_epoch);
+    // items.id=1061: the pins of the models this account added, held until the
+    // key leaves. A failed read leaves only the built-in models.
+    crate::providers::pin_set::load_user_pins(key_registry, user_id, &key_hex(&data_key)).await;
 
     // items.id=303 (decisions.id=722): persona-share sync's "app-start" pull
     // trigger -- the moment this account's sharing private key becomes
@@ -1078,11 +1131,31 @@ async fn install_session(
     let install_started = std::time::Instant::now();
     let phase_started = std::time::Instant::now();
     let personal_key_hex_for_sync = key_hex(&data_key);
+    // items.id=1083: before anything lists a Persona.
+    crate::persistence::persona_label_store::reconcile(pool, user_id, &personal_key_hex_for_sync)
+        .await;
+    log::info!(
+        "finish_login: Persona names took {} ms for user={user_id}",
+        phase_started.elapsed().as_millis()
+    );
+    let phase_started = std::time::Instant::now();
+    // items.id=1038: the other accounts on this computer read this account's
+    // identity and current sharing key from shared.db.
+    if let Err(e) = crate::auth::persona_identity::publish(
+        pool,
+        user_id,
+        &personal_key_hex_for_sync,
+        sharing_public_key.as_bytes(),
+        key_epoch,
+    )
+    .await
+    {
+        log::warn!("finish_login: sharing keys not published for user={user_id}: {e}");
+    }
     crate::persona_sync::engine::pull_all_accepted_shares_on_login(
         pool,
         user_id,
         &personal_key_hex_for_sync,
-        &sharing_private_key,
     )
     .await;
 
@@ -1094,7 +1167,6 @@ async fn install_session(
         pool,
         user_id,
         &personal_key_hex_for_sync,
-        &sharing_private_key,
     )
     .await;
 
@@ -1215,6 +1287,8 @@ struct RecoverySummary {
     personas_failed: usize,
     /// Focus runs moved to paused across all personas.
     runs_demoted: u64,
+    /// History entries made for chats that had none (items.id=1079).
+    chats_filed: u64,
     /// Parked runs whose snapshots had expired and were cancelled (items.id=681).
     runs_expired: u64,
     /// Personas not attempted because the loop stopped early (session no
@@ -1291,6 +1365,25 @@ async fn recover_interrupted_runs(
                      persona={persona_id}: {e} -- skipping this persona"
                 );
             }
+        }
+        // items.id=1079: a History entry for the chat of a run that was cut off,
+        // so the question can be reached, and for the old unnamed chat. Before
+        // the expiry, which cancels long-paused runs. Best effort.
+        let filed = match crate::conductor::lifecycle::cut_off_chat_keys(
+            user_id, persona_id, key_hex,
+        )
+        .await
+        {
+            Ok(keys) => crate::persistence::chat_store::file_unlisted_chats(
+                user_id, persona_id, key_hex, &keys,
+            )
+            .await
+            .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match filed {
+            Ok(n) => summary.chats_filed += n,
+            Err(e) => log::warn!("finish_login: couldn't file chats for persona={persona_id}: {e}"),
         }
         // items.id=681: one expiry pass right after the demote, so a run a crash
         // paused long ago does not wait for the first hourly tick. Best effort; a
@@ -1476,13 +1569,14 @@ fn spawn_interrupted_run_recovery(
         let summary = recover_interrupted_runs(&user_id, &key_hex, key_epoch, &persona_ids).await;
         log::info!(
             "finish_login: interrupted-run recovery for user={user_id} took {} ms: {} personas \
-             done, {} deferred, {} failed, {} skipped, {} runs paused, {} parked runs expired",
+             done, {} deferred, {} failed, {} skipped, {} runs paused, {} chats filed, {} parked runs expired",
             started.elapsed().as_millis(),
             summary.personas_done,
             summary.personas_deferred,
             summary.personas_failed,
             summary.personas_skipped,
             summary.runs_demoted,
+            summary.chats_filed,
             summary.runs_expired
         );
         log_blob_sweep(&summary);
@@ -1595,6 +1689,7 @@ pub async fn get_recovery_key_display(
         .await
         .ok_or_else(|| RECOVERY_NO_PENDING_PHRASE.to_owned())?;
 
+    // A plain String for the window; NewRecoveryPhrase wipes it on drop.
     Ok(NewRecoveryPhrase {
         mnemonic: mnemonic.map_err(|e| e.to_string())?.to_string(),
         confirm_positions,
@@ -1649,6 +1744,7 @@ pub async fn get_recovery_phrase_status(
     Ok(RecoveryPhraseStatus {
         confirmed,
         first_phrase_available,
+        confirmation_lost: !confirmed && crate::auth::keys_salvage::confirmation_was_lost(&user_id),
     })
 }
 
@@ -1720,6 +1816,14 @@ pub async fn get_session(
 }
 
 #[cfg(test)]
+#[path = "auth_damaged_file_tests.rs"]
+mod damaged_file_tests;
+
+#[cfg(test)]
+#[path = "persona_label_tests.rs"]
+mod persona_label_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::auth::registry::UnlockedGroupKey;
@@ -1743,11 +1847,11 @@ mod tests {
     /// 15 bytes with the id, the kernel's limit for a thread name).
     const FIXTURE_THREADS: &str = "qrfx-auth-";
 
-    struct TestEnv {
+    pub(super) struct TestEnv {
         _tempdir: tempfile::TempDir,
         _lock: tokio::sync::MutexGuard<'static, ()>,
         saved_root: Option<String>,
-        pool: sqlx::SqlitePool,
+        pub(super) pool: sqlx::SqlitePool,
     }
 
     impl Drop for TestEnv {
@@ -1763,7 +1867,7 @@ mod tests {
         }
     }
 
-    async fn setup() -> TestEnv {
+    pub(super) async fn setup() -> TestEnv {
         let lock = ENV_MUTEX.lock().await;
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
 
@@ -1799,7 +1903,9 @@ mod tests {
     /// file (verified against tauri 2.11.x docs this session). Commands
     /// are called directly as functions, not through the IPC layer -- this
     /// tests login()/logout_core()'s own logic, not Tauri's invoke plumbing.
-    fn mock_app_with_registry(pool: sqlx::SqlitePool) -> tauri::App<tauri::test::MockRuntime> {
+    pub(super) fn mock_app_with_registry(
+        pool: sqlx::SqlitePool,
+    ) -> tauri::App<tauri::test::MockRuntime> {
         let app = tauri::test::mock_app();
         app.manage(KeyRegistry::default());
         app.manage(GroupKeyRegistry::default());
@@ -2611,7 +2717,7 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    async fn do_login(
+    pub(super) async fn do_login(
         app: &tauri::App<tauri::test::MockRuntime>,
         name: &str,
         password: &str,
@@ -2624,6 +2730,124 @@ mod tests {
             app.state::<sqlx::SqlitePool>(),
         )
         .await
+    }
+
+    // ---- items.id=1061: the pins of the models an account added ----
+
+    const ADDED_PIN: &str = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
+
+    /// Records an added model for the signed-in account, as Add model will.
+    async fn record_added_model(app: &tauri::App<tauri::test::MockRuntime>, name: &str) {
+        use crate::persistence::user_local_model_store::{self, NewUserModel};
+        let (user_id, hex) = app
+            .state::<KeyRegistry>()
+            .with_key(|k| (k.user_id.clone(), key_hex(&k.data_key)))
+            .await
+            .unwrap();
+        let mut conn =
+            crate::persistence::integration_keys_store::open_integration_keys_db(&user_id, &hex)
+                .await
+                .unwrap();
+        let model = NewUserModel {
+            name: crate::providers::library_model_name::LibraryModelName::parse(name).unwrap(),
+            pin: ADDED_PIN.to_owned(),
+            size_bytes: 1,
+            licence_sha256: None,
+            context_length: None,
+            think_enabled: false,
+        };
+        user_local_model_store::put_after_verified_pull_conn(&mut conn, &model, chrono::Utc::now())
+            .await
+            .unwrap();
+    }
+
+    /// The pins are read at sign-in and gone at a lock, a sign-out, and when
+    /// another account signs in. Nothing about them reaches shared.db.
+    #[tokio::test]
+    async fn an_accounts_added_pins_are_held_only_while_its_key_is_in() {
+        use crate::providers::pin_set::{pin_for, Pin};
+        let env = setup().await;
+        let app = mock_app_with_registry(env.pool.clone());
+        let held = Some(Pin::User(ADDED_PIN.to_owned()));
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        record_added_model(&app, "mistral:7b").await;
+        assert_eq!(pin_for("mistral:7b"), None, "read at sign-in, not later");
+
+        app.state::<KeyRegistry>().clear().await;
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        assert_eq!(pin_for("mistral:7b"), held, "after a sign-in");
+
+        app.state::<KeyRegistry>().clear().await;
+        assert_eq!(pin_for("mistral:7b"), None, "after a lock");
+
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        logout_core(
+            app.state::<KeyRegistry>(),
+            app.state::<GroupKeyRegistry>(),
+            app.state::<sqlx::SqlitePool>(),
+            app.state::<crate::provider_credentials::session::ConnectSessions>(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pin_for("mistral:7b"), None, "after a sign-out");
+
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        assert_eq!(pin_for("mistral:7b"), held);
+        // A second account's sign-in, from the point its password is accepted.
+        let bob = uuid::Uuid::new_v4().to_string();
+        user_store::create_user(
+            &env.pool,
+            &bob,
+            "Bob",
+            "user",
+            false,
+            &[0u8; 16],
+            kdf::DEFAULT_ARGON2_MEMORY_KIB,
+            kdf::DEFAULT_ARGON2_ITERATIONS,
+            kdf::DEFAULT_ARGON2_PARALLELISM,
+            &[0u8; 32],
+        )
+        .await
+        .unwrap();
+        std::fs::create_dir_all(crate::persistence::path_segment::user_dir(&bob).unwrap()).unwrap();
+        install_session(
+            &bob,
+            [5; kdf::MASTER_KEY_LEN],
+            1,
+            "2026-12-26T00:00:00Z",
+            &app.state::<KeyRegistry>(),
+            &app.state::<GroupKeyRegistry>(),
+            &env.pool,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pin_for("mistral:7b"), None, "for a second account");
+        app.state::<KeyRegistry>().clear().await;
+
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM providers WHERE local_model_tag = ?")
+                .bind("mistral:7b")
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    /// A read that fails leaves the compiled pins and nothing else.
+    #[tokio::test]
+    async fn a_failed_read_of_the_added_pins_leaves_the_compiled_ones() {
+        use crate::providers::pin_set::{load_user_pins, pin_for, Pin};
+        let env = setup().await;
+        let app = mock_app_with_registry(env.pool.clone());
+        do_login(&app, "Alice", "correct-password").await.unwrap();
+        record_added_model(&app, "mistral:7b").await;
+        let registry = app.state::<KeyRegistry>();
+        let user_id = registry.with_key(|k| k.user_id.clone()).await.unwrap();
+
+        load_user_pins(&registry, &user_id, &"0".repeat(64)).await;
+        assert_eq!(pin_for("mistral:7b"), None);
+        assert!(matches!(pin_for("llama3.2:3b"), Some(Pin::Compiled(_))));
+        registry.clear().await;
     }
 
     // ---- items.id=637: create_account, and login never creates one ----
@@ -4507,6 +4731,102 @@ mod tests {
             "running",
             "the recovery was skipped; it runs again at the next login"
         );
+    }
+
+    /// items.id=1079: the sign-in repair that pauses a cut-off reply also lists
+    /// its chat, so the question can be reached. A reply that failed while the
+    /// app ran stays out (decisions.id=844). The old unnamed chat is listed once
+    /// it holds a reply.
+    #[tokio::test]
+    async fn the_repair_lists_a_cut_off_chat_and_the_old_unnamed_one_and_no_failed_one() {
+        use crate::persistence::{chat_store, message_store, output_store};
+
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let (user_id, key_hex, epoch) = first_login(&app).await;
+        let (persona_id, _) =
+            seed_persona_with_stale_run(&_env.pool, &user_id, &key_hex, None).await;
+        let unnamed = format!("tier3-access-{persona_id}");
+        let ids = vec![persona_id.clone()];
+
+        let mut conn = output_store::open_outputs_db(&user_id, &persona_id, &key_hex)
+            .await
+            .unwrap();
+        for (run, status, chat) in [
+            ("run-cut", "running", "chat-cut"),
+            ("run-failed", "failed", "chat-failed"),
+        ] {
+            sqlx::query(
+                "INSERT INTO focus_runs (id, focus_id, status, started_at, context_key)
+                 VALUES (?, 'quiet-rabbit-chat', ?, ?, ?)",
+            )
+            .bind(run)
+            .bind(status)
+            .bind((chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339())
+            .bind(chat)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        for (chat, sender, content) in [
+            ("chat-cut", "user", "the question that was cut off"),
+            ("chat-cut", "assistant", ""),
+            ("chat-failed", "user", "a question that failed"),
+            (unnamed.as_str(), "user", "asked before the upgrade"),
+            (unnamed.as_str(), "assistant", "answered"),
+        ] {
+            message_store::save_message(
+                &user_id,
+                &persona_id,
+                &key_hex,
+                chat,
+                sender,
+                content,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let listed = || async {
+            let mut keys: Vec<(String, Option<String>)> =
+                chat_store::list_chats(&user_id, &persona_id, &key_hex)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| (c.context_key, c.title))
+                    .collect();
+            keys.sort();
+            keys
+        };
+        assert!(listed().await.is_empty(), "unreachable before the repair");
+
+        let summary = recover_interrupted_runs(&user_id, &key_hex, epoch, &ids).await;
+        assert_eq!(summary.chats_filed, 2);
+        let after = listed().await;
+        assert_eq!(
+            after,
+            vec![
+                (
+                    "chat-cut".to_owned(),
+                    Some("the question that was cut off".to_owned())
+                ),
+                (unnamed.clone(), Some("asked before the upgrade".to_owned())),
+            ]
+        );
+        // A second sign-in makes no second row.
+        let summary = recover_interrupted_runs(&user_id, &key_hex, epoch, &ids).await;
+        assert_eq!(summary.chats_filed, 0);
+        assert_eq!(listed().await, after);
+        // The old chat, opened from History and continued, keeps its one row.
+        assert!(chat_store::ensure_chat_and_bump_activity(
+            &user_id,
+            &persona_id,
+            &key_hex,
+            &unnamed,
+            None
+        )
+        .await
+        .unwrap());
     }
 
     /// items.id=794: with a reply or Focus run alive, every persona's demote is

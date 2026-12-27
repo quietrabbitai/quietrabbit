@@ -1510,9 +1510,24 @@ mod tests {
     /// Registered IPC commands that take the session's KeyRegistry but do not
     /// take a lease, each with the reason it is safe (or required) to skip.
     const COMMAND_EXEMPT: &[(&str, &str)] = &[
+        ("screen_errors::note_hidden_error", SESSION_CHECK_ONLY),
+        (
+            "document_export::check_document_export",
+            "items.id=1051: reads one document under a lease taken in document_export::load.",
+        ),
+        (
+            "document_export::export_document",
+            "items.id=1051: takes its leases in document_export::load and, for the record and \
+             the exported mark, after the save window closes. None is held while the window \
+             is open, so a rotation never waits for it.",
+        ),
         (
             "cloud_chat_pane::list_pane_popups",
             "takes KeyRegistry only for the session guard: reads the pane host's popup rects, writes nothing",
+        ),
+        (
+            "cloud_chat_pane::list_unloaded_panes",
+            "takes KeyRegistry only for the session guard: reads which panes did not load, writes nothing",
         ),
         (
             "group::list_group_members",
@@ -1609,6 +1624,10 @@ mod tests {
         ("model_install::enable_local_model", SESSION_CHECK_ONLY),
         ("model_install::disable_local_model", SESSION_CHECK_ONLY),
         ("model_install::delete_local_model", SESSION_CHECK_ONLY),
+        ("model_install::download_chat_search_model", SESSION_CHECK_ONLY),
+        ("model_install::image_reader_model_status", SESSION_CHECK_ONLY),
+        ("model_install::download_image_reader_model", SESSION_CHECK_ONLY),
+        ("chat_search::open_chat_search_terms", SESSION_CHECK_ONLY),
     ];
 
     /// Non-test source files that spawn work and take no lease, each with why.
@@ -1685,6 +1704,14 @@ mod tests {
             "nightly_batch_sweep",
             "nightly_batch::run_periodic_sweep is shared.db only; nightly_quality::run_tick (items.id=593) takes a Sweep lease for each account-store read and each write, none held across a judge call",
         ),
+        (
+            "chat_search_index",
+            "chat_search::indexer takes a Sweep lease per batch and reads the key fresh (items.id=1098)",
+        ),
+        (
+            "image_text",
+            "image_text takes a Sweep lease per image and reads the key fresh (items.id=1090)",
+        ),
     ];
 
     fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -1741,7 +1768,8 @@ mod tests {
         let ipc = std::fs::read_to_string(src_dir().join("ipc.rs")).unwrap();
         let start = ipc.find("collect_commands![").unwrap();
         let end = start + ipc[start..].find("])").unwrap();
-        let re = regex::Regex::new(r"commands::(\w+)::(\w+),").unwrap();
+        // A generic command is registered with its runtime (`name::<tauri::Wry>`).
+        let re = regex::Regex::new(r"commands::(\w+)::(\w+)(?:::<[\w:]+>)?,").unwrap();
         let registered: Vec<(String, String)> = re
             .captures_iter(&ipc[start..end])
             .map(|c| (c[1].to_owned(), c[2].to_owned()))
@@ -1750,6 +1778,11 @@ mod tests {
             registered.len() > 100,
             "ipc.rs parse found only {} commands",
             registered.len()
+        );
+
+        assert!(
+            registered.contains(&("ingest".to_owned(), "store_ingested_document".to_owned())),
+            "a command registered with its runtime is scanned too"
         );
 
         let mut unleased = Vec::new();
@@ -1832,7 +1865,8 @@ mod tests {
                     continue;
                 };
                 let needle = format!("commands::{module}::{},", &c[1]);
-                if !ipc.contains(&needle) {
+                let generic = format!("commands::{module}::{}::<tauri::Wry>,", &c[1]);
+                if !ipc.contains(&needle) && !ipc.contains(&generic) {
                     missing.push(format!("{module}::{}", &c[1]));
                 }
             }
@@ -1846,6 +1880,39 @@ mod tests {
     /// Spawn sites that sit in a function with no lease in sight, each with why
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
+        (
+            "commands/ingest.rs::text_file_mirror",
+            "decodes bytes already in memory on spawn_blocking; touches no database",
+        ),
+        (
+            "commands/ingest.rs::say_if_image_reader_is_missing",
+            "asks the local AI which models it has and emits a notice; touches no database",
+        ),
+        (
+            "commands/chat_search.rs::open_chat_search_terms",
+            "hands a fixed address to the browser launcher; touches no database",
+        ),
+        (
+            "persistence/shared_spare.rs::request",
+            "items.id=1083: copies shared.db to its spare; it opens no account store and holds \
+             no account key, so a key change has nothing to wait for",
+        ),
+        (
+            "commands/document_export.rs::kinds_in",
+            "items.id=1051: the high-risk detail check of a text already in memory, on a \
+             blocking thread. It opens no store and writes nothing.",
+        ),
+        (
+            "conductor/privacy/gate3.rs::with_high_risk",
+            "items.id=1087: the high-risk detail check of the text under review, already in \
+             memory, on a blocking thread. It opens no store and writes nothing, and gate3 \
+             awaits it.",
+        ),
+        (
+            "commands/document_export.rs::save_window",
+            "items.id=1051: the system save window on a blocking thread. It opens no store, and \
+             it holds no lease so a rotation never waits for the user.",
+        ),
         (
             "persistence/untrusted_folder_io.rs::blocking",
             "items.id=1038: file work on the user's chosen share folder, awaited by its caller. \

@@ -98,6 +98,7 @@ const PINNED_KEYS: &[&str] = &[
     "name",
     "need",
     "needs_recipient",
+    "open_length",
     "output_size",
     "output_var",
     "pacing",
@@ -1685,7 +1686,6 @@ fn run_for(env: &TestEnv, focus: &str, context_key: Option<&str>) -> FocusRun {
         false,
         Some(KEY.to_owned()),
         None,
-        false,
         std::collections::HashSet::new(),
         None,
     );

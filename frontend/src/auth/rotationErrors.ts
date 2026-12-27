@@ -68,6 +68,7 @@ const BASE: Record<RotationErrorCode, string> = {
   no_pending_phrase: 'noPendingPhrase',
   confirmation_failed: 'confirmationFailed',
   recovery_key_unverified: 'recoveryKeyUnverified',
+  password_settings_refused: 'passwordSettingsRefused',
   internal: 'internal',
 }
 
@@ -170,6 +171,11 @@ export type LoginProblem =
   | 'busy'
   | 'invalidCredentials'
   | 'legacyAccount'
+  /** items.id=1083: an account file could not be opened (auth::account_files). */
+  | 'fileDamaged'
+  | 'fileBusy'
+  | 'diskFull'
+  | 'fileUnreadable'
   /** Anything else keeps today's wording: auth.loginError with the message. */
   | 'other'
 
@@ -185,6 +191,10 @@ const LOGIN_STRINGS: Record<string, LoginProblem> = {
   attempt_not_saved: 'notSaved',
   attempt_busy: 'busy',
   'invalid credentials': 'invalidCredentials',
+  account_file_damaged: 'fileDamaged',
+  account_file_busy: 'fileBusy',
+  disk_full: 'diskFull',
+  account_file_unreadable: 'fileUnreadable',
   "This account was created before the data-key format and can't be opened": 'legacyAccount',
 }
 
@@ -220,6 +230,11 @@ export function loginErrorSuffix(problem: LoginProblem): string | null {
       return 'invalidCredentials'
     case 'legacyAccount':
       return 'legacyAccount'
+    case 'fileDamaged':
+    case 'fileBusy':
+    case 'diskFull':
+    case 'fileUnreadable':
+      return problem
     case 'interrupted':
     case 'other':
       return null
@@ -237,6 +252,10 @@ export function allLoginErrorSuffixes(): string[] {
     'busy',
     'invalidCredentials',
     'legacyAccount',
+    'fileDamaged',
+    'fileBusy',
+    'diskFull',
+    'fileUnreadable',
     'other',
   ]
   return problems.map(loginErrorSuffix).filter((s): s is string => s !== null)

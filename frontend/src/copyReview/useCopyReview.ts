@@ -7,7 +7,7 @@ import { commands } from '../bindings'
 import type { ConsentRequestPayload } from '../cloudChatAccess/PrivacyGuardianModal'
 import { COPY_REVIEW_RUN_ID_PREFIX } from '../chat/copyDecisions'
 import { devSimulatedCopyFlag } from '../chat/devSimulatedCopyFlag'
-import { createCopyReviewFlow, type CopyReviewState, type SlowReview } from './copyReviewFlow'
+import { createCopyReviewFlow, recordedWrite, type CopyReviewState, type SlowReview } from './copyReviewFlow'
 
 export function useCopyReview(personaId: string, slow: SlowReview) {
   const [state, setState] = useState<CopyReviewState<ConsentRequestPayload>>({ phase: 'idle' })
@@ -29,7 +29,10 @@ export function useCopyReview(personaId: string, slow: SlowReview) {
           persona_id: personaRef.current,
           decisions_json: decisionsJson,
         }),
-      write: (text) => navigator.clipboard.writeText(text),
+      write: recordedWrite(
+        () => commands.recordClipboardCopy(personaRef.current),
+        (text) => navigator.clipboard.writeText(text),
+      ),
       onState: setState,
       setTimeout: (fn, ms) => window.setTimeout(fn, ms),
       clearTimeout: (id) => window.clearTimeout(id),

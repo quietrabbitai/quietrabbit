@@ -71,6 +71,25 @@
   color: var(--text-muted);
 }
 
+/* items.id=1079: under the newest reply. */
+.chat-pane__continue {
+  align-self: flex-start;
+  margin-top: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.chat-pane__continue:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
 .chat-pane__message--unsent {
   opacity: 0.6;
 }
@@ -303,4 +322,10 @@
   /* items.id=939: a multi-line box that grows with its text (rows). */
   resize: none;
   line-height: 1.4;
+}
+
+/* items.id=1098: the message a search result opened. */
+.chat-pane__message[data-found] {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }

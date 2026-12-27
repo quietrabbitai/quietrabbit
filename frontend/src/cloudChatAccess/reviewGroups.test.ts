@@ -76,7 +76,7 @@ const span = (
 // category, fact_key and suggestion.
 {
   const [g] = groupByFactKey([span('a', 'k1', 'Dana'), span('c', 'k1', 'dana smith')])
-  const out = expandGroupDecision(g, { decision: 'generalize', editedText: null, saveForPersona: false })
+  const out = expandGroupDecision(g, { decision: 'generalize', editedText: null, saveForPersona: false, rememberFor: 'this' })
   assert.deepEqual(
     out.map((d) => [d.span_id, d.decision, d.suggestion_text, d.fact_key]),
     [
@@ -85,7 +85,7 @@ const span = (
     ],
   )
   // An unanswered row is sent as keep_private for every occurrence.
-  const none = expandGroupDecision(g, { decision: null, editedText: null, saveForPersona: false })
+  const none = expandGroupDecision(g, { decision: null, editedText: null, saveForPersona: false, rememberFor: 'this' })
   assert.deepEqual(none.map((d) => d.decision), ['keep_private', 'keep_private'])
 }
 
@@ -95,7 +95,7 @@ const span = (
     span('a', 'k1', 'Dana', 'medium', { release: false, standing_release: false }),
     span('c', 'k1', 'dana smith', 'medium', { release: false, standing_release: false }),
   ])
-  const out = expandGroupDecision(g, { decision: 'generalize', editedText: 'a colleague', saveForPersona: false })
+  const out = expandGroupDecision(g, { decision: 'generalize', editedText: 'a colleague', saveForPersona: false, rememberFor: 'this' })
   assert.deepEqual(out.map((d) => d.user_modified_text), ['a colleague', 'a colleague'])
   assert.equal(editCarriesOriginalAny(g, 'a colleague'), false)
   assert.equal(editCarriesOriginalAny(g, 'my friend DANA'), true, 'the first occurrence')
@@ -131,17 +131,17 @@ const span = (
 // never for a release the group may not remember.
 {
   const [g] = groupByFactKey([span('a', 'k1', 'x'), span('b', 'k1', 'x')])
-  const ticked = expandGroupDecision(g, { decision: 'generalize', editedText: null, saveForPersona: true })
-  assert.deepEqual(ticked.map((d) => d.save_for_persona), [true, true])
+  const ticked = expandGroupDecision(g, { decision: 'generalize', editedText: null, saveForPersona: true, rememberFor: 'this' })
+  assert.deepEqual(ticked.map((d) => d.remember), ['this', 'this'])
   const [lone] = groupByFactKey([span('n', null, 'x')])
-  const noKey = expandGroupDecision(lone, { decision: 'generalize', editedText: null, saveForPersona: true })
-  assert.deepEqual(noKey.map((d) => d.save_for_persona), [false])
+  const noKey = expandGroupDecision(lone, { decision: 'generalize', editedText: null, saveForPersona: true, rememberFor: 'this' })
+  assert.deepEqual(noKey.map((d) => d.remember), ['no'])
   const [live] = groupByFactKey([
     span('a', 'k1', 'x'),
     span('b', 'k1', 'x', 'medium', { release: true, standing_release: false }),
   ])
-  const release = expandGroupDecision(live, { decision: 'release_original', editedText: null, saveForPersona: true })
-  assert.deepEqual(release.map((d) => d.save_for_persona), [false, false])
+  const release = expandGroupDecision(live, { decision: 'release_original', editedText: null, saveForPersona: true, rememberFor: 'this' })
+  assert.deepEqual(release.map((d) => d.remember), ['no', 'no'])
 }
 
 // F7: progress counts groups, not spans.
@@ -208,3 +208,42 @@ const span = (
 }
 
 console.log('reviewGroups: all assertions passed')
+
+// items.id=1087: spans marked same_as are one row with no fact_key, so one answer
+// goes to every place and nothing is remembered, even if "remember" were set.
+{
+  const same = (id: string, original: string, same_as: string | null): GroupableSpan => ({
+    ...span(id, null, original, 'high'),
+    same_as,
+  })
+  const spans = [
+    same('a', '4111 1111 1111 1111', 'same:0'),
+    same('b', '5555555555554444', null),
+    same('c', '4111-1111-1111-1111', 'same:0'),
+    // A mark never meets a fact key of the same spelling.
+    span('d', 'same:0', 'Dana'),
+  ]
+  const groups = groupByFactKey(spans)
+  assert.deepEqual(
+    groups.map((g) => g.occurrences.map((o) => o.span_id)),
+    [['a', 'c'], ['b'], ['d']],
+  )
+  for (const decision of ['release_original', 'keep_private'] as const) {
+    const sent = expandGroupDecision(groups[0], {
+      decision,
+      editedText: null,
+      saveForPersona: true,
+      rememberFor: 'all',
+    })
+    assert.deepEqual(
+      sent.map((d) => [d.span_id, d.decision, d.fact_key, d.remember]),
+      [
+        ['a', decision, null, 'no'],
+        ['c', decision, null, 'no'],
+      ],
+    )
+  }
+  // Another grouping is another review.
+  const review = (s: GroupableSpan[]) => reviewIdentity({ focus_run_id: 'r', spans: s })
+  assert.notEqual(review(spans), review(spans.map((s) => ({ ...s, same_as: null }))))
+}

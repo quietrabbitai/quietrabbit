@@ -65,6 +65,14 @@ impl AllowedAnswers {
         standing_release: false,
     };
 
+    /// The strictest of two (items.id=1089, a joined span).
+    pub fn meet(self, other: Self) -> Self {
+        Self {
+            release: self.release && other.release,
+            standing_release: self.standing_release && other.standing_release,
+        }
+    }
+
     pub fn is_all(&self) -> bool {
         *self == Self::ALL
     }

@@ -49,10 +49,13 @@ pub enum ConsentEventType {
     /// The permanent "cleared on" marker the user-initiated purge writes
     /// (persistence/consent_history_purge.rs, items.id=957). No purge removes it.
     HistoryCleared,
+    /// A high-risk detail saved on this computer only (items.id=973,
+    /// decisions.id=1012 point 3). content_summary names the kind, never a value.
+    HighSensitivityStorage,
 }
 
 impl ConsentEventType {
-    pub const ALL: [ConsentEventType; 9] = [
+    pub const ALL: [ConsentEventType; 10] = [
         ConsentEventType::CollectionConsentGranted,
         ConsentEventType::CollectionConsentWithdrawn,
         ConsentEventType::DocumentCeilingRaised,
@@ -62,6 +65,7 @@ impl ConsentEventType {
         ConsentEventType::StandingConsentUse,
         ConsentEventType::OutputPrivacyDisclosure,
         ConsentEventType::HistoryCleared,
+        ConsentEventType::HighSensitivityStorage,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -75,6 +79,7 @@ impl ConsentEventType {
             ConsentEventType::StandingConsentUse => "standing_consent_use",
             ConsentEventType::OutputPrivacyDisclosure => "output_privacy_disclosure",
             ConsentEventType::HistoryCleared => "history_cleared",
+            ConsentEventType::HighSensitivityStorage => "high_sensitivity_storage",
         }
     }
 
@@ -288,10 +293,11 @@ mod tests {
             "standing_consent_use",
             "output_privacy_disclosure",
             "history_cleared",
+            "high_sensitivity_storage",
         ] {
             assert!(ConsentEventType::parse(s).is_some(), "{s}");
         }
-        assert_eq!(ConsentEventType::ALL.len(), 9);
+        assert_eq!(ConsentEventType::ALL.len(), 10);
     }
 
     #[tokio::test]

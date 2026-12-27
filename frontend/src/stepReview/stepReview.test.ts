@@ -37,6 +37,7 @@ const span = (id: string, tier: 'low' | 'medium' | 'high' = 'high'): PendingStep
   score: 0.95,
   review_tier: tier,
   fact_key: null,
+  same_as: null,
   allowed: { release: true, standing_release: true },
 })
 
@@ -57,7 +58,7 @@ const decision = (id: string): ElementDecision => ({
   user_modified_text: null,
   category: 'private_person',
   fact_key: null,
-  save_for_persona: false,
+  remember: 'no',
 })
 
 function run(events: HostEvent[], from: HostState = INITIAL_STATE): { state: HostState; effects: Effect[] } {

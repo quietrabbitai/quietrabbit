@@ -96,6 +96,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [external-steps](.claude/rules/external-steps.md) — External steps and chat history: user-turns-only external_input, API Chat rule C
 - [run-lifecycle](.claude/rules/run-lifecycle.md) — Parked-run retention, resume staleness, fail_run, guarded claim, post-output sweep, resume pin, archive hook, store sweep
 - [collection-consent](.claude/rules/collection-consent.md) — Collection consent for focus_level Focuses: state, gate, commands, audit, frontend confirm
+- [provider-consent](.claude/rules/provider-consent.md) — Consent per model: the rule, the column lists, stores, curator rules
 - [device-library](.claude/rules/device-library.md) — Focus-owned entities, device catalogue, entity writers, device seeding, hard purge, device library
 - [personal-fields](.claude/rules/personal-fields.md) — Personal fact bridge, single-pass render, local render of fields, carry scan, prompt authoring
 - [output-scan](.claude/rules/output-scan.md) — Persona context, output scan, external-step scoring, long-prompt review, Gate 3 riders
@@ -124,7 +125,11 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [library-models](.claude/rules/library-models.md) — User-added library models: name parser, per-user pins and model speed (keys_008)
 - [persona-share](.claude/rules/persona-share.md) — Persona shares: synced against view-only, the share folder, pause and resume, what is still open
 - [local-reply-stream](.claude/rules/local-reply-stream.md) — Local chat replies shown as written: eligibility, events, Stop, the row, times
-- [high-risk-details](.claude/rules/high-risk-details.md) — Check for card, ID, bank and secret details: rules, routes, pass marks (no caller yet)
+- [high-risk-details](.claude/rules/high-risk-details.md) — Card, ID, bank and secret details: the check, the this-computer-only mark, who must call it
+- [library-export](.claude/rules/library-export.md) — Export to Word: check and password, save window, record, .docx mapping
+- [app-shell](.claude/rules/app-shell.md) — Refused messages, right-click menu, render error screen, Library names and late imports
+- [chat-search](.claude/rules/chat-search.md) — Search of past chats: word index, search model, vectors, indexer stop rules, fixed quality set
+- [image-text](.claude/rules/image-text.md) — Imported files: image reader install and background read, text encodings, notices, blob threads
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).
 ## R1 Focuses
 R1 core (ships installed) is Writing Assistant and Tech Support only; every

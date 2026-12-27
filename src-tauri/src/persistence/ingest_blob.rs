@@ -64,6 +64,7 @@
 // caught at read time by the AAD.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -249,6 +250,11 @@ pub async fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), IngestBl
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static SEALED_ON_THIS_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Encrypt `plaintext` under `key` with `aad` into the file layout
 /// (format byte, nonce, ciphertext+tag). Pure.
 fn seal_blob_bytes(
@@ -256,6 +262,8 @@ fn seal_blob_bytes(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, IngestBlobError> {
+    #[cfg(test)]
+    SEALED_ON_THIS_THREAD.with(|n| n.set(n.get() + 1));
     let mut nonce_bytes = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce_bytes).map_err(|e| IngestBlobError::RandomSource(e.to_string()))?;
 
@@ -319,7 +327,7 @@ pub async fn write_encrypted_blob(
     persona_id: &str,
     output_id: &str,
     version: i32,
-    plaintext: &[u8],
+    plaintext: &Arc<Vec<u8>>,
 ) -> Result<(), IngestBlobError> {
     crate::auth::epoch_guard::ensure_current(user_id).await?;
     let aead_key = derive_ingest_blob_key(
@@ -329,7 +337,12 @@ pub async fn write_encrypted_blob(
         subkeys::resident_or_initial_epoch(user_id)?,
     )?;
     let aad = blob_aad(persona_id, output_id, version);
-    let file_bytes = seal_blob_bytes(&aead_key, &aad, plaintext)?;
+    // items.id=1090: up to 100 MiB; encrypted off the async threads.
+    let plaintext = Arc::clone(plaintext);
+    let file_bytes =
+        tokio::task::spawn_blocking(move || seal_blob_bytes(&aead_key, &aad, &plaintext))
+            .await
+            .map_err(|e| IngestBlobError::EncryptionFailed(format!("blob task failed: {e}")))??;
     write_file_atomic(path, &file_bytes).await
 }
 
@@ -354,7 +367,9 @@ pub async fn read_encrypted_blob(
         persona_id,
         subkeys::resident_or_initial_epoch(user_id)?,
     )?;
-    open_blob_bytes(&aead_key, &aad, &file_bytes)
+    tokio::task::spawn_blocking(move || open_blob_bytes(&aead_key, &aad, &file_bytes))
+        .await
+        .map_err(|e| IngestBlobError::EncryptionFailed(format!("blob task failed: {e}")))?
 }
 
 /// Where a blob stood when the rotation looked at it.
@@ -467,6 +482,72 @@ pub async fn remove_output_blobs(
 
 #[cfg(test)]
 mod tests {
+    /// items.id=1090 (IPC-4): the test's runtime has one thread, this one.
+    #[tokio::test]
+    async fn a_blob_is_not_encrypted_on_the_async_thread() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.enc");
+        let before = SEALED_ON_THIS_THREAD.with(std::cell::Cell::get);
+        let plain = Arc::new(b"a made-up document".to_vec());
+        write_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1, &plain)
+            .await
+            .unwrap();
+        assert_eq!(SEALED_ON_THIS_THREAD.with(std::cell::Cell::get), before);
+    }
+
+    /// items.id=1090 point f: how long a 100 MiB write takes and how long it
+    /// holds the async thread. `cargo test --lib -- --ignored measure_100_mib`.
+    #[tokio::test]
+    #[ignore = "measurement, items.id=1090"]
+    async fn measure_100_mib_write() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.enc");
+        let plain = vec![7u8; 100 * 1024 * 1024];
+        let status = |key: &str| {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap_or_default()
+                .lines()
+                .find(|l| l.starts_with(key))
+                .map(str::to_owned)
+        };
+        println!("before: {:?} {:?}", status("VmRSS"), status("VmHWM"));
+        let worst = std::sync::Arc::new(std::sync::Mutex::new(std::time::Duration::ZERO));
+        let seen = std::sync::Arc::clone(&worst);
+        let ticker = tokio::spawn(async move {
+            let mut last = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                let gap = last.elapsed();
+                last = std::time::Instant::now();
+                let mut w = seen.lock().unwrap();
+                *w = (*w).max(gap);
+            }
+        });
+        tokio::task::yield_now().await;
+        let started = std::time::Instant::now();
+        write_encrypted_blob(
+            &path,
+            &KEY,
+            "user-a",
+            "persona-a",
+            "out-1",
+            1,
+            &Arc::new(plain),
+        )
+        .await
+        .unwrap();
+        let took = started.elapsed();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        ticker.abort();
+        println!(
+            "write {took:?}, longest stall of the async thread {:?}, {:?}",
+            worst.lock().unwrap(),
+            status("VmHWM")
+        );
+    }
+
     use super::*;
 
     const KEY: [u8; kdf::MASTER_KEY_LEN] = [0x44u8; kdf::MASTER_KEY_LEN];
@@ -527,9 +608,17 @@ mod tests {
         let path = tempdir.path().join("nested").join("deeper").join("v1.enc");
         let plaintext = b"a real uploaded document's bytes, right here";
 
-        write_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1, plaintext)
-            .await
-            .expect("write must succeed, including creating parent dirs");
+        write_encrypted_blob(
+            &path,
+            &KEY,
+            "user-a",
+            "persona-a",
+            "out-1",
+            1,
+            &Arc::new(plaintext.to_vec()),
+        )
+        .await
+        .expect("write must succeed, including creating parent dirs");
 
         let decrypted = read_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1)
             .await
@@ -542,9 +631,17 @@ mod tests {
     async fn file_starts_with_the_format_byte() {
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
         let path = tempdir.path().join("v1.enc");
-        write_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1, b"x")
-            .await
-            .unwrap();
+        write_encrypted_blob(
+            &path,
+            &KEY,
+            "user-a",
+            "persona-a",
+            "out-1",
+            1,
+            &Arc::new(b"x".to_vec()),
+        )
+        .await
+        .unwrap();
 
         let file_bytes = tokio::fs::read(&path).await.unwrap();
         assert_eq!(file_bytes[0], FORMAT_V1);
@@ -564,7 +661,7 @@ mod tests {
             "persona-a",
             "out-1",
             1,
-            b"secret",
+            &Arc::new(b"secret".to_vec()),
         )
         .await
         .unwrap();
@@ -586,7 +683,7 @@ mod tests {
             "persona-a",
             "out-1",
             1,
-            b"secret",
+            &Arc::new(b"secret".to_vec()),
         )
         .await
         .unwrap();
@@ -616,7 +713,7 @@ mod tests {
             "persona-a",
             "out-a",
             1,
-            b"document A",
+            &Arc::new(b"document A".to_vec()),
         )
         .await
         .unwrap();
@@ -645,9 +742,17 @@ mod tests {
         let v1 = tempdir.path().join("v1.enc");
         let v2 = tempdir.path().join("v2.enc");
 
-        write_encrypted_blob(&v1, &KEY, "user-a", "persona-a", "out-1", 1, b"version one")
-            .await
-            .unwrap();
+        write_encrypted_blob(
+            &v1,
+            &KEY,
+            "user-a",
+            "persona-a",
+            "out-1",
+            1,
+            &Arc::new(b"version one".to_vec()),
+        )
+        .await
+        .unwrap();
         tokio::fs::copy(&v1, &v2).await.unwrap();
 
         let swapped = read_encrypted_blob(&v2, &KEY, "user-a", "persona-a", "out-1", 2).await;
@@ -675,7 +780,7 @@ mod tests {
             "persona-a",
             "out-1",
             1,
-            b"secret",
+            &Arc::new(b"secret".to_vec()),
         )
         .await
         .unwrap();
@@ -709,9 +814,17 @@ mod tests {
     async fn unknown_format_byte_is_rejected_as_unsupported() {
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
         let path = tempdir.path().join("v1.enc");
-        write_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1, b"secret")
-            .await
-            .unwrap();
+        write_encrypted_blob(
+            &path,
+            &KEY,
+            "user-a",
+            "persona-a",
+            "out-1",
+            1,
+            &Arc::new(b"secret".to_vec()),
+        )
+        .await
+        .unwrap();
 
         let mut file_bytes = tokio::fs::read(&path).await.unwrap();
         file_bytes[0] = 0x02;
@@ -729,9 +842,17 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
         let path = tempdir.path().join("out-1").join("v1.enc");
 
-        write_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1, b"secret")
-            .await
-            .unwrap();
+        write_encrypted_blob(
+            &path,
+            &KEY,
+            "user-a",
+            "persona-a",
+            "out-1",
+            1,
+            &Arc::new(b"secret".to_vec()),
+        )
+        .await
+        .unwrap();
 
         assert!(!tmp_path(&path).exists());
         let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
@@ -746,12 +867,28 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
         let path = tempdir.path().join("v1.enc");
 
-        write_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1, b"first")
-            .await
-            .unwrap();
-        write_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1, b"second")
-            .await
-            .unwrap();
+        write_encrypted_blob(
+            &path,
+            &KEY,
+            "user-a",
+            "persona-a",
+            "out-1",
+            1,
+            &Arc::new(b"first".to_vec()),
+        )
+        .await
+        .unwrap();
+        write_encrypted_blob(
+            &path,
+            &KEY,
+            "user-a",
+            "persona-a",
+            "out-1",
+            1,
+            &Arc::new(b"second".to_vec()),
+        )
+        .await
+        .unwrap();
 
         let decrypted = read_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1)
             .await
@@ -767,9 +904,17 @@ mod tests {
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
         let path = tempdir.path().join("v1.enc");
 
-        write_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1, b"old")
-            .await
-            .unwrap();
+        write_encrypted_blob(
+            &path,
+            &KEY,
+            "user-a",
+            "persona-a",
+            "out-1",
+            1,
+            &Arc::new(b"old".to_vec()),
+        )
+        .await
+        .unwrap();
         tokio::fs::write(tmp_path(&path), [0x01, 0xAA, 0xBB])
             .await
             .unwrap();
@@ -779,9 +924,17 @@ mod tests {
             .unwrap();
         assert_eq!(still_old, b"old", "readers must never see the .tmp");
 
-        write_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1, b"new")
-            .await
-            .expect("a stale .tmp must not block the next write");
+        write_encrypted_blob(
+            &path,
+            &KEY,
+            "user-a",
+            "persona-a",
+            "out-1",
+            1,
+            &Arc::new(b"new".to_vec()),
+        )
+        .await
+        .expect("a stale .tmp must not block the next write");
         let now_new = read_encrypted_blob(&path, &KEY, "user-a", "persona-a", "out-1", 1)
             .await
             .unwrap();
@@ -861,9 +1014,17 @@ mod tests {
         let v2 = ingest_blob_path("user-a", "persona-a", "out-1", 2).unwrap();
         let other = ingest_blob_path("user-a", "persona-a", "out-2", 1).unwrap();
         for p in [&v1, &v2, &other] {
-            write_encrypted_blob(p, &KEY, "user-a", "persona-a", "out-1", 1, b"doc")
-                .await
-                .unwrap();
+            write_encrypted_blob(
+                p,
+                &KEY,
+                "user-a",
+                "persona-a",
+                "out-1",
+                1,
+                &Arc::new(b"doc".to_vec()),
+            )
+            .await
+            .unwrap();
         }
         tokio::fs::write(tmp_path(&v1), b"stale").await.unwrap();
 

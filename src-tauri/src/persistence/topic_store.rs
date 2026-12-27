@@ -573,9 +573,8 @@ pub async fn mark_storage_location_orphaned(
 
 /// Create a run_history entry for a focus run.
 ///
-/// Quick Ask invariant: promote_window_expires_at is always NULL for Quick Ask.
 /// Named runs (topic_id non-null) also have no promote window.
-/// 90-day promote window applies only to unnamed non-Quick Ask runs.
+/// 90-day promote window applies only to unnamed runs.
 ///
 /// Returns the run_history entry id.
 #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
@@ -585,7 +584,6 @@ pub async fn create_run_history_entry(
     key_hex: &str,
     focus_run_id: &str,
     focus_id: &str,
-    is_quick_ask: bool,
     topic_id: Option<&str>,
     output_id: Option<&str>,
     output_type: Option<&str>,
@@ -593,7 +591,7 @@ pub async fn create_run_history_entry(
     let entry_id = uuid::Uuid::new_v4().to_string();
     let timestamp = crate::providers::utils::now();
 
-    let promote_expires: Option<String> = if !is_quick_ask && topic_id.is_none() {
+    let promote_expires: Option<String> = if topic_id.is_none() {
         let expiry = Utc::now() + Duration::days(run_history_retention_days());
         Some(expiry.to_rfc3339())
     } else {
@@ -605,9 +603,9 @@ pub async fn create_run_history_entry(
     sqlx::query(
         "INSERT INTO run_history
          (id, focus_run_id, focus_id, persona_id, topic_id,
-          output_id, output_type, is_quick_ask,
+          output_id, output_type,
           promote_window_expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&entry_id)
     .bind(focus_run_id)
@@ -616,7 +614,6 @@ pub async fn create_run_history_entry(
     .bind(topic_id)
     .bind(output_id)
     .bind(output_type)
-    .bind(if is_quick_ask { 1i64 } else { 0i64 })
     .bind(promote_expires.as_deref())
     .bind(&timestamp)
     .execute(&mut conn)
@@ -641,7 +638,7 @@ pub async fn nullify_run_history_output(
     Ok(())
 }
 
-/// List unnamed non-Quick Ask runs within their promote window.
+/// List unnamed runs within their promote window.
 /// Used for "Promote to topic" UI (90-day window).
 pub async fn list_promotable_runs(
     user_id: &str,
@@ -656,7 +653,7 @@ pub async fn list_promotable_runs(
         "SELECT id, focus_run_id, focus_id, output_id, output_type,
                 created_at, promote_window_expires_at
          FROM run_history
-         WHERE topic_id IS NULL AND is_quick_ask = 0
+         WHERE topic_id IS NULL
          AND promote_window_expires_at > ",
     );
     qb.push_bind(&current_time);
@@ -989,14 +986,13 @@ mod tests {
             .await
             .unwrap();
         }
-        // A Focus run outside a topic gets a promote window; a Quick Ask never does.
+        // A run outside a topic gets a promote window.
         create_run_history_entry(
             USER,
             PERSONA,
             KEY,
             "run-1",
             "focus-r",
-            false,
             None,
             Some("out-1"),
             Some("draft"),
@@ -1009,7 +1005,6 @@ mod tests {
             KEY,
             "run-2",
             "focus-r",
-            true,
             None,
             Some("out-2"),
             Some("draft"),
@@ -1019,9 +1014,10 @@ mod tests {
         let promotable = list_promotable_runs(USER, PERSONA, KEY, Some("focus-r"))
             .await
             .unwrap();
-        assert_eq!(promotable.len(), 1);
-        assert_eq!(promotable[0].focus_run_id, "run-1");
-        assert_eq!(promotable[0].output_id.as_deref(), Some("out-1"));
+        assert_eq!(promotable.len(), 2);
+        assert!(promotable
+            .iter()
+            .any(|p| p.focus_run_id == "run-1" && p.output_id.as_deref() == Some("out-1")));
 
         nullify_run_history_output(USER, PERSONA, KEY, "out-1")
             .await
@@ -1029,7 +1025,8 @@ mod tests {
         let after = list_promotable_runs(USER, PERSONA, KEY, None)
             .await
             .unwrap();
-        assert_eq!(after[0].output_id, None, "a deleted output is unlinked");
+        let first = after.iter().find(|p| p.focus_run_id == "run-1").unwrap();
+        assert_eq!(first.output_id, None, "a deleted output is unlinked");
     }
 
     #[tokio::test]

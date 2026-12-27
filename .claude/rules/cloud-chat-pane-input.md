@@ -4,6 +4,9 @@ paths:
   - "src-tauri/src/cloud_chat_gpu_pane/pane_host.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/render.rs"
   - "src-tauri/tests/cef_popup_frames.rs"
+  - "src-tauri/src/webview_preedit.rs"
+  - "frontend/src/cloudChatAccess/PaneTextTarget.tsx"
+  - "frontend/src/cloudChatAccess/paneText.ts"
   - "src-tauri/src/cloud_chat_gpu_pane/gl_loader.rs"
   - "src-tauri/src/cloud_chat_gpu_pane/linux/**"
   - "frontend/src/cloudChatAccess/paneKeys.ts"
@@ -34,22 +37,48 @@ paths:
   CJK are items.id=1076.
 - Every forwarded input goes through inputQueue.ts's `sendInput`, one at a time,
   or two invokes can arrive out of order.
+- A script (`execute_java_script`) is not ordered with keys and IME calls: a
+  busy page runs input sent later first. tests/cef_key_input.rs therefore never
+  reads after a fixed wait (items.id=1101): `js` waits for the script's answer,
+  `value` for the answer to a last F24 key-up. A new step there does the same.
 
 ### Composed text (items.id=1076)
+- Each pane and popup is typed into through a hidden textarea
+  (`PaneTextTarget`), so an input method has a real field. A pointer-down on
+  the hit layer focuses it; `onMouseDown` there is prevented, or the webview
+  takes the focus back. What its events send is `paneText.ts`.
+- wry switches preedit off on every webview. On X11 the composed text then
+  stands only in the input method's window: no box or pane gets it and a click
+  elsewhere loses it. `webview_preedit::restore_on_x11` switches it back on for
+  QR's webview, X11 only; Fcitx's window still follows the cursor. A test page
+  in bare WebKitGTK has preedit ON: it does not show this.
+- Recorded order, WebKitGTK with Fcitx 5 (paneText.test.ts): the text is on
+  `compositionend`; GTK's own dead keys end empty and then `insertText`; some
+  punctuation is `insertText` with no composition. A click commits before
+  `pointerdown`. `blur()` does not end a composition. Never empty the textarea
+  mid-composition: the input method stops composing.
+- A key-up goes to CEF only for a key-down that did, so the Enter or Escape
+  that ends a composition never reaches the page.
+- A pointer-down, a blur or a popup opening over a pane sends Finish for a
+  composition still open, then ignores what the input method reports for it.
 - `forward_pane_text`/`forward_popup_text` carry `text_input::TextInput` to
   CEF's IME calls (`key_input::send_text`), held behind a pending paste like
-  keys. No frontend sends it yet (U3).
+  keys.
 - text_input.rs compiles on every platform (the commands and `PaneCommand`
   name it); key_input.rs is Linux-only and re-exports the two types.
+- The textarea refuses the webview's edit menu (the Menu key would open it,
+  items.id=1088 allowing it on any textarea).
 - Every send goes through `Compositions::admit`: Chromium takes an empty
   composition, or a cancel, with none live to mean "delete the selection".
   tests/cef_key_input.rs shows it.
 - Menu Paste cancels a live composition; a new popup finishes the pane's.
-- The page can end a composition by itself (a click in it), which QR does
-  not learn: the frontend must send Finish before forwarding a click.
 - Composed text is `Composed`, whose `Debug` prints none of it.
 - `cloud-chat-caret` carries the last composed character's box in view pixels
-  (provider id, popup flag, numbers).
+  (provider id, popup flag, numbers); the textarea goes to its right edge
+  divided by `devicePixelRatio`, and the input method's candidate window
+  follows the textarea.
+- xdotool in a nested Xwayland loses held modifiers (a focused div too): it
+  cannot test chords.
 
 ### Frame pacing and popups inside popups (items.id=1076)
 - A popup is paced by CEF (`render::configure_popup`), a pane by QR
@@ -62,6 +91,24 @@ paths:
   closes when the pane navigates.
 - A popup opens no popup: CEF's default was a native window sharing the first
   popup's client. A new tab from a click still goes to the system browser.
+
+### Redraw timer (items.id=1093)
+- The pane host redraws every 16 ms only while a pane is open (`RedrawTimer`, pane_host.rs); with
+  none, the main thread does not wake for Cloud Chat. Each redraw runs `tick` and the panes' begin
+  frames, so a pane with no timer freezes.
+- `RedrawTimer::pane_opened` is the only place the open-pane count goes up. Do not count a pane open
+  any other way (a test scans for it).
+
+### Right-click link (items.id=1093)
+- A right-click on a link adds "Open {host} in your browser", first in the menu. Only what
+  `nav_hosts::openable` accepts gets it (`ExternalLink::of`, the one gate). The page stays.
+- The host is shown in ASCII (punycode). Past 71 characters the START is cut: one label, its dot and
+  a suffix such as `.co.uk` always fit.
+- The URL stays in Rust (never to the frontend) and is never logged: host only.
+- `menu_choice` (pane_host.rs) is what an answered menu does; only the entry's own command opens.
+  It is `MenuId::USER_FIRST`, never passed to CEF.
+- A `NativeMenu` label is literal text: no platform may read `_` or `&` in it as a shortcut.
+- A link that loads in the same page is unchanged; there is no "Copy link" (not in Release 1).
 
 ### Failures
 - A missing libGLESv2 or libEGL, or a wgpu setup error or panic, in the GLArea's

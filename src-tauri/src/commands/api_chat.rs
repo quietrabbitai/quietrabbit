@@ -542,7 +542,8 @@ pub async fn send_api_chat_message(
     let outbound = match step {
         ReviewStep::Send(text) => text,
         ReviewStep::AskUser(review_key) => {
-            return Ok(SendApiChatOutcome::ReviewRequired { review_key })
+            review_registry.set_provider(&review_key, &destination.provider_id);
+            return Ok(SendApiChatOutcome::ReviewRequired { review_key });
         }
         ReviewStep::Stop(code) => return Err(stop(code)),
     };
@@ -1196,6 +1197,7 @@ mod tests {
                 review_tier: crate::conductor::privacy::types::ReviewTier::High,
                 fact_key: None,
                 allowed: Default::default(),
+                same_as: None,
             }],
             ..Default::default()
         }

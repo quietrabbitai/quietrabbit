@@ -38,6 +38,8 @@ import type { DevicePrivacyLevel } from '../bindings'
 import { EMPTY_FORMS, formsFor, isRetryable, type DeviceForms, type HeldForms } from './deviceLibraryRules'
 import { useDeviceLibrary, type DeviceActionError } from './useDeviceLibrary'
 import './DeviceLibrary.css'
+import { HeldNotice } from '../navShell/HeldNotice'
+import { mayBeSavedAnyway, notSavedKind, notSavedText, type HeldText } from '../lib/heldDetail.ts'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
 
 export interface DeviceLibraryProps {
@@ -63,6 +65,8 @@ function errorText(t: TFunction, error: DeviceActionError): string {
       return t('navShell.chat.devices.error.runsRunning')
     case 'unavailable':
       return t('navShell.chat.devices.error.unavailable')
+    case 'not_saved':
+      return notSavedText(t as unknown as HeldText, notSavedKind(error.message) ?? 'password')
     case 'other':
       return t('navShell.chat.devices.error.other', { message: sharedErrorText(t, error.message) })
   }
@@ -134,6 +138,17 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
       {error && (
         <p role="alert" className="device-library__error">
           {errorText(t, error)}
+          {lib.refused !== null && mayBeSavedAnyway(lib.refused.kind) && (
+            <button
+              type="button"
+              disabled={lib.busy}
+              onClick={() =>
+                lib.refused && void lib.saveFact(lib.refused.field, lib.refused.value, true)
+              }
+            >
+              {t('navShell.held.notOne')}
+            </button>
+          )}
         </p>
       )}
 
@@ -290,6 +305,14 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
                             {t('navShell.chat.devices.keptOut')}
                           </span>
                         )}
+                        {f.held !== null && (
+                          <HeldNotice
+                            key={f.id}
+                            held={f.held}
+                            busy={lib.busy}
+                            onRelease={() => void lib.releaseFact(f.id)}
+                          />
+                        )}
                         <button
                           type="button"
                           disabled={lib.busy}
@@ -354,6 +377,15 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
               )}
 
               <h5 className="device-library__section">{t('navShell.chat.devices.level.heading')}</h5>
+              {/* items.id=1088: the line at the top is out of sight from here. */}
+              {lib.unsavedLevels.includes(sheet.device.handle) && (
+                <p role="alert" className="device-library__error">
+                  {t('navShell.chat.devices.levelUnsaved', {
+                    name: sheet.device.display_name,
+                    level: levelCopy(t, sheet.device.privacy_level).label,
+                  })}
+                </p>
+              )}
               <fieldset className="device-library__levels" disabled={lib.busy}>
                 <legend className="device-library__label">{t('navShell.chat.devices.level.legend')}</legend>
                 {LEVELS.map((level) => (

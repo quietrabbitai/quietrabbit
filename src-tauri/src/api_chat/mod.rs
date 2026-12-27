@@ -24,7 +24,7 @@ use crate::conductor::tokens::ExternalAccess;
 use crate::spend::codes::Code;
 
 /// The Focus every API conversation runs. Created lazily per Persona at the
-/// first bind (not seeded, items.id=687) and never `is_quick_ask`.
+/// first bind (not seeded, items.id=687).
 pub const API_CHAT_FOCUS_ID: &str = "api-chat";
 
 /// The provider and model a run is bound to. Carried on `FocusRun` the way

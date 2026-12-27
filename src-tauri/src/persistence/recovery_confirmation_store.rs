@@ -84,6 +84,8 @@ pub async fn record(
     .execute(&mut conn)
     .await?;
     conn.close().await?;
+    // items.id=1083: a confirmation is on record again.
+    crate::auth::keys_salvage::forget_confirmation_lost(user_id);
     Ok(())
 }
 
@@ -125,7 +127,8 @@ mod tests {
     }
 
     /// Nothing exports, imports or syncs the confirmations (items.id=637): no
-    /// other source names the table, except migrations.rs's tests.
+    /// other source names the table, except migrations.rs's tests and the
+    /// copy into the file that replaces a damaged one (items.id=1083).
     #[test]
     fn only_this_store_reads_or_writes_the_table() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -149,6 +152,8 @@ mod tests {
         assert_eq!(
             named,
             [
+                "auth/keys_salvage.rs",
+                "auth/keys_salvage_tests.rs",
                 "persistence/migrations.rs",
                 "persistence/recovery_confirmation_store.rs"
             ]

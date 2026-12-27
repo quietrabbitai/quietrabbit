@@ -10,7 +10,7 @@
 # rows once they're built. Part 1 itself creates no Topic against this
 # focus_id — it only confirms this file loads and validates.
 #
-# Single step, quick-ask-shaped (see quick-ask.focus's own header): there is
+# Single step, shaped like plain chat (quiet-rabbit-chat.focus): there is
 # no schema-supported "inert" step_type in this codebase (StepType in
 # conductor/tokens.rs has exactly three variants -- generate,
 # voice_transform, post_process -- and executor.rs doesn't branch on it), so
@@ -19,9 +19,8 @@
 # ever actually invoked.
 #
 # guides: qr-admin-guide is a forward reference with no backing .guide file
-# yet, same as quick-ask.focus's own quick-ask-guide reference -- the
-# runtime's guide resolution tolerates a missing guide file by design
-# (_load_guide_versions() returns {}, no crash).
+# yet -- the runtime's guide resolution tolerates a missing guide file by
+# design (_load_guide_versions() returns {}, no crash).
 
 id: qr-admin
 display_name: QR Admin

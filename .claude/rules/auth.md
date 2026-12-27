@@ -40,9 +40,10 @@ paths:
 - While the app is open without a confirmed phrase, navShell/PhraseReminder.tsx stays at the top. It has
   no dismiss, and it is in the layout column so the native Cloud Chat pane starts under it.
   After a check that never answered it says so and has no button: a new phrase could replace a good one.
-- An unreadable integration_keys.db stops at sign-in, before the gate (login migrates it); a restore by
-  phrase sets it aside, and the gate then asks for a new phrase.
-- Nothing exports, imports or syncs the table (a scan test). It goes with the account folder.
+- A damaged integration_keys.db is set aside and made again at sign-in and inside a restore (items.id=1083,
+  below). Its confirmation row is carried if readable; a restore records it into the new file.
+- Nothing exports, imports or syncs the table (a scan test; the salvage of a damaged keys file is the one
+  other writer). It goes with the account folder.
 
 ## Password-hash cost bounds (items.id=1091)
 The cost in user_salts is read from the unencrypted shared.db, so auth/kdf.rs derive_password_key
@@ -51,6 +52,14 @@ before it allocates, and never substitutes its own. Every account was written wi
 (64 MiB, 3, 4). Raising a default past a cap needs the cap raised; lowering one under the floor locks
 accounts out. The floor is off under cfg(test) (unit tests derive cheaply); the shipped floor is
 checked by tests/kdf_cost_bounds.rs. The cap always holds.
+
+## Typed secrets: printing and wiping (items.id=1091, audit L-3)
+- A command wraps a typed password or phrase in Zeroizing before anything that can return.
+  tests/secret_names.rs reads the source: a password, passphrase, mnemonic or recovery-word name with
+  a plain owned type, or on a type that derives Debug, fails it. Its EXCEPTIONS list takes a reason.
+- NewRecoveryPhrase and WordAnswer go through the IPC layer as String: redacting Debug, wiped on drop.
+- A stored cost outside the bounds answers password_settings_refused from
+  commands/key_rotation.rs::verify_password; the document export password check still says internal.
 
 ## Account lockout (items.id=632, decisions.id=856 and 975)
 - The policy is auth/lockout.rs: 5 counted failures in 15 minutes lock a key for 5 minutes; each further
@@ -141,6 +150,43 @@ shared.db is plaintext and writable by anything running as the user.
 - The staged MAC is checked before promotion; the read-back checks the live one. A rotation that
   staged none (promoted before shared_051) owes none, or it could never finish.
 - sharing_keypair envelopes refuse a low-order recipient or ephemeral key (was_contributory).
+
+## Damaged account files (items.id=1083)
+- Sign-in (auth/account_files.rs): a damaged integration_keys.db or cloud_chat_cookies.db is renamed
+  `<name>.damaged-e<epoch>` and made again. Pages that do not authenticate count only when another database
+  opens under the key; a structure-only failure proves the key itself. Busy, disk full and a newer schema
+  move nothing. Never tell a wrong password as damage.
+- auth/keys_salvage.rs copies what can be read, table by table, on a fresh connection each (SQLCipher answers
+  nothing more after one bad page). TABLES lists what each table may carry: never a consent, never an
+  unattended approval, only refusals of providers, no push hash. A NEW KEYS TABLE MUST BE ADDED THERE (a
+  test fails otherwise). The sharing identity (identity_key) and persona_share_keys cross together or not at
+  all: a lost record with the identity kept would let an old grant be accepted again. The set-aside file is opened read-only. `.salvage` and `.rebuild` make it
+  repeatable after a stop.
+- A restore or resume must salvage inside set_aside_damaged, before the old key is gone, and must not replace
+  a keys file that already opens under the new key.
+- What was lost is told from users/<id>/account_files.notice (codes only), merged into the damaged-data
+  notice.
+- One damaged Persona file: commands/persona_files.rs, only on the person's click. Setting personal.db aside
+  deletes its owner share rows first.
+- persistence/shared_spare.rs: instance/shared.spare.db, used only when shared.db is damaged, missing or
+  without accounts while account folders exist. Written at startup, sign-in, after a key change, and (in the
+  background, `request`) after a change that tightens something: Focus settings, collection consent, provider
+  criteria, catalog apply or rollback, group removal or re-key, view-share withdrawal. A NEW USER-DRIVEN WRITE
+  TO shared.db THAT TIGHTENS A LIMIT, CONSENT OR SHARE MUST CALL IT. A failed write keeps the old spare,
+  except after a key change (its wrap is of a dead key). A withdrawn view share is also recorded in
+  instance/shared.withdrawn before the commit and applied again on restore (with status accepted: the sweep
+  sends a withdrawal for accepted shares only). Synced shares have no withdrawal yet; one that is added
+  needs the same record. No new account is offered or made
+  while account folders exist (`account_list_lost`).
+- With nothing of a keys file readable the notice is one sentence (`settings_unreadable`), not the list.
+- Persona names: persistence/persona_label_store.rs keeps a second copy of name, type and colour in each
+  Persona's personal.db (personal_020). persona_registry stays the authority; the copy is read only for a
+  Persona with no registry row, at sign-in and after personal.db is set aside, then `names` is in the notice
+  only if some stayed lost. Only that file names the table (test), so nothing carries it off the computer.
+  Nothing changes a Persona's type today. WHOEVER ADDS A RENAME OR TYPE CHANGE MUST WRITE THE COPY TOO, and
+  must not let an older copy restore a looser type.
+- No raw database or file-system text reaches a screen: bindings' typedError goes through
+  frontend/src/lib/commandError.ts; a `catch` of a thrown error uses `thrownText`.
 
 ## Files in use during a key change (items.id=798, review AUTH-7)
 - On Windows, OS errors 5, 32 and 33 (another program has the file open) are transient: the item's

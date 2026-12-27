@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use tauri::{Emitter, Manager};
-use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tokio::sync::{Mutex, RwLock};
 
 use quietrabbit_lib::commands::model_install::PullCancellationRegistry;
@@ -36,10 +36,23 @@ fn abort_startup(app: &tauri::AppHandle, message: &str, consequence: &str) {
         let _ = window.hide();
     }
     app.dialog()
-        .message(format!("{message}\n\n{consequence}"))
+        .message(quietrabbit_lib::support::startup_message(
+            message,
+            consequence,
+        ))
         .title("Quiet Rabbit could not start")
         .kind(MessageDialogKind::Error)
-        .show(|_| {
+        // "Get help" is the first button: on Linux, closing the box counts as
+        // the second one (items.id=1083).
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Get help".into(),
+            "Close".into(),
+        ))
+        .show(|help| {
+            quietrabbit_lib::support::answer_startup_message(
+                help,
+                &quietrabbit_lib::provider_credentials::opener::SystemOpener,
+            );
             // SAFETY: _exit only terminates the process; nothing here depends
             // on destructors or atexit handlers running.
             unsafe {
@@ -409,9 +422,10 @@ async fn async_main() {
                         }
                     }
                     if let Err(e) = prepared {
+                        log::error!("main: the data directory {dir:?} could not be created: {e}");
                         abort_startup(
                             app.handle(),
-                            &format!("Could not create the data directory {dir:?}: {e}"),
+                            "Could not create the data directory.",
                             NEEDS_DATA_DIRECTORY,
                         );
                         return Ok(());
@@ -449,6 +463,38 @@ async fn async_main() {
                         // fn on a multi-thread runtime (this project's
                         // tokio dependency uses the "full" feature set,
                         // which includes rt-multi-thread).
+                        // items.id=1083: before the migration creates or
+                        // touches shared.db.
+                        let recovered = tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(
+                                quietrabbit_lib::persistence::shared_spare::recover(
+                                    &quietrabbit_lib::providers::utils::get_data_root(),
+                                ),
+                            )
+                        });
+                        use quietrabbit_lib::persistence::shared_spare::Outcome;
+                        let wrong = match recovered {
+                            Ok(Outcome::Fine | Outcome::Restored) => None,
+                            Ok(Outcome::DamagedNoSpare) => Some(
+                                "Quiet Rabbit's main file is damaged and there is no spare copy.",
+                            ),
+                            Ok(Outcome::MissingNoSpare) => Some(
+                                "Quiet Rabbit's main file is missing and there is no spare copy, \
+                                 but there are accounts on this computer.",
+                            ),
+                            Err(e) => {
+                                log::error!("main: couldn't use the spare copy: {e}");
+                                Some("Quiet Rabbit couldn't restore its main file from the spare copy.")
+                            }
+                        };
+                        if let Some(message) = wrong {
+                            abort_startup(
+                                app.handle(),
+                                message,
+                                "Don't delete anything.",
+                            );
+                            return Ok(());
+                        }
                         let migration_result = tokio::task::block_in_place(|| {
                             tokio::runtime::Handle::current().block_on(
                                 quietrabbit_lib::persistence::migrations::migrate_shared_db(),
@@ -538,15 +584,21 @@ async fn async_main() {
                                 // Efficiency 1 Fix A: the key epoch check of every
                                 // store open reads through this pool.
                                 quietrabbit_lib::auth::epoch_guard::register_shared_pool(&pool);
+                                tokio::task::block_in_place(|| {
+                                    tokio::runtime::Handle::current().block_on(
+                                        quietrabbit_lib::persistence::shared_spare::refresh(&pool),
+                                    )
+                                });
                                 app.manage(pool);
                             }
                             // PROC-8: without the pool every command and sweep
                             // that touches shared.db panics, and the restarted
                             // sweeps panic again; stop startup visibly instead.
                             Err(e) => {
+                                log::error!("main: the shared database could not be opened: {e}");
                                 abort_startup(
                                     app.handle(),
-                                    &format!("Could not open the shared database: {e}"),
+                                    "Could not open the shared database.",
                                     "Quiet Rabbit cannot start without it.",
                                 );
                                 return Ok(());
@@ -555,9 +607,10 @@ async fn async_main() {
                     }
                 }
                 Err(e) => {
+                    log::error!("main: the data directory could not be resolved: {e}");
                     abort_startup(
                         app.handle(),
-                        &format!("Could not resolve the data directory: {e}"),
+                        "Could not find the data directory.",
                         NEEDS_DATA_DIRECTORY,
                     );
                     return Ok(());
@@ -1050,6 +1103,22 @@ async fn async_main() {
                 },
             );
 
+            // items.id=1098: gives past messages the vectors search by meaning
+            // compares, when nothing else runs (chat_search/indexer.rs).
+            let chat_index_handle = app.handle().clone();
+            quietrabbit_lib::task_supervision::spawn_supervised(
+                "chat_search_index",
+                true,
+                move || quietrabbit_lib::chat_search::indexer::run(chat_index_handle.clone()),
+            );
+
+            // items.id=1090: reads the text of imported images, once the image
+            // reader is installed and nothing else runs (image_text.rs).
+            let image_text_handle = app.handle().clone();
+            quietrabbit_lib::task_supervision::spawn_supervised("image_text", true, move || {
+                quietrabbit_lib::image_text::run(image_text_handle.clone())
+            });
+
             Ok(())
         })
         // No Moved/Resized handling here anymore (items.id=202 real
@@ -1346,10 +1415,13 @@ async fn async_main() {
             let main_window = app_handle
                 .get_webview_window("main")
                 .expect("quietrabbit: main window not found on RunEvent::Ready");
+            // items.id=1076: wry's preedit setting hides composed text on X11.
+            #[cfg(target_os = "linux")]
+            quietrabbit_lib::webview_preedit::restore_on_x11(&main_window);
             // items.id=646: with CEF unavailable there is nothing to composite,
-            // so the pane host (GLArea, wgpu) and its redraw timer are skipped.
-            // items.id=1010: a skipped host (None) gets neither the rig hooks
-            // nor the redraw timer.
+            // so the pane host (GLArea, wgpu) is skipped. items.id=1010: a
+            // skipped host (None) gets no rig hooks either. The pane host
+            // runs its own redraw timer while a pane is open (items.id=1093).
             #[cfg(target_os = "linux")]
             let open_pane_count =
                 if quietrabbit_lib::cloud_chat_gpu_pane::bootstrap::cef_available() {
@@ -1360,36 +1432,15 @@ async fn async_main() {
                 } else {
                     None
                 };
-            #[cfg(target_os = "linux")]
+            // items.id=860: debug-only rig hooks (scratch runs); absent flags change
+            // nothing. DEV-ONLY: compiled out of release builds (tests/rig_gate.rs).
+            #[cfg(all(target_os = "linux", debug_assertions))]
             if let Some(open_pane_count) = open_pane_count {
-                // items.id=860: debug-only rig hooks (scratch runs); absent flags change
-                // nothing. DEV-ONLY: compiled out of release builds (tests/rig_gate.rs).
                 #[cfg(debug_assertions)]
-                quietrabbit_lib::rig_hooks::spawn_from_process_args(
-                    app_handle,
-                    open_pane_count.clone(),
-                );
-
-                // Replaces the old freeze-bug heartbeat thread (a 16ms
-                // run_on_main_thread(|| {}) loop whose entire purpose was
-                // forcing tao's own blocking GTK loop to notice a SECOND,
-                // GTK-invisible winit/Wayland connection -- see pane_host.rs's
-                // module docs on why that whole problem class no longer
-                // exists). This timeout is a real, first-class GSource on
-                // GTK's own main loop -- not a workaround for a blind spot,
-                // just the normal way to drive a periodic redraw. Gated on
-                // open_pane_count > 0 for the same on-demand-cost reason as
-                // before (items.id=223): a user who never opens Cloud Chat pays
-                // nothing here. 16ms matches the old cadence (~60fps) and
-                // CEF's own windowless_frame_rate: 60 (pane_host.rs).
-                glib::source::timeout_add_local(std::time::Duration::from_millis(16), move || {
-                    let count = open_pane_count.load(std::sync::atomic::Ordering::Relaxed);
-                    if count > 0 {
-                        quietrabbit_lib::cloud_chat_gpu_pane::pane_host::queue_draw();
-                    }
-                    glib::ControlFlow::Continue
-                });
+                quietrabbit_lib::rig_hooks::spawn_from_process_args(app_handle, open_pane_count);
             }
+            #[cfg(all(target_os = "linux", not(debug_assertions)))]
+            let _ = open_pane_count;
 
             // items.id=842: SIGINT, SIGTERM and SIGHUP leave through the
             // same path a window close does (ExitRequested, RunEvent::Exit,

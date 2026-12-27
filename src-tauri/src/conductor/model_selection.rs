@@ -172,6 +172,17 @@ pub async fn resolve_hosted_model(
                 log::warn!("model selection lookup failed: {e}");
                 ModelError::Store
             })?;
+    // items.id=731: with no choice of their own, a user stays on the model they
+    // first agreed to, so a moved catalog default moves nobody.
+    let followed = match selection {
+        Some(_) => None,
+        None => spend_store::get_followed_model_conn(&mut keys_conn, provider_id)
+            .await
+            .map_err(|e| {
+                log::warn!("followed model lookup failed: {e}");
+                ModelError::Store
+            })?,
+    };
     drop(keys_conn);
 
     let default_model = provider_store::get_default_model(pool, provider_id)
@@ -181,9 +192,13 @@ pub async fn resolve_hosted_model(
             ModelError::Store
         })?;
 
-    let Some(selection) = selection else {
-        let model = default_model.ok_or(ModelError::NoModel)?;
-        return curated(model, ModelOrigin::Default, None);
+    let (model_id, source) = match (selection, followed) {
+        (Some(s), _) => (s.model_id, Some(s.source)),
+        (None, Some(id)) => (id, None),
+        (None, None) => {
+            let model = default_model.ok_or(ModelError::NoModel)?;
+            return curated(model, ModelOrigin::Default, None);
+        }
     };
 
     resolve_model_id(
@@ -192,8 +207,8 @@ pub async fn resolve_hosted_model(
         key_hex,
         provider_id,
         default_model.as_ref(),
-        &selection.model_id,
-        Some(selection.source),
+        &model_id,
+        source,
     )
     .await
 }

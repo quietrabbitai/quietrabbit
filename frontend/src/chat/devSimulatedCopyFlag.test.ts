@@ -32,8 +32,8 @@ assert.deepEqual(
 
 // Round-trips through the real decision-application code.
 const applied = applyCopyDecisions(text, payload.spans, [
-  { span_id: 'sim-1', decision: 'generalize', suggestion_text: '[a person]', user_modified_text: null, category: 'private_person', fact_key: null, save_for_persona: false },
-  { span_id: 'sim-2', decision: 'keep_private', suggestion_text: null, user_modified_text: null, category: 'private_email', fact_key: null, save_for_persona: false },
+  { span_id: 'sim-1', decision: 'generalize', suggestion_text: '[a person]', user_modified_text: null, category: 'private_person', fact_key: null, remember: 'no' },
+  { span_id: 'sim-2', decision: 'keep_private', suggestion_text: null, user_modified_text: null, category: 'private_email', fact_key: null, remember: 'no' },
 ])
 assert.equal(applied, '[a person] Café Ana today [removed]')
 
@@ -50,7 +50,7 @@ assert.equal(buildSimulatedFlag('a b', 'r', 1).payload?.spans.length, 0)
   const out = applyAllCopyDecisions(
     text,
     p2.spans,
-    [{ span_id: 'sim-1', decision: 'generalize', suggestion_text: '[a person]', user_modified_text: null, category: 'private_person', fact_key: null, save_for_persona: false }],
+    [{ span_id: 'sim-1', decision: 'generalize', suggestion_text: '[a person]', user_modified_text: null, category: 'private_person', fact_key: null, remember: 'no' }],
     a2,
   )
   assert.equal(out, '[a person] Café Ana today [removed]')

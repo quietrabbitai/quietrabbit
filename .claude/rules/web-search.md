@@ -10,7 +10,7 @@ paths:
 ## Web Search (items.id=939, decisions.id=1007 and its two addenda)
 QR drafts a search, the user sees the exact text and approves, edits or cancels, and QR opens it in
 DuckDuckGo in the system browser. QR reads and stores no results. No key, account or cost. QR chat
-(Focus quick-ask) only.
+(Focus quiet-rabbit-chat) only.
 - PATH. send_message cancels any detection, then after a saved ordinary reply (status awaiting_feedback,
   no crisis flag on the turn) detect.rs runs in its own task: intent call, ceiling, private-detail check,
   card. web-search-card (persona_id, context_key, no text) tells the webview to fetch it.
@@ -26,11 +26,12 @@ DuckDuckGo in the system browser. QR reads and stores no results. No key, accoun
   writes nothing). It is aborted by a new message (send_message, send_api_chat_message, submit_focus_run,
   resume_run), a left or archived chat, every lock (idle_timeout::lock_session) and writer_gate::begin_drain.
   An epoch counter stops a late detection from starting or publishing. A new lock or clear path must call it.
-- CHECK (check.rs). Privacy Filter spans plus every current entity_facts value. Fails closed in debug
+- CHECK (check.rs). Privacy Filter spans, every current entity_facts value and the high-risk patterns
+  (high-risk-details.md). Fails closed in debug
   builds too: no filter, a failure or unreadable values give a one-line notice and nothing to send. Only
-  the filter's types and saved values are caught (a health topic with no name is not), and a saved
+  the filter's types, saved values and the patterns are caught (a health topic with no name is not), and a saved
   value under 4 characters is not matched (carry_scan::MIN_VALUE_CHARS).
-- CEILING. focus_settings(persona, quick-ask).max_permitted_tier. local_only or unreadable: one line, no
+- CEILING. focus_settings(persona, quiet-rabbit-chat).max_permitted_tier. local_only or unreadable: one line, no
   search; checked again at open. The .focus max_routing_tier is not read here (it would forbid all).
 - APPROVAL. Memory only, single use, per user, Persona, chat and run. No command takes an address, and
   answer_web_search takes an id and a button, not text. An edit is checked again and becomes a new offer.
@@ -38,7 +39,10 @@ DuckDuckGo in the system browser. QR reads and stores no results. No key, accoun
   Opening goes through provider_credentials::opener (a scan pins that only it asks the OS).
 - RECORD. The disclosure row is written before the browser opens; no row, no open. disclosure_log.
   search_query (personal_015) keeps the approved text: a RECORDED EXCEPTION to the "no raw value in the
-  disclosure log" rule, for this column only. A launcher that starts and then fails is not detected, so
+  disclosure log" rule, for this column only. Its high-risk details are NOT kept: each is stored as its
+  kind in brackets ([card number]), in DbSearchLog, the one writer (items.id=1087, decisions.id=1012
+  addendum (10)); what opens is unchanged. A check that cannot run writes no row, so nothing opens. Rows
+  written earlier are not rewritten. A launcher that starts and then fails is not detected, so
   Copy is always shown.
 - THE CARD AND THE TRANSCRIPT. The card shortens the transcript. ChatPane's ResizeObserver keeps a
   transcript that showed its end at its end (webSearchRules.keepsEnd) and leaves a scrolled-up one.

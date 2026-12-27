@@ -835,6 +835,7 @@ mod tests {
     const V3: &str = include_str!("../../schema/personal_003.sql");
     const V11: &str = include_str!("../../schema/personal_011.sql");
     const V7: &str = include_str!("../../schema/personal_007.sql");
+    const V19: &str = include_str!("../../schema/personal_019.sql");
 
     async fn test_db() -> SqliteConnection {
         let mut conn = SqliteConnectOptions::new()
@@ -842,7 +843,7 @@ mod tests {
             .connect()
             .await
             .expect("in-memory connection failed");
-        for schema in [V1, V2, V3, V7, V11] {
+        for schema in [V1, V2, V3, V7, V11, V19] {
             for stmt in parse_statements(schema) {
                 sqlx::query(&stmt)
                     .execute(&mut conn)

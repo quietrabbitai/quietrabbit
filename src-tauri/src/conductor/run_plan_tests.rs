@@ -275,7 +275,7 @@ async fn no_shipped_focus_but_the_writing_assistant_has_a_model_block_or_a_plan(
         // items.id=903: the Writing Assistant is built on model blocks (its plan is
         // tested with the Focus); every other shipped Focus has none.
         let mut ids: Vec<String> = [
-            "quick-ask",
+            "quiet-rabbit-chat",
             "research-and-buy",
             "role-assessment",
             "qr-admin",
@@ -953,7 +953,6 @@ fn another_mode_is_listed_with_the_strategy_it_would_take() {
 use crate::persistence::integration_keys_store::{self, QR_HOSTED_KEY_TYPE};
 use crate::persistence::provider_spend_store as spend_store;
 use crate::providers::loopback_test_server::{Canned, LoopbackServer};
-use crate::spend::disclosure::attributes_hash;
 use crate::spend::estimate::worst_case;
 use crate::spend::price::{resolve_price, PriceQuote};
 
@@ -1085,11 +1084,17 @@ pub(crate) async fn hosted_rig(pool: &sqlx::SqlitePool, price: Option<&str>) -> 
     let texts = crate::persistence::provider_store::list_model_pricing_text(pool, HOST)
         .await
         .unwrap();
-    let hash = attributes_hash(&provider, &models, &texts);
     let mut conn = spend_store::open(SPEND_USER, &key_hex).await.unwrap();
-    spend_store::insert_consent_conn(&mut conn, HOST, &hash, true, chrono::Utc::now())
-        .await
-        .unwrap();
+    crate::spend::consent_check::consent_to_default(
+        &mut conn,
+        crate::spend::consent_terms::CatalogRows {
+            provider: &provider,
+            models: &models,
+            pricing_texts: &texts,
+        },
+        true,
+    )
+    .await;
     key_hex
 }
 

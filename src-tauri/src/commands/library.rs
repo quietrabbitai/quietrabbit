@@ -52,6 +52,7 @@ use tauri::State;
 
 use crate::auth::registry::{key_hex, KeyRegistry};
 use crate::persistence::focus_settings_store;
+use crate::persistence::message_store;
 use crate::persistence::output_store;
 
 /// Whether the Focus owning `focus_id` is in 'protected' profile, per
@@ -101,13 +102,47 @@ pub struct OutputInfo {
     pub document_relationship: String,
     pub parent_output_id: Option<String>,
     pub superseded_by: Option<String>,
-    /// Set on the finalized->potentially-stale Export transition
+    /// The Focus the document belongs to, and the one a new version of it is
+    /// imported into (items.id=1088). `focus_slug` is null on a document made
+    /// here, whose Focus is its run's.
+    pub home_focus_id: String,
+    /// The start of the chat message this output answered, to name it by
+    /// (items.id=1088). Read on each call from the Persona's messages; null for an
+    /// import, a run with no chat, or a chat since deleted.
+    pub request_snippet: Option<String>,
+    /// Set when the document was last saved to a file (items.id=1051)
     /// (decisions.id=421/826), cleared on return. Library's "Exported:
     /// [date][time]" label (items.id=557) is sourced from this field.
     pub exported_at: Option<String>,
+    /// items.id=1090: why an imported document has no searchable text
+    /// (output_store::TEXT_STATE_*). Read for get_output only; null on the
+    /// list commands.
+    pub text_state: Option<String>,
+}
+
+/// Fills `request_snippet`. A messages file that cannot be read leaves the names
+/// to the outputs' own text rather than failing the Library.
+async fn with_requests(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    mut outputs: Vec<OutputInfo>,
+) -> Vec<OutputInfo> {
+    let run_ids: Vec<String> = outputs.iter().map(|o| o.focus_run_id.clone()).collect();
+    if run_ids.is_empty() {
+        return outputs;
+    }
+    if let Ok(found) = message_store::request_snippets(user_id, persona_id, key_hex, &run_ids).await
+    {
+        for output in &mut outputs {
+            output.request_snippet = found.get(&output.focus_run_id).cloned();
+        }
+    }
+    outputs
 }
 
 fn to_output_info(record: output_store::OutputRecord) -> OutputInfo {
+    let home_focus_id = visibility_focus_id(&record).to_owned();
     OutputInfo {
         id: record.id,
         focus_run_id: record.focus_run_id,
@@ -124,6 +159,9 @@ fn to_output_info(record: output_store::OutputRecord) -> OutputInfo {
         document_relationship: record.document_relationship,
         parent_output_id: record.parent_output_id,
         superseded_by: record.superseded_by,
+        text_state: None,
+        home_focus_id,
+        request_snippet: None,
         exported_at: record.exported_at,
     }
 }
@@ -225,7 +263,7 @@ pub async fn list_outputs(
         }
     }
 
-    Ok(visible)
+    Ok(with_requests(&user_id, &persona_id, &key_hex_str, visible).await)
 }
 
 /// Enforces focus_settings.focus_profile visibility -- an output owned by a
@@ -262,7 +300,24 @@ pub async fn get_output(
         return Err("not_found".to_string());
     }
 
-    Ok(to_output_info(record))
+    // Asked of the stored text, so a PDF imported before there was a mark
+    // says it too.
+    let pdf_no_text = record.original_filename.as_deref().is_some_and(|name| {
+        crate::commands::ingest::is_pdf_without_text(name, record.content.as_deref())
+    });
+    let mut info = to_output_info(record);
+    // Only an explanation beside an empty document: a failed lookup leaves it out.
+    if pdf_no_text {
+        info.text_state = Some(output_store::TEXT_STATE_PDF_NO_TEXT.to_owned());
+    } else if info.content.is_none() {
+        info.text_state = output_store::text_state(&user_id, &persona_id, &key_hex_str, &output_id)
+            .await
+            .unwrap_or(None);
+    }
+    with_requests(&user_id, &persona_id, &key_hex_str, vec![info])
+        .await
+        .pop()
+        .ok_or_else(|| "not_found".to_string())
 }
 
 /// Forward set of `output_id` -- every row that names it as predecessor
@@ -304,7 +359,7 @@ pub async fn list_forward_links(
         }
     }
 
-    Ok(visible)
+    Ok(with_requests(&user_id, &persona_id, &key_hex_str, visible).await)
 }
 
 /// Backward link for an `update`-type row -- the row it superseded, if any
@@ -345,7 +400,10 @@ pub async fn get_predecessor(
             if is_protected(&pool, &persona_id, visibility_focus_id(&record)).await? {
                 Ok(None)
             } else {
-                Ok(Some(to_output_info(record)))
+                let info = vec![to_output_info(record)];
+                Ok(with_requests(&user_id, &persona_id, &key_hex_str, info)
+                    .await
+                    .pop())
             }
         }
     }
@@ -447,37 +505,6 @@ pub async fn restore_output(
         output_store::ArchiveChange::Changed { status } => Ok(Some(status)),
         output_store::ArchiveChange::Unchanged => Ok(None),
     }
-}
-
-/// Fires the Library Export action (decisions.id=421/826, items.id=557):
-/// finalized -> potentially-stale, stamps exported_at. Same shape as
-/// delete_output above -- no is_protected check, matching that command's
-/// existing precedent for a mutating Library command (unlike the read-path
-/// get_output/list_outputs above, which do check it).
-#[tauri::command]
-#[specta::specta]
-pub async fn export_output(
-    output_id: String,
-    persona_id: String,
-    key_registry: State<'_, KeyRegistry>,
-    pool: tauri::State<'_, sqlx::SqlitePool>,
-) -> Result<(), String> {
-    // items.id=638: the account comes from the session, never from the webview.
-    let user_id = crate::auth::session::require_session(&key_registry)
-        .await?
-        .user_id()
-        .to_owned();
-    // items.id=638: a canonical Persona id that the session's account belongs to.
-    crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
-    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
-    let key_hex_str = key_registry
-        .with_key(|k| key_hex(&k.data_key))
-        .await
-        .ok_or_else(|| "not logged in".to_owned())?;
-
-    output_store::export_output(&user_id, &persona_id, &key_hex_str, &output_id)
-        .await
-        .map_err(|e| e.to_string())
 }
 
 /// Wires the Library "Update active document" action (decisions.id=826,
@@ -860,6 +887,130 @@ mod tests {
         .expect("save_ingested_output must succeed in test setup")
     }
 
+    /// items.id=1090: View gets why an import has no text, and outputs_023
+    /// marks an image imported before there was any mark.
+    #[tokio::test]
+    async fn view_says_why_an_import_has_no_text_and_old_images_are_marked() {
+        use crate::persistence::migrations::parse_statements;
+        let _env = setup().await;
+        let mut conn = output_store::open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for (slug, name, content) in [
+            ("one", "scan.PNG", None),
+            ("two", "read.jpg", Some("already read")),
+            ("three", "note.txt", None),
+        ] {
+            let id = seed_ingested_output_for_focus_slug(&_env.pool, slug, "open").await;
+            sqlx::query("UPDATE outputs SET original_filename = ?, content = ? WHERE id = ?")
+                .bind(name)
+                .bind(content)
+                .bind(&id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        for stmt in parse_statements(include_str!("../../schema/outputs_023.sql")) {
+            sqlx::query(&stmt).execute(&mut conn).await.unwrap();
+        }
+
+        let app = mock_app_with_registry(_env.pool.clone());
+        populate_registry(&app.state::<KeyRegistry>(), USER_ID, MASTER_KEY).await;
+        let mut states = Vec::new();
+        for id in &ids {
+            let info = get_output(
+                id.clone(),
+                PERSONA_ID.to_owned(),
+                app.state::<KeyRegistry>(),
+                app.state::<sqlx::SqlitePool>(),
+            )
+            .await
+            .unwrap();
+            states.push(info.text_state);
+        }
+        let waiting = Some(output_store::TEXT_STATE_IMAGE_PENDING.to_owned());
+        assert_eq!(states, [waiting, None, None]);
+        let pending = output_store::pending_images(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, ids[0]);
+    }
+
+    /// items.id=1090: a PDF imported before the mark existed says it too, from
+    /// the text already stored.
+    #[tokio::test]
+    async fn an_earlier_pdf_with_no_text_says_so_in_view() {
+        let _env = setup().await;
+        let mut conn = output_store::open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        let app = mock_app_with_registry(_env.pool.clone());
+        populate_registry(&app.state::<KeyRegistry>(), USER_ID, MASTER_KEY).await;
+        let mut states = Vec::new();
+        for (slug, name, content) in [
+            ("one", "scan.PDF", Some("")),
+            ("two", "numbered.pdf", Some("\n\n123")),
+            ("three", "letter.pdf", Some("Dear you")),
+            ("four", "broken.pdf", None),
+            ("five", "blank.txt", Some("")),
+        ] {
+            let id = seed_ingested_output_for_focus_slug(&_env.pool, slug, "open").await;
+            sqlx::query("UPDATE outputs SET original_filename = ?, content = ? WHERE id = ?")
+                .bind(name)
+                .bind(content)
+                .bind(&id)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+            let info = get_output(
+                id,
+                PERSONA_ID.to_owned(),
+                app.state::<KeyRegistry>(),
+                app.state::<sqlx::SqlitePool>(),
+            )
+            .await
+            .unwrap();
+            states.push(info.text_state);
+        }
+        let none = Some(output_store::TEXT_STATE_PDF_NO_TEXT.to_owned());
+        assert_eq!(states, [none.clone(), none, None, None, None]);
+    }
+
+    /// items.id=1079: a document filed under the old Quick Ask id takes its
+    /// protection from that id's settings row, and a missing row reads as not
+    /// protected. The upgrade moves both.
+    #[tokio::test]
+    async fn a_protected_document_of_the_old_focus_stays_hidden_after_the_upgrade() {
+        use crate::persistence::migrations::parse_statements;
+        let _env = setup().await;
+        sqlx::query("DELETE FROM focus_settings WHERE focus_id != 'research-and-buy'")
+            .execute(&_env.pool)
+            .await
+            .unwrap();
+        let output_id =
+            seed_ingested_output_for_focus_slug(&_env.pool, "quick-ask", "protected").await;
+
+        for stmt in parse_statements(include_str!("../../schema/shared_057.sql")) {
+            sqlx::query(&stmt).execute(&_env.pool).await.unwrap();
+        }
+        let mut conn = output_store::open_outputs_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        for stmt in parse_statements(include_str!("../../schema/outputs_022.sql")) {
+            sqlx::query(&stmt).execute(&mut conn).await.unwrap();
+        }
+
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        populate_registry(&registry, USER_ID, MASTER_KEY).await;
+        let pool = app.state::<sqlx::SqlitePool>();
+        let result = get_output(output_id, PERSONA_ID.to_owned(), registry, pool).await;
+        assert_eq!(result.unwrap_err(), "not_found");
+    }
+
     #[tokio::test]
     async fn get_output_blocks_ingested_document_filed_under_a_protected_focus() {
         let _env = setup().await;
@@ -952,5 +1103,66 @@ mod tests {
 
         assert_eq!(imported_view.len(), 1);
         assert_eq!(imported_view[0].source, "external_ingested");
+    }
+
+    /// items.id=1088: "Import new version" on a document made here, then on the
+    /// imported one, through the command, with the values the Library passes.
+    #[tokio::test]
+    async fn a_new_version_of_a_document_made_here_is_imported_into_its_focus() {
+        let env = setup().await;
+        seed_output_for_focus(&env.pool, "focus-open", "open", "my draft").await;
+        let app = mock_app_with_registry(env.pool.clone());
+        app.manage(crate::providers::ollama_client::OllamaClient::default());
+        populate_registry(&app.state::<KeyRegistry>(), USER_ID, MASTER_KEY).await;
+        let list = |source: &str| {
+            list_outputs(
+                PERSONA_ID.to_owned(),
+                app.state(),
+                None,
+                None,
+                None,
+                Some(source.to_owned()),
+                app.state(),
+            )
+        };
+
+        let mut previous = list("qr_generated").await.unwrap().remove(0);
+        for (round, text) in ["second draft", "third draft"].into_iter().enumerate() {
+            let file = env._tempdir.path().join(format!("v{round}.txt"));
+            std::fs::write(&file, text).unwrap();
+            let focus = previous.home_focus_id.clone();
+            let stored = crate::commands::ingest::store_ingested_document(
+                app.handle().clone(),
+                PERSONA_ID.to_owned(),
+                app.state(),
+                app.state(),
+                focus,
+                previous.project_entity_id.clone(),
+                previous.sensitivity.clone(),
+                None,
+                Some(file.to_string_lossy().into_owned()),
+                Some(false),
+            )
+            .await
+            .expect("the import is taken");
+            let id = stored.output_id.expect("stored");
+            update_active_document(
+                id.clone(),
+                previous.id.clone(),
+                PERSONA_ID.to_owned(),
+                app.state(),
+                app.state(),
+            )
+            .await
+            .expect("linked to the earlier version");
+            previous = list("external_ingested")
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|o| o.id == id)
+                .expect("listed in the Imported view");
+            assert_eq!(previous.home_focus_id, "focus-open");
+            assert_eq!(previous.content.as_deref(), Some(text));
+        }
     }
 }

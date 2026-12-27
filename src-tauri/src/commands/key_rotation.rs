@@ -83,7 +83,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::State;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::data_key::{self, DataKeyError};
 use crate::auth::epoch_guard;
@@ -121,6 +121,52 @@ pub enum DamagedKind {
     CloudChatSignIns,
     /// A saved result's file (a document no key opens). R29-3, items.id=1047.
     SavedResultFiles,
+    /// The keys database was set aside and made again (items.id=1083). The
+    /// kinds below say what of it did not come across.
+    SettingsFile,
+    ConsentsAskedAgain,
+    ChoicesAgain,
+    KeysLost,
+    LimitsLost,
+    UsageLow,
+    NamesLost,
+    FoldersLost,
+    OtherSettingsLost,
+    /// shared.db was replaced by its spare copy.
+    MainFileRestored,
+    /// The keys database was made again and nothing of the old one was read.
+    SettingsUnreadable,
+    /// The sharing identity, checked codes or share keys did not all cross.
+    SharingLost,
+}
+
+/// The lines for the codes keys_salvage left.
+fn settings_lines(codes: &[String]) -> Vec<DamagedData> {
+    codes
+        .iter()
+        .filter_map(|code| {
+            Some(match code.as_str() {
+                "settings_file" => DamagedKind::SettingsFile,
+                "consents" => DamagedKind::ConsentsAskedAgain,
+                "choices" => DamagedKind::ChoicesAgain,
+                "keys" => DamagedKind::KeysLost,
+                "limits" => DamagedKind::LimitsLost,
+                "usage" => DamagedKind::UsageLow,
+                "names" => DamagedKind::NamesLost,
+                "folders" => DamagedKind::FoldersLost,
+                "other" => DamagedKind::OtherSettingsLost,
+                "cookies" => DamagedKind::CloudChatSignIns,
+                "main_restored" => DamagedKind::MainFileRestored,
+                "settings_unreadable" => DamagedKind::SettingsUnreadable,
+                "sharing" => DamagedKind::SharingLost,
+                _ => return None,
+            })
+        })
+        .map(|kind| DamagedData {
+            kind,
+            persona_name: None,
+        })
+        .collect()
 }
 
 /// One line of the damaged-data list.
@@ -283,16 +329,37 @@ pub enum KeyRotationError {
     /// the recovery key MAC, or a changed shared.db. A new recovery phrase
     /// mends it. Nothing was changed.
     RecoveryKeyUnverified,
+    /// The cost stored for this account is outside auth::kdf's bounds, so the
+    /// password was not checked and no attempt is counted (items.id=1091).
+    PasswordSettingsRefused,
     /// Anything else. The detail is in the log, not here.
     Internal,
 }
 
 /// The new recovery phrase, shown once, and which word positions (1-based)
 /// the user must re-enter to confirm it.
-#[derive(Debug, Serialize, Deserialize, Type)]
+#[derive(Serialize, Deserialize, Type)]
 pub struct NewRecoveryPhrase {
     pub mnemonic: String,
     pub confirm_positions: Vec<u32>,
+}
+
+// items.id=1091 (audit L-3): the words are never printed.
+impl std::fmt::Debug for NewRecoveryPhrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewRecoveryPhrase")
+            .field("mnemonic", &format_args!("[redacted]"))
+            .field("confirm_positions", &self.confirm_positions)
+            .finish()
+    }
+}
+
+/// Wipes this process's copy once the answer to the window is serialized. The
+/// serialized answer and the webview's copy are out of reach.
+impl Drop for NewRecoveryPhrase {
+    fn drop(&mut self) {
+        self.mnemonic.zeroize();
+    }
 }
 
 /// What the user chose when a chat reply or Focus run was running
@@ -317,10 +384,26 @@ impl From<WritersChoice> for writer_gate::Choice {
 }
 
 /// One re-entered word.
-#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+#[derive(Clone, Serialize, Deserialize, Type)]
 pub struct WordAnswer {
     pub position: u32,
     pub word: String,
+}
+
+impl std::fmt::Debug for WordAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WordAnswer")
+            .field("position", &self.position)
+            .field("word", &format_args!("[redacted]"))
+            .finish()
+    }
+}
+
+/// The typed word, wiped with the answer that carries it (items.id=1091).
+impl Drop for WordAnswer {
+    fn drop(&mut self) {
+        self.word.zeroize();
+    }
 }
 
 /// How the last rotation this process ran ended.
@@ -524,7 +607,10 @@ pub(crate) async fn verify_password(
             Err(e) => {
                 // Nothing was checked, so nothing is counted.
                 attempt.discard(pool).await;
-                return Err(internal("kdf", e));
+                return Err(match e {
+                    kdf::AuthError::CostOutOfRange => KeyRotationError::PasswordSettingsRefused,
+                    other => internal("kdf", other),
+                });
             }
         };
     match data_key::unwrap_dek(
@@ -587,6 +673,19 @@ async fn authorise_session_change(
         return Err(KeyRotationError::EpochChanged);
     }
     Ok((resident, user.display_name))
+}
+
+/// The resident account's password, checked and counted as above, for an act
+/// that changes no key: saving a document that holds high-risk details
+/// (items.id=1051, decisions.id=1012 point 6).
+pub(crate) async fn confirm_account_password(
+    key_registry: &KeyRegistry,
+    pool: &sqlx::SqlitePool,
+    password: &str,
+) -> Result<(), KeyRotationError> {
+    authorise_session_change(key_registry, pool, password)
+        .await
+        .map(drop)
 }
 
 fn env_for<'a>(
@@ -750,6 +849,9 @@ pub async fn change_password(
     pool: State<'_, sqlx::SqlitePool>,
     connect_sessions: State<'_, ConnectSessions>,
 ) -> Result<(), KeyRotationError> {
+    // items.id=1091: wrapped before anything can return.
+    let old_password = Zeroizing::new(old_password);
+    let new_password = Zeroizing::new(new_password);
     // items.id=638: the session guard, before anything else.
     crate::auth::session::require_session(&key_registry)
         .await
@@ -776,8 +878,8 @@ pub async fn change_password(
 /// the reason the session ended, if it did.
 #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
 pub(crate) async fn change_password_core(
-    old_password: String,
-    new_password: String,
+    old_password: impl Into<Zeroizing<String>>,
+    new_password: impl Into<Zeroizing<String>>,
     writers: WritersChoice,
     accepted_damage: Option<String>,
     key_registry: State<'_, KeyRegistry>,
@@ -785,6 +887,8 @@ pub(crate) async fn change_password_core(
     pool: State<'_, sqlx::SqlitePool>,
     connect_sessions: State<'_, ConnectSessions>,
 ) -> (Result<(), KeyRotationError>, Option<LockReason>) {
+    let old_password = old_password.into();
+    let new_password = new_password.into();
     let mut end = SessionEnd::default();
     let result = change_password_inner(
         old_password,
@@ -803,16 +907,14 @@ pub(crate) async fn change_password_core(
 }
 
 async fn change_password_inner(
-    old_password: String,
-    new_password: String,
+    old_password: Zeroizing<String>,
+    new_password: Zeroizing<String>,
     writers: WritersChoice,
     accepted_damage: Option<String>,
     key_registry: &KeyRegistry,
     pool: &sqlx::SqlitePool,
     end: &mut SessionEnd,
 ) -> Result<(), KeyRotationError> {
-    let old_password = Zeroizing::new(old_password);
-    let new_password = Zeroizing::new(new_password);
     check_new_password(&new_password)?;
     let (resident, _) = authorise_session_change(key_registry, pool, &old_password).await?;
     // Only now, with the old password proven right, is "same as the current
@@ -877,11 +979,12 @@ pub async fn begin_new_recovery_phrase(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<NewRecoveryPhrase, KeyRotationError> {
+    // items.id=1091: wrapped before anything can return.
+    let password = Zeroizing::new(password);
     // items.id=638: the session guard, before anything else.
     crate::auth::session::require_session(&key_registry)
         .await
         .map_err(|_| KeyRotationError::NotLoggedIn)?;
-    let password = Zeroizing::new(password);
     authorise_session_change(&key_registry, &pool, &password).await?;
 
     let entropy = data_key::generate_recovery_entropy().map_err(|e| internal("entropy", e))?;
@@ -895,6 +998,7 @@ pub async fn begin_new_recovery_phrase(
             failed_confirmations: 0,
         })
         .await;
+    // A plain String for the window; NewRecoveryPhrase wipes it on drop.
     Ok(NewRecoveryPhrase {
         mnemonic: mnemonic.to_string(),
         confirm_positions,
@@ -916,20 +1020,21 @@ pub async fn cancel_new_recovery_phrase(
     Ok(())
 }
 
-fn normalise_word(w: &str) -> String {
-    w.trim().to_lowercase()
+fn normalise_word(w: &str) -> Zeroizing<String> {
+    Zeroizing::new(w.trim().to_lowercase())
 }
 
 /// Whether the re-entered words are the ones at the slot's positions. One
 /// answer for the lot: nothing says which word was wrong (items.id=637).
 pub(crate) fn answers_match(slot: &NewPhraseSlot, answers: &[WordAnswer]) -> bool {
-    let words: Vec<String> = data_key::mnemonic_from_entropy(&slot.entropy)
-        .map(|m| m.split_whitespace().map(str::to_owned).collect())
-        .unwrap_or_default();
+    // The words are borrowed from the one wiped copy (items.id=1091).
+    let Ok(mnemonic) = data_key::mnemonic_from_entropy(&slot.entropy) else {
+        return false;
+    };
     slot.confirm_positions.iter().all(|pos| {
-        let want = words.get(*pos as usize - 1);
+        let want = mnemonic.split_whitespace().nth(*pos as usize - 1);
         let got = answers.iter().find(|a| a.position == *pos);
-        matches!((want, got), (Some(w), Some(a)) if normalise_word(&a.word) == *w)
+        matches!((want, got), (Some(w), Some(a)) if normalise_word(&a.word).as_str() == w)
     })
 }
 
@@ -974,6 +1079,8 @@ pub async fn confirm_new_recovery_phrase(
     pool: State<'_, sqlx::SqlitePool>,
     connect_sessions: State<'_, ConnectSessions>,
 ) -> Result<(), KeyRotationError> {
+    // items.id=1091: wrapped before anything can return.
+    let password = Zeroizing::new(password);
     // items.id=638: the session guard, before anything else.
     crate::auth::session::require_session(&key_registry)
         .await
@@ -998,7 +1105,7 @@ pub async fn confirm_new_recovery_phrase(
 /// The body of `confirm_new_recovery_phrase`, split out for tests (no `AppHandle`).
 #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
 pub(crate) async fn confirm_new_recovery_phrase_core(
-    password: String,
+    password: impl Into<Zeroizing<String>>,
     answers: Vec<WordAnswer>,
     writers: WritersChoice,
     accepted_damage: Option<String>,
@@ -1007,6 +1114,7 @@ pub(crate) async fn confirm_new_recovery_phrase_core(
     pool: State<'_, sqlx::SqlitePool>,
     connect_sessions: State<'_, ConnectSessions>,
 ) -> (Result<(), KeyRotationError>, Option<LockReason>) {
+    let password = password.into();
     let mut end = SessionEnd::default();
     let result = confirm_new_recovery_phrase_inner(
         password,
@@ -1025,7 +1133,7 @@ pub(crate) async fn confirm_new_recovery_phrase_core(
 }
 
 async fn confirm_new_recovery_phrase_inner(
-    password: String,
+    password: Zeroizing<String>,
     answers: Vec<WordAnswer>,
     writers: WritersChoice,
     accepted_damage: Option<String>,
@@ -1033,7 +1141,6 @@ async fn confirm_new_recovery_phrase_inner(
     pool: &sqlx::SqlitePool,
     end: &mut SessionEnd,
 ) -> Result<(), KeyRotationError> {
-    let password = Zeroizing::new(password);
     let resident = resident(key_registry).await?;
 
     // Check the words before anything else is spent.
@@ -1064,6 +1171,7 @@ async fn confirm_new_recovery_phrase_inner(
         .ok_or(KeyRotationError::NoPendingPhrase)?;
 
     let _drain = drain_writers(&resident.user_id, writers).await?;
+    let confirmed = entropy.clone();
     record_confirmed_phrase(
         &resident.user_id,
         &resident.data_key,
@@ -1088,8 +1196,12 @@ async fn confirm_new_recovery_phrase_inner(
         &outcome,
         LockReason::RecoveryPhraseChanged,
     );
-    if let Err(e) = outcome {
-        return Err(change_error(e, &resident.user_id, &resident.data_key).await);
+    match outcome {
+        Ok(done) => {
+            record_confirmed_phrase(&resident.user_id, &done.new_dek, done.to_epoch, &confirmed)
+                .await
+        }
+        Err(e) => return Err(change_error(e, &resident.user_id, &resident.data_key).await),
     }
     // Adopted: the held words have done their job (the engine has already
     // cleared the registry, pending slots included).
@@ -1117,10 +1229,23 @@ pub async fn get_damaged_data_notice(
     let paths = key_rotation::notice_rel_paths(&pool, &resident.user_id)
         .await
         .map_err(|e| internal("notice", e))?;
-    if paths.is_empty() {
-        return Ok(Vec::new());
+    let mut lines = if paths.is_empty() {
+        Vec::new()
+    } else {
+        describe_damaged(&resident.user_id, &resident.data_key, &paths).await
+    };
+    let codes = crate::auth::keys_salvage::read_notice(&user_dir(&resident.user_id));
+    let settings = settings_lines(&codes);
+    // A key change that replaced the keys database lists it too: the detail
+    // says what became of it.
+    if !settings.is_empty() {
+        lines.retain(|line| {
+            line.kind != DamagedKind::SavedConnections
+                && !settings.iter().any(|s| s.kind == line.kind)
+        });
     }
-    Ok(describe_damaged(&resident.user_id, &resident.data_key, &paths).await)
+    lines.extend(settings);
+    Ok(lines)
 }
 
 #[tauri::command]
@@ -1133,6 +1258,8 @@ pub async fn dismiss_damaged_data_notice(
         .await
         .map_err(|_| KeyRotationError::RotationInProgress)?;
     let resident = resident(&key_registry).await?;
+    crate::auth::keys_salvage::dismiss_notice(&user_dir(&resident.user_id))
+        .map_err(|e| internal("notice", e))?;
     key_rotation::dismiss_notice(&pool, &resident.user_id)
         .await
         .map_err(|e| internal("notice", e))
@@ -1199,6 +1326,9 @@ pub async fn restore_with_recovery_phrase(
     pool: State<'_, sqlx::SqlitePool>,
     connect_sessions: State<'_, ConnectSessions>,
 ) -> Result<(), KeyRotationError> {
+    // items.id=1091: wrapped before anything can return.
+    let phrase = Zeroizing::new(phrase);
+    let new_password = Zeroizing::new(new_password);
     let (result, lock) = restore_with_recovery_phrase_core(
         display_name,
         phrase,
@@ -1220,14 +1350,16 @@ pub async fn restore_with_recovery_phrase(
 #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
 pub(crate) async fn restore_with_recovery_phrase_core(
     display_name: String,
-    phrase: String,
-    new_password: String,
+    phrase: impl Into<Zeroizing<String>>,
+    new_password: impl Into<Zeroizing<String>>,
     writers: WritersChoice,
     key_registry: State<'_, KeyRegistry>,
     group_key_registry: State<'_, GroupKeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
     connect_sessions: State<'_, ConnectSessions>,
 ) -> (Result<(), KeyRotationError>, Option<LockReason>) {
+    let phrase = phrase.into();
+    let new_password = new_password.into();
     let mut end = SessionEnd::default();
     let result = restore_inner(display_name, phrase, new_password, writers, &pool, &mut end).await;
     let lock = end
@@ -1238,15 +1370,13 @@ pub(crate) async fn restore_with_recovery_phrase_core(
 
 async fn restore_inner(
     display_name: String,
-    phrase: String,
-    new_password: String,
+    phrase: Zeroizing<String>,
+    new_password: Zeroizing<String>,
     writers: WritersChoice,
     pool: &sqlx::SqlitePool,
     end: &mut SessionEnd,
 ) -> Result<(), KeyRotationError> {
     // items.id=638: the typed words are wiped when this returns.
-    let phrase = Zeroizing::new(phrase);
-    let new_password = Zeroizing::new(new_password);
     check_new_password(&new_password)?;
     // The words' shape is checked first and says nothing about any account,
     // so an unknown account cannot be told apart by it.
@@ -1332,7 +1462,8 @@ async fn restore_inner(
         )
         .await;
         end.note(&user.id, &outcome, LockReason::PasswordChanged);
-        if outcome.is_ok() {
+        if let Ok(done) = &outcome {
+            record_confirmed_phrase(&user.id, &done.new_dek, done.to_epoch, &entropy).await;
             reset_lockout(pool, &display_name).await;
         }
         return outcome.map(drop).map_err(|e| code_for(&e));
@@ -1371,7 +1502,10 @@ async fn restore_inner(
     .await;
     end.note(&user.id, &outcome, LockReason::PasswordChanged);
     match outcome {
-        Ok(_) => {
+        Ok(done) => {
+            // Again: a keys file that was damaged could not take the row
+            // above, and the change has made a new one (items.id=1083).
+            record_confirmed_phrase(&user.id, &done.new_dek, done.to_epoch, &entropy).await;
             reset_lockout(pool, &display_name).await;
             Ok(())
         }
@@ -1754,7 +1888,8 @@ mod tests {
             let words = get_recovery_key_display(self.registry())
                 .await
                 .unwrap()
-                .mnemonic;
+                .mnemonic
+                .clone();
             let (user_id, key) = self
                 .registry()
                 .with_key(|k| {
@@ -2015,6 +2150,30 @@ mod tests {
 
         assert_eq!(h.last_lock(), None);
         assert_eq!(h.key_hex().await, key);
+        assert_eq!(h.registry().with_key(|k| k.key_epoch).await, Some(1));
+    }
+
+    /// items.id=1091: a stored cost outside the bounds is said plainly, with
+    /// the right password or a wrong one, and counts no attempt.
+    #[tokio::test]
+    async fn a_stored_cost_out_of_range_is_named_and_counts_nothing() {
+        let h = Harness::new().await;
+        h.account().await;
+        // Above the cap: the floor is off in the crate's own unit tests.
+        sqlx::query("UPDATE user_salts SET kdf_memory_kib = 4294967295")
+            .execute(h.app.state::<sqlx::SqlitePool>().inner())
+            .await
+            .unwrap();
+
+        for typed in [PASSWORD, "not the password"] {
+            assert_eq!(
+                h.change_password(typed, NEW_PASSWORD).await.unwrap_err(),
+                KeyRotationError::PasswordSettingsRefused
+            );
+        }
+
+        assert_eq!(h.failures().await, 0);
+        assert_eq!(h.last_lock(), None);
         assert_eq!(h.registry().with_key(|k| k.key_epoch).await, Some(1));
     }
 
@@ -2952,24 +3111,22 @@ mod tests {
         // The account's first-run Persona (items.id=685) and the one added above.
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().any(|p| p.id == "persona-1"));
-        for persona in &listed {
-            assert_eq!(persona.display_name, "Unnamed persona");
-            // Losing the label must not permit more.
-            assert_eq!(persona.persona_type, "protected");
-        }
+        // items.id=1083: the names come back from the copy in each Persona.
+        assert!(
+            listed.iter().any(|p| p.display_name == "Home"),
+            "{listed:?}"
+        );
+        assert!(listed.iter().all(|p| p.display_name != "Unnamed persona"));
         assert!(
             persona_store::get_persona_for_user(&h.pool(), &user_id, &key, "persona-1")
                 .await
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(
-            notice(&h).await,
-            [DamagedData {
-                kind: DamagedKind::SavedConnections,
-                persona_name: None,
-            }]
-        );
+        // items.id=1083: the new file's notice says what of it was lost.
+        let told: Vec<DamagedKind> = notice(&h).await.into_iter().map(|d| d.kind).collect();
+        assert_eq!(told, [DamagedKind::SettingsUnreadable]);
+        assert!(!told.contains(&DamagedKind::SavedConnections), "{told:?}");
     }
 
     // -- new recovery phrase --------------------------------------------
@@ -3270,6 +3427,20 @@ mod tests {
         let h = Harness::new().await;
         let words = h.account().await;
         h.restart().await;
+        h.restore(&words, NEW_PASSWORD).await.unwrap();
+        h.login(NEW_PASSWORD).await.unwrap();
+        assert_eq!(phrase_status(&h).await, (true, false));
+    }
+
+    /// items.id=1083: with the keys file damaged there is nothing to record into
+    /// until the restore has made the new one.
+    #[tokio::test]
+    async fn a_restore_with_a_damaged_keys_file_confirms_the_phrase() {
+        let h = Harness::new().await;
+        let words = h.account().await;
+        let user_id = persona_then_sign_out(&h, "Home").await;
+        let keys = user_dir(&user_id).join("integration_keys.db");
+        damage_at_rest(&user_id, &keys).await;
         h.restore(&words, NEW_PASSWORD).await.unwrap();
         h.login(NEW_PASSWORD).await.unwrap();
         assert_eq!(phrase_status(&h).await, (true, false));

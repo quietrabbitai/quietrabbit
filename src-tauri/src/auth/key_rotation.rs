@@ -1132,9 +1132,16 @@ async fn set_aside_damaged(run: &Run<'_>) -> Result<(), RotationError> {
         if !is_set_aside_item(&item) {
             continue;
         }
-        // set_aside is safe to repeat: it renames what is still there.
+        // Both are safe to repeat: they do what is still to do.
         let abs = run.abs(&item);
-        retry_io(run.env, || io::set_aside(&abs, run.from_epoch)).await?;
+        match io::target_for_rel_path(&item.rel_path) {
+            // Its safe rows are read now, while the old key is still here
+            // (items.id=1083).
+            Some(ItemTarget::Db(t)) if t.purpose == DbPurpose::IntegrationKeys => {
+                salvage_keys(run, &item.rel_path, &t, &abs).await?
+            }
+            _ => retry_io(run.env, || io::set_aside(&abs, run.from_epoch)).await?,
+        }
         if let Some(ItemTarget::Db(t)) = io::target_for_rel_path(&item.rel_path) {
             if t.purpose == DbPurpose::Personal {
                 emptied_personas.push(t.scope);
@@ -1142,6 +1149,35 @@ async fn set_aside_damaged(run: &Run<'_>) -> Result<(), RotationError> {
         }
     }
     stop_sharing_from(run, &emptied_personas).await
+}
+
+/// Set a damaged keys database aside and make a new one from what is readable,
+/// under the new key.
+async fn salvage_keys(
+    run: &Run<'_>,
+    rel_path: &str,
+    target: &io::DbTarget,
+    abs: &std::path::Path,
+) -> Result<(), RotationError> {
+    let failed = |detail: String| RotationError::Item {
+        rel_path: rel_path.to_owned(),
+        detail,
+    };
+    let old = io::db_key_for(target, &run.old_dek, run.env.user_id, run.from_epoch)
+        .map_err(|e| failed(e.to_string()))?;
+    let new = io::db_key_for(target, &run.new_dek, run.env.user_id, run.to_epoch)
+        .map_err(|e| failed(e.to_string()))?;
+    // A resume after a stop later than the replacement: the file there is the
+    // new one, and replacing it again would empty it.
+    if !crate::auth::keys_salvage::is_unfinished(abs)
+        && io::probe_open(abs, &new).await == io::OpenProbe::Opens
+    {
+        return Ok(());
+    }
+    crate::auth::keys_salvage::replace(abs, &old, &new, run.from_epoch)
+        .await
+        .map(drop)
+        .map_err(|e| failed(e.to_string()))
 }
 
 /// Forget where these Personas are shared to. Their facts start over empty, and
@@ -1382,6 +1418,8 @@ async fn promote_and_finish(
     run.env.fault(FaultPoint::AfterSuccessorsBeforeFinish)?;
     user_store::finish_rotation(pool, &run.rotation_id).await?;
     scrub_shared_db(pool).await;
+    // The old spare holds the old password wrap.
+    crate::persistence::shared_spare::refresh_after_key_change(pool).await;
     Ok(())
 }
 
@@ -2357,6 +2395,8 @@ async fn finish_promoted(run: &Run<'_>, credential: &Credential<'_>) -> Result<(
         .await
         .map_err(RotationError::from)?;
     scrub_shared_db(run.env.pool).await;
+    // The old spare holds the old password wrap.
+    crate::persistence::shared_spare::refresh_after_key_change(run.env.pool).await;
     Ok(())
 }
 

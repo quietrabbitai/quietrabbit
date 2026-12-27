@@ -576,7 +576,7 @@ fn parse_focus_definition(raw: RawFocusFile) -> Result<FocusDefinition, Lifecycl
         .as_ref()
         .and_then(|v| v.first())
         .cloned()
-        .unwrap_or_else(|| "quick-ask-guide".to_owned());
+        .unwrap_or_default();
 
     // output_types (plural, conductor-brief preferred) -> single output_type.
     // Falls back to legacy output_type key, then "general".
@@ -830,8 +830,8 @@ pub(crate) async fn load_focus_definition_from_db(
     // No `guides` column on `focuses` (items.id=496 scope: a composition
     // row's customization JSON is expected to name guide_id explicitly --
     // there is no per-step YAML shorthand to preserve here). Falls back to
-    // the same global default RawFocusFile.guides == None already uses.
-    let default_guide_id = "quick-ask-guide";
+    // the empty default RawFocusFile.guides == None already uses.
+    let default_guide_id = "";
 
     let mut steps = Vec::with_capacity(composition_rows.len());
     let mut model_origins: Vec<crate::conductor::model_block::ModelOrigin> = Vec::new();
@@ -1882,7 +1882,6 @@ pub struct FocusRun<L: DisclosureLoggerForRun = SqliteDisclosureLogger> {
     pub is_fast_lane: bool,
     pub key_hex: Option<String>,
     pub topic_id: Option<String>,
-    pub is_quick_ask: bool,
 
     // Cross-Persona Data Provenance: entity_facts.id values the user confirmed
     // via the pre-Focus-start IPC flow (decisions.id=546, decisions.id=639,
@@ -2092,7 +2091,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         is_fast_lane: bool,
         key_hex: Option<String>,
         topic_id: Option<String>,
-        is_quick_ask: bool,
         confirmed_cross_persona_fact_ids: std::collections::HashSet<String>,
         app_handle: Option<tauri::AppHandle<tauri::Wry>>,
     ) -> Self {
@@ -2107,7 +2105,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             is_fast_lane,
             key_hex,
             topic_id,
-            is_quick_ask,
             confirmed_cross_persona_fact_ids,
             app_handle,
             #[cfg(test)]
@@ -2819,15 +2816,14 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             // that has a chat; it is the chat id, not user content, and is never cleared.
             sqlx::query(
                 "INSERT INTO focus_runs
-                 (id, focus_id, status, is_fast_lane, is_quick_ask,
+                 (id, focus_id, status, is_fast_lane,
                   topic_id, user_input, external_input, started_at, notes, context_key)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(focus_run_id)
             .bind(&self.focus_id)
             .bind(status)
             .bind(if self.is_fast_lane { 1i32 } else { 0i32 })
-            .bind(if self.is_quick_ask { 1i32 } else { 0i32 })
             .bind(self.topic_id.as_deref())
             .bind(keep_input.then_some(self.user_input.as_str()))
             .bind(keep_input.then_some(self.external_input.as_str()))
@@ -2971,7 +2967,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     }
 
     /// Call MemoryBroker to assemble context slice; render to string; clear slice.
-    /// Returns empty string on failure — non-fatal for unnamed/Quick Ask sessions.
+    /// Returns empty string on failure — non-fatal for unnamed/Quiet Rabbit Chat sessions.
     /// Python oracle: FocusRun._assemble_persona_context()
     ///
     /// items.id=922: assembled ONLY when some step of the Focus names {persona_context}.
@@ -3009,7 +3005,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 key_hex,
                 execution_tier_ordinal(self._focus_max_permitted_tier) as i32,
                 model_context_window,
-                self.is_quick_ask,
                 None, // tier_a_ceiling — use QR_TIER_A_TOKEN_CEILING env default
                 None, // reserve_margin — use QR_MEMORY_RESERVE_MARGIN env default
             )
@@ -3195,8 +3190,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// row before it enters PersonalTrack. decisions.id=546 exact spec:
     ///
     ///   - same-Persona facts (source_persona_id == this run's persona_id)
-    ///     include normally.
-    ///   - cross_persona_export=true facts require an explicit per-session
+    ///     that carry no export mark include normally.
+    ///   - cross_persona_export=true facts, whichever Persona they sit in, require an explicit per-session
     ///     confirmation before entering assembled context, no persisted
     ///     consent.
     ///   - any fact with mismatched source_persona_id and
@@ -3225,14 +3220,9 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         track: &mut PersonalTrack,
         fact: crate::conductor::types::EntityFact,
     ) -> Result<(), LifecycleError> {
-        if fact.source_persona_id == self.persona_id {
-            // Same-Persona — include normally.
-            track
-                .add_entity_fact(fact)
-                .map_err(|e| LifecycleError::PersonalStore(e.to_string()))?;
-            return Ok(());
-        }
-
+        // items.id=1089: the export mark is read FIRST. An exported copy lives in
+        // this Persona (source_persona_id is where the row is, personal_001.sql),
+        // so a same-Persona shortcut ahead of it let the copy in unconfirmed.
         if fact.cross_persona_export {
             if self.confirmed_cross_persona_fact_ids.contains(&fact.id) {
                 // User confirmed this export via the pre-Focus-start IPC
@@ -3328,6 +3318,14 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 fact.field_name,
                 fact.origin_persona_id,
             );
+            return Ok(());
+        }
+
+        if fact.source_persona_id == self.persona_id {
+            // This Persona's own fact: include normally.
+            track
+                .add_entity_fact(fact)
+                .map_err(|e| LifecycleError::PersonalStore(e.to_string()))?;
             return Ok(());
         }
 
@@ -3576,6 +3574,13 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             // a skipped row, and a failure stops the pass here (fail closed).
             if let Some(op) = &step.store_op {
                 self.execute_store_writer(&step, op).await?;
+                continue;
+            }
+
+            // items.id=908: with no voice profile and no voice setting of the user's
+            // own, the voice step hands the draft on as it is, with no model call.
+            if self.pass_voice_step_on(&step) {
+                self.skipped_steps += 1;
                 continue;
             }
 
@@ -4062,6 +4067,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             Some(conn) => Entities::Verified(conn),
             None => Entities::NotNeeded,
         };
+        let user_messages = self.user_messages();
         let ctx = WriterContext {
             context_key: self.context_key.as_deref(),
             persona_id: &self.persona_id,
@@ -4080,6 +4086,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             turn_text: self.current_turn.as_ref().map(|t| t.lend()),
             document_type: self.launch.document_type.as_deref(),
             go_ahead: self.current_turn.as_ref().is_some_and(|t| t.is_go_ahead()),
+            user_messages: &user_messages,
         };
         let done = run_store_op(&mut conn, entities, &ctx, op, &vars).await?;
         log::debug!(
@@ -4090,6 +4097,19 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         );
         if let Some((var, id)) = done.published {
             self.store_vars.insert(var, id);
+        }
+        // items.id=908: in quick mode the notes are written and drafted from in one
+        // pass, so what was just stored is seeded now and not only at the next pass.
+        // Every other mode shows the notes and waits.
+        if let Some(text) = done.stored_brief {
+            if self.launch.mode.as_deref() == Some("quick") {
+                self.store_tokens.seeds.insert(
+                    crate::persistence::pass_artifact_store::ArtifactKind::ContentBrief
+                        .as_str()
+                        .to_owned(),
+                    text,
+                );
+            }
         }
         // items.id=906: brief_show's text is the pass's reply. No model wrote it.
         if let Some(text) = done.reply {
@@ -4200,6 +4220,73 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             producer: None,
         });
         Ok(None)
+    }
+
+    /// items.id=908 (Jason's ruling): the voice step runs when the Persona has a
+    /// voice profile for this document type, or the user changed tone, formality,
+    /// directness or pacing from the type's default. Otherwise, for a cb-13 apply
+    /// row, the input is recorded under the row's output name and no model is asked.
+    /// Returns true when the row was handled that way.
+    fn pass_voice_step_on(&mut self, step: &ActionDefinition) -> bool {
+        use crate::conductor::model_block::voice::VoiceMode;
+        use crate::conductor::model_block::BlockSpec;
+
+        let input_var = self.focus_def.as_ref().and_then(|def| {
+            def.model_origins
+                .iter()
+                .find(|o| o.action_id == step.action_id)
+                .and_then(|o| match &o.parsed.spec {
+                    BlockSpec::Voice(v) if v.mode == VoiceMode::Apply => v.input_var.clone(),
+                    _ => None,
+                })
+        });
+        let (Some(input_var), Some(output_var)) = (input_var, step.output_var.clone()) else {
+            return false;
+        };
+        let document_type = self.launch.document_type.clone();
+        let has_profile = self
+            .personal_track
+            .as_ref()
+            .is_some_and(|t| !t.voice_profile_for(document_type.as_deref()).is_empty());
+        if has_profile || self.voice_settings_changed() {
+            return false;
+        }
+        let Some(track) = self.task_track.as_mut() else {
+            return false;
+        };
+        let Some(input) = track
+            .steps()
+            .iter()
+            .rev()
+            .find(|s| s.output_var.as_deref() == Some(input_var.as_str()))
+        else {
+            return false;
+        };
+        let mut passed = input.clone();
+        passed.action_id = step.action_id.clone();
+        passed.output_var = Some(output_var);
+        track.add_step(passed);
+        true
+    }
+
+    /// Whether the run's tone, formality, directness or pacing is not its document
+    /// type's default (a saved adjustment or a change for this run).
+    fn voice_settings_changed(&self) -> bool {
+        let (Some(run), Some(id)) = (&self.launch.settings, &self.launch.document_type) else {
+            return false;
+        };
+        let Ok(registry) = crate::conductor::model_block::document_type::registry() else {
+            return false;
+        };
+        registry
+            .types
+            .iter()
+            .find(|t| &t.id == id)
+            .is_some_and(|t| {
+                let d = &t.settings;
+                (&d.tone, &d.formality, &d.directness, &d.pacing)
+                    != (&run.tone, &run.formality, &run.directness, &run.pacing)
+            })
     }
 
     /// items.id=129: run a composition-authored block step. Pure over the
@@ -5149,6 +5236,8 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }
         }
 
+        self.check_the_draft(&output_id).await;
+
         self._output_id = Some(output_id.clone());
         self.purge_snapshots().await;
         self.write_run_history(&output_id, &output_type).await;
@@ -5163,6 +5252,80 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             failure: None,
             crisis_resource_block,
         })
+    }
+
+    /// The reply of this pass, when it is a Writing Assistant draft that was
+    /// written whole: the last step on the track is one of the voice rows, which
+    /// close every drafting path, handed on unchanged or not.
+    fn written_draft(&self) -> Option<&str> {
+        if self.focus_id != "writing-assistant" || self.crisis_floor_triggered {
+            return None;
+        }
+        let step = self.task_track.as_ref()?.steps().last()?;
+        (step.action_id.ends_with("_voice") && !step.truncated).then_some(step.content.as_str())
+    }
+
+    /// items.id=908: compare the saved draft with what the user wrote and say in
+    /// the chat what does not match (conductor::fact_check_chat). Best effort: the
+    /// draft stands either way, and nothing of it is logged.
+    async fn check_the_draft(&self, output_id: &str) {
+        let (Some(draft), Some(context_key), Some(key_hex)) = (
+            self.written_draft(),
+            self.context_key.as_deref(),
+            self.key_hex.as_deref(),
+        ) else {
+            return;
+        };
+        let checked = async {
+            let mut conn = crate::persistence::output_store::open_outputs_db_retrying(
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            // In quick mode the notes are never shown, so they are not the user's.
+            let notes = if self.launch.mode.as_deref() == Some("quick") {
+                None
+            } else {
+                crate::persistence::pass_artifact_store::get_artifact(
+                    &mut conn,
+                    context_key,
+                    &self.focus_id,
+                    crate::persistence::pass_artifact_store::ArtifactKind::ContentBrief,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            };
+            let library = crate::conductor::library_sources::read_for_pass(
+                &mut conn,
+                &self.pool,
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+                context_key,
+                &self.focus_id,
+            )
+            .await?;
+            crate::conductor::fact_check_chat::post(
+                &crate::conductor::fact_check_chat::ChatRef {
+                    user_id: &self.user_id,
+                    persona_id: &self.persona_id,
+                    key_hex,
+                    context_key,
+                },
+                output_id,
+                draft,
+                notes.as_ref().map(|n| n.content.as_str()),
+                &library.texts().collect::<Vec<_>>(),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+        .await;
+        if let Err(e) = checked {
+            log::warn!("lifecycle: the draft was not checked against the chat: {e}");
+        }
     }
 
     /// Map sensitivity_ceiling integer to canonical string.
@@ -5217,7 +5380,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             key_hex,
             focus_run_id,
             &self.focus_id,
-            self.is_quick_ask,
             self.topic_id.as_deref(),
             Some(output_id),
             Some(output_type),
@@ -5836,17 +5998,27 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         // in anyway) only if it is still the status rehydrate read, one of
         // REENTERABLE_STATUSES (never a live run), with the same latest snapshot. A
         // refusal writes nothing: no step row, no checkpoint, no status.
+        //
+        // items.id=1056: the claim, the discards, the MAX(attempt)+1 read, the insert
+        // and the trim of old discarded attempts are ONE BEGIN IMMEDIATE transaction on
+        // one connection. The write lock is taken before anything is read, so no other
+        // writer (a resume of the same run included) can come between the claim and the
+        // rows; a refused claim or a failure in any step rolls all of it back, and the
+        // in-memory track is changed only after the commit. The record write and the
+        // checkpoint below open their own connections, so they run after the commit.
         let basis = self
             .resume_basis
             .clone()
             .ok_or(LifecycleError::ResumeRaced)?;
-        {
-            let focus_run_id = self.focus_run_id.as_deref().unwrap();
-            let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
-            let mut conn = open_outputs_db(&self.user_id, &self.persona_id, key_hex).await?;
+        let focus_run_id = self.focus_run_id.clone().unwrap();
+        let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
+        let mut conn = open_outputs_db(&self.user_id, &self.persona_id, key_hex).await?;
+        let timestamp = now();
+        crate::persistence::session_store::begin_write(&mut conn).await?;
+        let written: Result<(), LifecycleError> = async {
             let claimed = crate::persistence::output_store::claim_run(
                 &mut conn,
-                focus_run_id,
+                &focus_run_id,
                 "awaiting_user",
                 &basis.status,
                 crate::conductor::run_retention::REENTERABLE_STATUSES,
@@ -5857,7 +6029,75 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             if !claimed {
                 return Err(LifecycleError::ResumeRaced);
             }
+
+            for action_id in &plan.discarded_action_ids {
+                // No-op (0 rows) is expected and fine when this step never got a
+                // focus_run_steps row: forward execution writes one per step
+                // through ensure_focus_run_step_row (items.id=496), but that
+                // write is non-fatal, so a step can lack a row.
+                sqlx::query(
+                    "UPDATE focus_run_steps SET status = 'discarded', updated_at = ?
+                     WHERE focus_run_id = ? AND action_id = ? AND status != 'discarded'",
+                )
+                .bind(&timestamp)
+                .bind(&focus_run_id)
+                .bind(action_id)
+                .execute(&mut conn)
+                .await?;
+            }
+
+            // HARD INVARIANT (Jason, items.id=574): focus_run_steps has no
+            // superseded_by pointer column -- the schema relies entirely on
+            // `attempt` being a monotonic integer per (focus_run_id, action_id),
+            // so the successor to any row is always MAX(attempt)+1 for that same
+            // key. Nothing in the schema enforces this -- it MUST be computed
+            // here, never a caller-supplied or independently-derived value, or
+            // the "no pointer column needed" simplification silently breaks.
+            // The trim below never removes a step's highest attempt (it keeps the
+            // newest discarded ones and never touches a live row), so MAX stays.
+            let next_attempt: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(MAX(attempt), 0) + 1 FROM focus_run_steps
+                 WHERE focus_run_id = ? AND action_id = ?",
+            )
+            .bind(&focus_run_id)
+            .bind(target_action_id)
+            .fetch_one(&mut conn)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO focus_run_steps
+                 (id, focus_run_id, action_id, attempt, sequence_index, status, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&focus_run_id)
+            .bind(target_action_id)
+            .bind(next_attempt)
+            .bind(plan.resume_from_index as i64)
+            .bind(&timestamp)
+            .bind(&timestamp)
+            .execute(&mut conn)
+            .await?;
+
+            // items.id=1056: keep the newest DISCARDED_STEP_ATTEMPTS_KEPT discarded
+            // attempts of each step discarded here and delete the older ones
+            // (outputs_009.sql RETENTION).
+            let mut trimmed = std::collections::HashSet::new();
+            for action_id in &plan.discarded_action_ids {
+                if trimmed.insert(action_id.as_str()) {
+                    crate::persistence::output_store::trim_discarded_step_attempts(
+                        &mut conn,
+                        &focus_run_id,
+                        action_id,
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
         }
+        .await;
+        crate::persistence::session_store::finish_write(&mut conn, written).await?;
+        drop(conn);
 
         self.task_track = Some(reentry::rebuild_preserved_track(
             self.task_track.as_ref().unwrap(),
@@ -5867,62 +6107,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         // position goes to the step that runs there next, so its mark goes too.
         let preserved = self.recorded_steps();
         self.rejected_steps.retain(|&i| i < preserved);
-
-        let focus_run_id = self.focus_run_id.as_deref().unwrap();
-        let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
-        let mut conn = open_outputs_db(&self.user_id, &self.persona_id, key_hex).await?;
-        let timestamp = now();
-
-        for action_id in &plan.discarded_action_ids {
-            // No-op (0 rows) is expected and fine when this step never got a
-            // focus_run_steps row: forward execution writes one per step
-            // through ensure_focus_run_step_row (items.id=496), but that
-            // write is non-fatal, so a step can lack a row. Nothing trims
-            // the 'discarded' rows this UPDATE leaves (outputs_009.sql
-            // RETENTION: the per-step cap is not built, items.id=655).
-            sqlx::query(
-                "UPDATE focus_run_steps SET status = 'discarded', updated_at = ?
-                 WHERE focus_run_id = ? AND action_id = ? AND status != 'discarded'",
-            )
-            .bind(&timestamp)
-            .bind(focus_run_id)
-            .bind(action_id)
-            .execute(&mut conn)
-            .await?;
-        }
-
-        // HARD INVARIANT (Jason, items.id=574): focus_run_steps has no
-        // superseded_by pointer column -- the schema relies entirely on
-        // `attempt` being a monotonic integer per (focus_run_id, action_id),
-        // so the successor to any row is always MAX(attempt)+1 for that same
-        // key. Nothing in the schema enforces this -- it MUST be computed
-        // here, never a caller-supplied or independently-derived value, or
-        // the "no pointer column needed" simplification silently breaks.
-        let next_attempt: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(attempt), 0) + 1 FROM focus_run_steps
-             WHERE focus_run_id = ? AND action_id = ?",
-        )
-        .bind(focus_run_id)
-        .bind(target_action_id)
-        .fetch_one(&mut conn)
-        .await?;
-
-        sqlx::query(
-            "INSERT INTO focus_run_steps
-             (id, focus_run_id, action_id, attempt, sequence_index, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(focus_run_id)
-        .bind(target_action_id)
-        .bind(next_attempt)
-        .bind(plan.resume_from_index as i64)
-        .bind(&timestamp)
-        .bind(&timestamp)
-        .execute(&mut conn)
-        .await?;
-
-        drop(conn);
 
         self.current_step = plan.resume_from_index;
 
@@ -6041,12 +6225,29 @@ async fn demote_interrupted_runs_since(
     Ok(Some(result.rows_affected()))
 }
 
+/// The chats of the runs the app was stopped in. demote_interrupted_runs is the
+/// only writer of `paused` (items.id=1079).
+pub(crate) async fn cut_off_chat_keys(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+) -> Result<Vec<String>, LifecycleError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let keys = sqlx::query_scalar(
+        "SELECT DISTINCT context_key FROM focus_runs
+         WHERE status = 'paused' AND context_key IS NOT NULL",
+    )
+    .fetch_all(&mut conn)
+    .await?;
+    Ok(keys)
+}
+
 // ---------------------------------------------------------------------------
 // rehydrate_focus_run
 // ---------------------------------------------------------------------------
 
 /// Reconstruct a live, execute()-ready FocusRun from persisted state: the
-/// focus_runs row (focus_id, status, is_fast_lane, is_quick_ask, topic_id,
+/// focus_runs row (focus_id, status, is_fast_lane, topic_id,
 /// user_input) plus the latest focus_run_snapshots row for this run
 /// (task_track_json/shared_state_json), plus a FRESH PersonalTrack fetch.
 ///
@@ -6107,7 +6308,7 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
     let mut conn = open_outputs_db(&user_id, &persona_id, key).await?;
 
     let run_row = sqlx::query(
-        "SELECT focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input,
+        "SELECT focus_id, status, is_fast_lane, topic_id, user_input,
                 external_input, context_key
          FROM focus_runs WHERE id = ?",
     )
@@ -6119,7 +6320,6 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
     let focus_id: String = run_row.try_get("focus_id")?;
     let status: String = run_row.try_get("status")?;
     let is_fast_lane: bool = run_row.try_get::<i64, _>("is_fast_lane")? != 0;
-    let is_quick_ask: bool = run_row.try_get::<i64, _>("is_quick_ask")? != 0;
     let topic_id: Option<String> = run_row.try_get("topic_id")?;
     let user_input: String = run_row
         .try_get::<Option<String>, _>("user_input")?
@@ -6173,7 +6373,6 @@ pub async fn rehydrate_focus_run<L: DisclosureLoggerForRun>(
         is_fast_lane,
         Some(key.to_owned()),
         topic_id,
-        is_quick_ask,
         confirmed_cross_persona_fact_ids,
         app_handle,
     );
@@ -6632,12 +6831,12 @@ mod tests {
 
     fn minimal_raw() -> RawFocusFile {
         RawFocusFile {
-            id: Some("quick-ask".to_owned()),
-            display_name: Some("Quick Ask".to_owned()),
+            id: Some("quiet-rabbit-chat".to_owned()),
+            display_name: Some("Quiet Rabbit Chat".to_owned()),
             description: Some("Fast single-step query".to_owned()),
             version: Some(serde_json::Value::String("1.0".to_owned())),
             max_routing_tier: Some(1),
-            output_types: Some(vec!["quick_ask".to_owned()]),
+            output_types: Some(vec!["chat".to_owned()]),
             output_type: None,
             guides: Some(vec!["quick-ask-guide".to_owned()]),
             suggest_in_focuses: None,
@@ -6652,9 +6851,9 @@ mod tests {
     #[test]
     fn parse_minimal_focus() {
         let def = parse_focus_definition(minimal_raw()).unwrap();
-        assert_eq!(def.focus_id, "quick-ask");
-        assert_eq!(def.display_name, "Quick Ask");
-        assert_eq!(def.output_type, "quick_ask");
+        assert_eq!(def.focus_id, "quiet-rabbit-chat");
+        assert_eq!(def.display_name, "Quiet Rabbit Chat");
+        assert_eq!(def.output_type, "chat");
         assert_eq!(def.version, "1.0");
         assert_eq!(def.max_routing_tier, ExternalAccess::LocalOnly);
         assert!(def.steps.is_empty());
@@ -6903,7 +7102,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_no_guides_falls_back_to_quick_ask_guide() {
+    fn parse_no_guides_leaves_the_guide_id_empty() {
         let mut steps_map = IndexMap::new();
         steps_map.insert(
             "step_x".to_owned(),
@@ -6926,7 +7125,7 @@ mod tests {
         raw.steps = Some(steps_map);
 
         let def = parse_focus_definition(raw).unwrap();
-        assert_eq!(def.steps[0].guide_id, "quick-ask-guide");
+        assert_eq!(def.steps[0].guide_id, "");
     }
 
     // -- requires_user_handoff / external_access_override decoupling
@@ -7320,6 +7519,23 @@ mod tests {
         assert!(!msg.contains(secret), "{msg}");
     }
 
+    /// items.id=1079: the shipped plain chat has the id the code names, and reads
+    /// no facts: no {persona_context}, no personal field.
+    #[test]
+    fn the_shipped_plain_chat_reads_no_facts() {
+        let def = parse_focus_text(include_str!(
+            "../../../app/core_artifacts/focuses/quiet-rabbit-chat.focus"
+        ))
+        .unwrap();
+        assert_eq!(
+            def.focus_id,
+            crate::persistence::persona_store::PLAIN_CHAT_FOCUS_ID
+        );
+        assert_eq!(def.steps.len(), 1);
+        assert!(!def.steps[0].prompt_template.contains("{persona_context}"));
+        assert!(def.steps[0].field_requirements.is_empty());
+    }
+
     #[test]
     fn focus_files_parse_to_the_golden_snapshots() {
         let inputs = focus_parse_inputs();
@@ -7351,7 +7567,7 @@ mod tests {
         // false and external_access_override must be Some(..) for all of
         // them, exactly as before this item).
         for filename in [
-            "quick-ask.focus",
+            "quiet-rabbit-chat.focus",
             "writing-assistant.focus",
             "research-and-buy.focus",
             "role-assessment.focus",
@@ -7419,7 +7635,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -7472,7 +7687,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -7496,7 +7710,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -7523,7 +7736,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -7722,7 +7934,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             confirmed_cross_persona_fact_ids,
             None,
         )
@@ -7744,6 +7955,7 @@ mod tests {
             source_persona_id: source_persona_id.to_owned(),
             cross_persona_export,
             origin_persona_id: origin_persona_id.map(|s| s.to_owned()),
+            restricted: None,
         }
     }
 
@@ -7840,6 +8052,37 @@ mod tests {
         );
     }
 
+    // items.id=1089: the shape a real exported copy has. It lives in this Persona
+    // (source = this Persona) and carries the export mark (personal_001.sql).
+    #[tokio::test]
+    async fn provenance_exported_copy_in_this_persona_unconfirmed_is_omitted() {
+        let run = run_with_persona("persona-work");
+        let mut track = PersonalTrack::new();
+        let fact = make_fact("fact-1", "persona-work", true, Some("persona-student"));
+
+        run.apply_entity_fact_provenance_check(&mut track, fact)
+            .await
+            .expect("an omission is not an error");
+
+        assert_eq!(track.entity_facts().len(), 0);
+        assert_eq!(track.omitted_cross_persona_facts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn provenance_exported_copy_in_this_persona_confirmed_includes() {
+        let confirmed = std::collections::HashSet::from(["fact-1".to_owned()]);
+        let run = run_with_persona_and_confirmed("persona-work", confirmed);
+        let mut track = PersonalTrack::new();
+        let fact = make_fact("fact-1", "persona-work", true, Some("persona-student"));
+
+        run.apply_entity_fact_provenance_check(&mut track, fact)
+            .await
+            .expect("confirmed");
+
+        assert_eq!(track.entity_facts().len(), 1);
+        assert_eq!(track.omitted_cross_persona_facts().len(), 0);
+    }
+
     #[tokio::test]
     async fn provenance_cross_persona_export_confirmed_id_only_matches_exact_fact() {
         // A confirmed id for a DIFFERENT fact must not accidentally confirm
@@ -7933,7 +8176,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -7998,7 +8240,6 @@ mod tests {
             false,
             None,
             None,
-            false,
             confirmed,
             None,
         );
@@ -8105,7 +8346,6 @@ mod tests {
             false,
             Some(CRISIS_TEST_KEY_HEX.to_owned()),
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -8252,6 +8492,128 @@ mod tests {
         assert_eq!(highest_tier_used(&odd), 3);
     }
 
+    /// items.id=908: a saved Writing Assistant draft is checked against the user's
+    /// words, and only such a draft: not a reply of another Focus or step, a cut
+    /// draft, or one that carries the crisis block. In quick mode the notes are
+    /// never shown, so a value that is only in them is still asked about.
+    #[tokio::test]
+    async fn only_a_whole_writing_assistant_draft_is_checked() {
+        use crate::persistence::message_store;
+        with_temp_data_root(async {
+            let cases = [
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    false,
+                    false,
+                    None,
+                    false,
+                ),
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    false,
+                    false,
+                    Some("quick"),
+                    true,
+                ),
+                (
+                    "writing-assistant",
+                    "brief_reply",
+                    false,
+                    false,
+                    Some("quick"),
+                    false,
+                ),
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    true,
+                    false,
+                    Some("quick"),
+                    false,
+                ),
+                (
+                    "writing-assistant",
+                    "draft_voice",
+                    false,
+                    true,
+                    Some("quick"),
+                    false,
+                ),
+                ("f", "draft_voice", false, false, Some("quick"), false),
+            ];
+            for (i, (focus, action, truncated, crisis, mode, asked)) in
+                cases.into_iter().enumerate()
+            {
+                let mut run = tier3_ready_run(crisis);
+                let chat = format!("chat-908-{i}");
+                run.focus_id = focus.to_owned();
+                run.context_key = Some(chat.clone());
+                run.launch.mode = mode.map(str::to_owned);
+                let mut step = tiered(action, 1);
+                step.content = "I paid $45.".to_owned();
+                step.truncated = truncated;
+                run.task_track.as_mut().unwrap().add_step(step);
+                crate::persistence::output_store::test_seed_focus_run(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    run.focus_run_id.as_deref().unwrap(),
+                    "f",
+                )
+                .await
+                .unwrap_or_default();
+                let mut conn = crate::persistence::output_store::open_outputs_db(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                )
+                .await
+                .unwrap();
+                crate::persistence::pass_artifact_store::put_artifact(
+                    &mut conn,
+                    &crate::persistence::pass_artifact_store::ArtifactWrite {
+                        context_key: &chat,
+                        focus_id: focus,
+                        kind: crate::persistence::pass_artifact_store::ArtifactKind::ContentBrief,
+                        content: "- Paid $45",
+                        written_by_run: "r0",
+                        expected_version: None,
+                    },
+                )
+                .await
+                .unwrap();
+                message_store::save_message(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    &chat,
+                    "user",
+                    "Ask them for a repair.",
+                    None,
+                )
+                .await
+                .unwrap();
+                run.output().await.unwrap();
+                let rows = message_store::list_messages(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    &chat,
+                )
+                .await
+                .unwrap();
+                let checks = rows
+                    .iter()
+                    .filter_map(crate::conductor::fact_check_chat::record_of)
+                    .count();
+                assert_eq!(checks, usize::from(asked), "case {i}");
+            }
+        })
+        .await;
+    }
+
     /// items.id=922: the output-creation scan logs the tier the run's steps used, not the
     /// Focus ceiling. A run whose ceiling is external but whose steps all went local logs
     /// tier 1; one with an external step logs 2. What the scan blocks is unchanged (a
@@ -8320,7 +8682,7 @@ mod tests {
                 &run.persona_id,
                 CRISIS_TEST_KEY_HEX,
                 &run_id,
-                "quick-ask",
+                "quiet-rabbit-chat",
             )
             .await
             .expect("test_seed_focus_run must succeed");
@@ -8574,7 +8936,6 @@ mod tests {
             false,
             Some(CRISIS_TEST_KEY_HEX.to_owned()),
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -8722,7 +9083,7 @@ mod tests {
     #[test]
     fn only_one_plain_local_generate_step_may_stream() {
         let def = parse_focus_text(include_str!(
-            "../../../app/core_artifacts/focuses/quick-ask.focus"
+            "../../../app/core_artifacts/focuses/quiet-rabbit-chat.focus"
         ))
         .unwrap();
         let step = def.steps[0].clone();
@@ -8763,8 +9124,8 @@ mod tests {
         let pool = setup_shared_and_persona_for_resume_test(user_id, persona_id).await;
         let registry = crate::chat_stream::ChatStreamRegistry::default();
         for (focus, crisis, want) in [
-            ("quick-ask", false, true),
-            ("quick-ask", true, false),
+            ("quiet-rabbit-chat", false, true),
+            ("quiet-rabbit-chat", true, false),
             ("writing-assistant", false, false),
         ] {
             let mut run: FocusRun = FocusRun::new(
@@ -8777,7 +9138,6 @@ mod tests {
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -8807,11 +9167,11 @@ mod tests {
     const RESUME_TEST_KEY_HEX: &str =
         "3344556677889900334455667788990033445566778899003344556677889900";
 
-    /// Real shared.db, migrated, with a persona for "quick-ask" --
+    /// Real shared.db, migrated, with a persona for "quiet-rabbit-chat" --
     /// rehydrate_focus_run()'s resolve_tier_config() call requires both the
     /// persona and a focus_settings row to exist (same precondition
     /// authorize() has always had). No explicit focus_settings insert here:
-    /// create_persona() below already seeds one for "quick-ask" (one of
+    /// create_persona() below already seeds one for "quiet-rabbit-chat" (one of
     /// persona_store::SEEDED_FOCUS_IDS) for every persona it creates.
     /// Mirrors commands::persona's own setup() (persona.rs:519-569).
     /// items.id=903: the four-row shape the Writing Assistant had before its rebuild
@@ -8969,7 +9329,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A paused quick-ask run row, rehydrated (twice is fine: the row is not consumed).
+    /// A paused plain-chat run row, rehydrated (twice is fine: the row is not consumed).
     async fn bridge_rehydrate(
         pool: &sqlx::SqlitePool,
         run_id: &str,
@@ -8998,7 +9358,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO focus_runs
              (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-             VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, 'input', ?)",
+             VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, 'input', ?)",
         )
         .bind(&run_id)
         .bind(now())
@@ -9255,7 +9615,7 @@ mod tests {
         .await;
     }
 
-    /// An approved field the step does not declare still counts (the quick-ask
+    /// An approved field the step does not declare still counts (the plain-chat
     /// `draft` step declares no field_requirements at all).
     #[tokio::test]
     async fn an_approved_but_undeclared_field_makes_the_resume_stale() {
@@ -9796,7 +10156,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, ?, ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, ?, ?)",
             )
             .bind(&focus_run_id)
             .bind("input")
@@ -9810,14 +10170,13 @@ mod tests {
             let mut seed_run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 scheduler,
                 "input".to_owned(),
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10049,7 +10408,7 @@ mod tests {
         sqlx::query(
             "INSERT INTO focus_runs
              (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-             VALUES (?, 'quick-ask', 'awaiting_user', 0, 1, NULL, 'x', ?)",
+             VALUES (?, 'quiet-rabbit-chat', 'awaiting_user', 0, 1, NULL, 'x', ?)",
         )
         .bind(&focus_run_id)
         .bind(now())
@@ -10059,14 +10418,13 @@ mod tests {
         let mut run: FocusRun = FocusRun::new(
             user_id.to_owned(),
             persona_id.to_owned(),
-            "quick-ask".to_owned(),
+            "quiet-rabbit-chat".to_owned(),
             pool,
             Arc::new(ConductorScheduler::new()),
             "x".to_owned(),
             false,
             Some(RESUME_TEST_KEY_HEX.to_owned()),
             None,
-            true,
             std::collections::HashSet::new(),
             None,
         );
@@ -10172,8 +10530,8 @@ mod tests {
         assert_eq!(live.matches("CheckpointPark::Running").count(), 1);
     }
 
-    /// End-to-end (minus the model call) proof that a paused quick-ask run
-    /// survives a rehydrate: real shared.db + real quick-ask.focus (the
+    /// End-to-end (minus the model call) proof that a paused plain-chat run
+    /// survives a rehydrate: real shared.db + real quiet-rabbit-chat.focus (the
     /// shipped artifact, one step: "draft") + a real checkpoint written via
     /// write_checkpoint() itself (production code, not hand-crafted JSON) +
     /// a hand-seeded focus_runs row standing in for AUTHORIZE (which never
@@ -10202,7 +10560,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, ?, ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, ?, ?)",
             )
             .bind(&focus_run_id)
             .bind("Test user input for resume")
@@ -10218,14 +10576,13 @@ mod tests {
             let mut seed_run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 scheduler,
                 "Test user input for resume".to_owned(),
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10267,7 +10624,7 @@ mod tests {
         .await
         .expect("rehydrate_focus_run must succeed");
 
-        assert_eq!(run.focus_id, "quick-ask");
+        assert_eq!(run.focus_id, "quiet-rabbit-chat");
         assert!(
             run.chat_binding.is_none(),
             "only an api-chat run re-derives a binding"
@@ -10276,11 +10633,10 @@ mod tests {
             run.user_input, "Test user input for resume",
             "user_input must round-trip from focus_runs.user_input (outputs_010.sql)"
         );
-        assert!(run.is_quick_ask);
         assert_eq!(
             run.current_step, 1,
             "status='paused' resumes AFTER the checkpointed step -- 'draft' is \
-             quick-ask.focus's only step, at index 0, so 1 means execute() will \
+             quiet-rabbit-chat.focus's only step, at index 0, so 1 means execute() will \
              correctly find no remaining steps rather than re-running 'draft'"
         );
         assert_eq!(
@@ -10302,7 +10658,7 @@ mod tests {
 
     /// Handoff 9 task 3: the recorded steps a run rejected go with its snapshot and
     /// come back on resume, so a sign-out after the resume still never saves their
-    /// text. Seeded like the test above: a paused quick-ask run whose "draft" step was
+    /// text. Seeded like the test above: a paused plain-chat run whose "draft" step was
     /// recorded twice by a retry, the first copy rejected.
     #[tokio::test]
     async fn h9_3_a_resumed_run_keeps_its_rejected_steps() {
@@ -10322,7 +10678,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, 'input', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, 'input', ?)",
             )
             .bind(&focus_run_id)
             .bind(now())
@@ -10345,14 +10701,13 @@ mod tests {
             let mut seed_run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 Arc::new(ConductorScheduler::new()),
                 "input".to_owned(),
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10424,7 +10779,7 @@ mod tests {
         assert_eq!(with_rejected_steps("[]", &[1].into()), "[]");
     }
 
-    /// COND1-1: seed a quick-ask run (one step, "draft", at index 0) with `status` and
+    /// COND1-1: seed a plain-chat run (one step, "draft", at index 0) with `status` and
     /// one checkpoint of `park`'s kind, then rehydrate it. The track holds "draft"'s
     /// output for a periodic checkpoint (written AFTER the step ran) and nothing for a
     /// parking one (written AT the step before it runs).
@@ -10440,7 +10795,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', ?, 0, 1, NULL, 'input', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', ?, 0, 1, NULL, 'input', ?)",
             )
             .bind(&focus_run_id)
             .bind(status)
@@ -10453,14 +10808,13 @@ mod tests {
             let mut seed_run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 Arc::new(ConductorScheduler::new()),
                 "input".to_owned(),
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10706,7 +11060,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', 'running', 0, 1, NULL, 'input', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'running', 0, 1, NULL, 'input', ?)",
             )
             .bind(&focus_run_id)
             .bind(now())
@@ -10716,14 +11070,13 @@ mod tests {
             let mut run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 Arc::new(ConductorScheduler::new()),
                 "input".to_owned(),
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10748,7 +11101,7 @@ mod tests {
             run.shared_state = Some(SharedStateTrack::new());
 
             let ended = run
-                .handle_step_failure(promotion_consent_park("draft", "quick-ask"))
+                .handle_step_failure(promotion_consent_park("draft", "quiet-rabbit-chat"))
                 .await
                 .expect("the failure is reported, not an error");
 
@@ -10795,7 +11148,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input, started_at)
-                 VALUES (?, 'quick-ask', 'running', 0, 1, NULL, 'input', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'running', 0, 1, NULL, 'input', ?)",
             )
             .bind(&focus_run_id)
             .bind(now())
@@ -10807,14 +11160,13 @@ mod tests {
             let mut parked_run: FocusRun = FocusRun::new(
                 user_id.to_owned(),
                 persona_id.to_owned(),
-                "quick-ask".to_owned(),
+                "quiet-rabbit-chat".to_owned(),
                 pool.clone(),
                 Arc::new(ConductorScheduler::new()),
                 "input".to_owned(),
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                true,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -10839,7 +11191,7 @@ mod tests {
             // As execute() does for a step whose attempt returned a failure.
             parked_run.reject_unfinished_steps(0, true);
             let parked = parked_run
-                .handle_step_failure(promotion_consent_park("draft", "quick-ask"))
+                .handle_step_failure(promotion_consent_park("draft", "quiet-rabbit-chat"))
                 .await
                 .expect("the park must succeed");
             assert_eq!(parked.status, "awaiting_user");
@@ -10926,7 +11278,7 @@ mod tests {
             let stale_started_at = (Utc::now() - Duration::minutes(10)).to_rfc3339();
             sqlx::query(
                 "INSERT INTO focus_runs (id, focus_id, status, started_at)
-                 VALUES (?, 'quick-ask', 'running', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'running', ?)",
             )
             .bind(&stale_run_id)
             .bind(&stale_started_at)
@@ -10936,7 +11288,7 @@ mod tests {
 
             sqlx::query(
                 "INSERT INTO focus_runs (id, focus_id, status, started_at)
-                 VALUES (?, 'quick-ask', 'running', ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'running', ?)",
             )
             .bind(&fresh_run_id)
             .bind(now())
@@ -11006,7 +11358,7 @@ mod tests {
             for (id, status, started_at) in &rows {
                 sqlx::query(
                     "INSERT INTO focus_runs (id, focus_id, status, started_at)
-                     VALUES (?, 'quick-ask', ?, ?)",
+                     VALUES (?, 'quiet-rabbit-chat', ?, ?)",
                 )
                 .bind(id)
                 .bind(status)
@@ -11076,7 +11428,7 @@ mod tests {
                     .expect("open_outputs_db must succeed");
                 sqlx::query(
                     "INSERT INTO focus_runs (id, focus_id, status, started_at)
-                     VALUES (?, 'quick-ask', 'running', ?)",
+                     VALUES (?, 'quiet-rabbit-chat', 'running', ?)",
                 )
                 .bind(&run_id)
                 .bind((Utc::now() - Duration::minutes(10)).to_rfc3339())
@@ -11170,7 +11522,6 @@ mod tests {
                 false,
                 Some(CRISIS_TEST_KEY_HEX.to_owned()),
                 None,
-                false,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -11251,7 +11602,6 @@ mod tests {
                 false,
                 Some(CRISIS_TEST_KEY_HEX.to_owned()),
                 None,
-                false,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -11331,7 +11681,6 @@ mod tests {
             false,
             Some(CRISIS_TEST_KEY_HEX.to_owned()),
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -11881,7 +12230,6 @@ mod tests {
                 false,
                 Some(RESUME_TEST_KEY_HEX.to_owned()),
                 None,
-                false,
                 std::collections::HashSet::new(),
                 None,
             );
@@ -13113,7 +13461,7 @@ mod tests {
         include_str!("../../../app/core_artifacts/focuses/writing-assistant.focus");
 
     /// items.id=903: the Writing Assistant's enumerated guard paths (constraint 5).
-    const WRITING_ASSISTANT_PATHS: usize = 216;
+    const WRITING_ASSISTANT_PATHS: usize = 180;
 
     /// The seeded writing-assistant row, loaded through the DB path only (no
     /// bundled-file cross-check).
@@ -13122,6 +13470,96 @@ mod tests {
             .await
             .expect("seeded writing-assistant must load")
             .expect("shared_038 seeds a writing-assistant row")
+    }
+
+    /// items.id=908: the voice step runs for a voice profile or a voice setting the
+    /// user changed; otherwise the draft is handed on unchanged with no model call.
+    #[tokio::test]
+    async fn the_voice_step_runs_only_for_a_profile_or_a_changed_setting() {
+        with_temp_data_root(async {
+            let pool = block_load_pool().await;
+            let def = seeded_wa(&pool).await;
+            let voice = def
+                .steps
+                .iter()
+                .find(|s| s.action_id == "draft_voice")
+                .unwrap()
+                .clone();
+            let draft = def
+                .steps
+                .iter()
+                .find(|s| s.action_id == "draft")
+                .unwrap()
+                .clone();
+            let registry = crate::conductor::model_block::document_type::registry().unwrap();
+            let shipped = registry
+                .document_type("rma_letter")
+                .unwrap()
+                .settings
+                .clone();
+            let run_with = |tone: Option<&str>, profile: &[(&str, Option<&str>)]| {
+                let mut run = run_with_persona("p");
+                run.focus_def = Some(def.clone());
+                let mut settings = shipped.clone();
+                if let Some(t) = tone {
+                    settings.tone = t.to_owned();
+                }
+                run.launch.settings = Some(settings);
+                run.launch.document_type = Some("rma_letter".to_owned());
+                let mut personal = PersonalTrack::new();
+                personal
+                    .set_voice_rows(
+                        profile
+                            .iter()
+                            .map(|(value, document_type)| crate::conductor::types::VoiceRow {
+                                precedence: 0,
+                                document_type: document_type.map(str::to_owned),
+                                attribute: "tone".to_owned(),
+                                value: (*value).to_owned(),
+                            })
+                            .collect(),
+                    )
+                    .unwrap();
+                run.personal_track = Some(personal);
+                let mut track = TaskTrack::new();
+                track.add_step(TaskStep {
+                    action_id: "draft".to_owned(),
+                    output_var: Some("draft_text".to_owned()),
+                    content: "Dear Ana".to_owned(),
+                    sensitivity_severity: 3,
+                    routing_tier_used: 1,
+                    personal_flagged: true,
+                    audit_unavailable: false,
+                    truncated: true,
+                    producer: None,
+                });
+                run.task_track = Some(track);
+                run
+            };
+
+            let mut plain = run_with(None, &[]);
+            assert!(plain.pass_voice_step_on(&voice));
+            let track = plain.task_track.as_ref().unwrap();
+            assert_eq!(track.get_output("final_text"), Some("Dear Ana"));
+            // What the draft carried, the handed-on copy carries.
+            let last = track.steps().last().unwrap();
+            assert_eq!(last.action_id, "draft_voice");
+            assert_eq!(last.sensitivity_severity, 3);
+            assert!(last.personal_flagged && last.truncated);
+
+            // A row for another document type is not this run's profile.
+            assert!(run_with(None, &[("dry", Some("essay_section"))]).pass_voice_step_on(&voice));
+            for mut voiced in [
+                run_with(None, &[("dry", None)]),
+                run_with(None, &[("dry", Some("rma_letter"))]),
+                run_with(Some("warm"), &[]),
+            ] {
+                assert!(!voiced.pass_voice_step_on(&voice));
+                assert_eq!(voiced.task_track.unwrap().get_output("final_text"), None);
+            }
+            assert!(!run_with(None, &[]).pass_voice_step_on(&draft));
+        })
+        .await;
     }
 
     /// items.id=903: the .focus file is display metadata and a local fallback. The DB
@@ -13179,7 +13617,6 @@ mod tests {
                 [
                     "brief",
                     "draft",
-                    "draft_again",
                     "high_revise",
                     "once_draft",
                     "quick_draft",
@@ -13221,7 +13658,7 @@ mod tests {
             // Seeded row agrees with the file.
             let def = load_focus_definition(&pool, "writing-assistant").await.unwrap();
             assert_eq!(def.max_routing_tier, ExternalAccess::AnonymousRequired);
-            assert_eq!(def.steps.len(), 39);
+            assert_eq!(def.steps.len(), 26);
 
             // A widened DB row cannot widen the Focus.
             sqlx::query("UPDATE focuses SET max_routing_tier = 'unrestricted' WHERE focus_id = 'writing-assistant'")
@@ -14952,7 +15389,7 @@ steps:
     // Shipped Focuses ---------------------------------------------------------
 
     const SHIPPED_FOCUS_IDS: [&str; 6] = [
-        "quick-ask",
+        "quiet-rabbit-chat",
         "writing-assistant",
         "research-and-buy",
         "role-assessment",
@@ -16838,7 +17275,6 @@ steps:
             false,
             None,
             None,
-            false,
             std::collections::HashSet::new(),
             None,
         );
@@ -19117,6 +19553,307 @@ steps:
         .await;
     }
 
+    /// items.id=1056: a run that ran check_a, check_b and check_c (each with its
+    /// forward ledger row, attempt 1), parked at awaiting_feedback with its resume
+    /// basis taken, as rehydrate leaves it. Returns the run and the step order.
+    async fn reentry_ready_run_1056() -> (
+        FocusRun<crate::conductor::privacy::logger::TestLogger>,
+        Vec<String>,
+    ) {
+        let full = guarded_hand_built_def();
+        let order: Vec<String> = full.steps.iter().map(|s| s.action_id.clone()).collect();
+        let mut run = tier3_ready_run(false);
+        run.focus_def = Some(full.clone());
+        run.task_track
+            .as_mut()
+            .unwrap()
+            .add_step(draft_step("the assessed draft"));
+        let focus_run_id = run.focus_run_id.clone().unwrap();
+        crate::persistence::output_store::test_seed_focus_run(
+            &run.user_id,
+            &run.persona_id,
+            CRISIS_TEST_KEY_HEX,
+            &focus_run_id,
+            "f",
+        )
+        .await
+        .unwrap();
+        run.execute().await.unwrap();
+        let mut conn = outputs(&run).await;
+        sqlx::query("UPDATE focus_runs SET status = 'awaiting_feedback' WHERE id = ?")
+            .bind(&focus_run_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        drop(conn);
+        run.adopt_resume_basis_for_test().await;
+        (run, order)
+    }
+
+    /// items.id=1056: every focus_run_steps row of the run as (action_id, attempt,
+    /// status), ordered.
+    async fn step_rows_1056(
+        run: &FocusRun<crate::conductor::privacy::logger::TestLogger>,
+    ) -> Vec<(String, i64, String)> {
+        let mut conn = outputs(run).await;
+        sqlx::query_as(
+            "SELECT action_id, attempt, status FROM focus_run_steps
+             WHERE focus_run_id = ? ORDER BY action_id, attempt",
+        )
+        .bind(run.focus_run_id.as_deref().unwrap())
+        .fetch_all(&mut conn)
+        .await
+        .unwrap()
+    }
+
+    /// items.id=1056: give `action_id` discarded attempts 1..=discarded and move its
+    /// live row (if any) to attempt discarded + 1, as earlier re-entries would have.
+    async fn seed_discarded_1056(
+        run: &FocusRun<crate::conductor::privacy::logger::TestLogger>,
+        action_id: &str,
+        discarded: i64,
+    ) {
+        let run_id = run.focus_run_id.clone().unwrap();
+        let mut conn = outputs(run).await;
+        sqlx::query(
+            "UPDATE focus_run_steps SET attempt = ? WHERE focus_run_id = ? AND action_id = ?
+             AND status != 'discarded'",
+        )
+        .bind(discarded + 1)
+        .bind(&run_id)
+        .bind(action_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        for attempt in 1..=discarded {
+            sqlx::query(
+                "INSERT INTO focus_run_steps
+                 (id, focus_run_id, action_id, attempt, sequence_index, status, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 0, 'discarded', ?, ?)",
+            )
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(&run_id)
+            .bind(action_id)
+            .bind(attempt)
+            .bind(now())
+            .bind(now())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+    }
+
+    fn expected_rows_1056(
+        action_id: &str,
+        discarded: std::ops::RangeInclusive<i64>,
+        live: Option<i64>,
+    ) -> Vec<(String, i64, String)> {
+        let mut rows: Vec<(String, i64, String)> = discarded
+            .map(|a| (action_id.to_owned(), a, "discarded".to_owned()))
+            .collect();
+        if let Some(a) = live {
+            rows.push((action_id.to_owned(), a, "pending".to_owned()));
+        }
+        rows
+    }
+
+    fn rows_of_1056(rows: &[(String, i64, String)], action_id: &str) -> Vec<(String, i64, String)> {
+        rows.iter().filter(|r| r.0 == action_id).cloned().collect()
+    }
+
+    /// items.id=1056: reenter_step keeps the newest ten discarded attempts of EACH
+    /// step it discards (the target and the steps after it) and deletes the older
+    /// ones; a step it does not discard keeps all of its rows; the live row is never
+    /// deleted; and attempt numbers keep counting up after a trim, also for a step
+    /// that has no live row left.
+    #[tokio::test]
+    async fn reenter_step_keeps_the_newest_ten_discarded_attempts_of_each_discarded_step() {
+        with_temp_data_root(async {
+            let (mut run, order) = reentry_ready_run_1056().await;
+            let before = step_rows_1056(&run).await;
+            for id in ["check_a", "check_b", "check_c"] {
+                assert_eq!(
+                    rows_of_1056(&before, id),
+                    vec![(id.to_owned(), 1, "pending".to_owned())],
+                    "fixture: one forward row per ran step"
+                );
+            }
+            seed_discarded_1056(&run, "check_a", 12).await;
+            seed_discarded_1056(&run, "check_b", 14).await;
+            seed_discarded_1056(&run, "check_c", 12).await;
+
+            run.reenter_step(&order, "check_b").await.unwrap();
+            let rows = step_rows_1056(&run).await;
+            assert_eq!(
+                rows_of_1056(&rows, "check_a"),
+                expected_rows_1056("check_a", 1..=12, Some(13)),
+                "a preserved step is not trimmed"
+            );
+            assert_eq!(
+                rows_of_1056(&rows, "check_b"),
+                expected_rows_1056("check_b", 6..=15, Some(16)),
+                "the target keeps its newest ten discarded attempts and its new live row"
+            );
+            assert_eq!(
+                rows_of_1056(&rows, "check_c"),
+                expected_rows_1056("check_c", 4..=13, None),
+                "a later discarded step keeps its newest ten too"
+            );
+
+            // A second re-entry: the numbers go on from the highest, never reused.
+            for id in ["check_b", "check_c"] {
+                let mut step = draft_step("again");
+                step.action_id = id.to_owned();
+                run.task_track.as_mut().unwrap().add_step(step);
+            }
+            // check_b loses its live row (a forward ledger write can fail): the next
+            // attempt still comes after the highest discarded one.
+            let mut conn = outputs(&run).await;
+            sqlx::query(
+                "DELETE FROM focus_run_steps WHERE focus_run_id = ? AND action_id = 'check_b'
+                 AND status != 'discarded'",
+            )
+            .bind(run.focus_run_id.as_deref().unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            drop(conn);
+            run.reenter_step(&order, "check_b").await.unwrap();
+            let rows = step_rows_1056(&run).await;
+            assert_eq!(
+                rows_of_1056(&rows, "check_b"),
+                expected_rows_1056("check_b", 6..=15, Some(16)),
+                "no live row to discard: nothing trimmed, attempt 16 is the next number"
+            );
+            for id in ["check_b", "check_c"] {
+                let mut step = draft_step("third");
+                step.action_id = id.to_owned();
+                run.task_track.as_mut().unwrap().add_step(step);
+            }
+            run.reenter_step(&order, "check_b").await.unwrap();
+            let rows = step_rows_1056(&run).await;
+            assert_eq!(
+                rows_of_1056(&rows, "check_b"),
+                expected_rows_1056("check_b", 7..=16, Some(17)),
+                "attempt 17 after the trim, never an attempt number again"
+            );
+            assert_eq!(
+                rows_of_1056(&rows, "check_c"),
+                expected_rows_1056("check_c", 4..=13, None)
+            );
+        })
+        .await;
+    }
+
+    /// items.id=1056: a failure in any write of reenter_step (the discards, the
+    /// insert, the trim) rolls back the claim and every row: the run keeps its
+    /// status and snapshots, no step row changes, and the in-memory track, marks and
+    /// position are untouched, so the same re-entry succeeds once the fault is gone.
+    #[tokio::test]
+    async fn a_failure_in_any_write_of_reenter_step_leaves_no_half_state() {
+        let faults = [
+            ("UPDATE", "BEFORE UPDATE ON focus_run_steps"),
+            (
+                "INSERT",
+                "BEFORE INSERT ON focus_run_steps WHEN NEW.status = 'pending'",
+            ),
+            ("DELETE", "BEFORE DELETE ON focus_run_steps"),
+        ];
+        for (name, when) in faults {
+            with_temp_data_root(async {
+                let (mut run, order) = reentry_ready_run_1056().await;
+                // More than ten discarded attempts, so the trim has rows to delete.
+                seed_discarded_1056(&run, "check_b", 12).await;
+                let mut conn = outputs(&run).await;
+                sqlx::query(&format!(
+                    "CREATE TRIGGER fault_1056 {when} BEGIN SELECT RAISE(ABORT, 'fault'); END"
+                ))
+                .execute(&mut conn)
+                .await
+                .unwrap();
+                drop(conn);
+                let state_before = run_state(&run).await;
+                let rows_before = step_rows_1056(&run).await;
+                let ran = ran_ids(&run);
+                let marks = run.rejected_steps.clone();
+                let step = run.current_step;
+
+                let err = run.reenter_step(&order, "check_b").await;
+                assert!(err.is_err(), "{name}: the fault must fail the re-entry");
+                assert_eq!(run_state(&run).await, state_before, "{name}: run unchanged");
+                assert_eq!(run_state(&run).await.status, "awaiting_feedback");
+                assert_eq!(
+                    step_rows_1056(&run).await,
+                    rows_before,
+                    "{name}: no row changed"
+                );
+                assert_eq!(ran_ids(&run), ran, "{name}: the track is untouched");
+                assert_eq!(run.rejected_steps, marks, "{name}: marks untouched");
+                assert_eq!(run.current_step, step, "{name}: position untouched");
+
+                let mut conn = outputs(&run).await;
+                sqlx::query("DROP TRIGGER fault_1056")
+                    .execute(&mut conn)
+                    .await
+                    .unwrap();
+                drop(conn);
+                run.reenter_step(&order, "check_b")
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: the retry must succeed: {e:?}"));
+                assert_eq!(
+                    rows_of_1056(&step_rows_1056(&run).await, "check_b"),
+                    expected_rows_1056("check_b", 4..=13, Some(14)),
+                    "{name}: the retry discards, inserts and trims once"
+                );
+            })
+            .await;
+        }
+    }
+
+    /// items.id=1056: the trim is an indexed scan of idx_focus_run_steps_retention,
+    /// both the DELETE and its top-N subquery, with no table scan and no sort.
+    #[tokio::test]
+    async fn the_discarded_attempt_trim_reads_idx_focus_run_steps_retention() {
+        with_temp_data_root(async {
+            let (run, _order) = reentry_ready_run_1056().await;
+            let mut conn = outputs(&run).await;
+            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::persistence::output_store::TRIM_DISCARDED_STEP_ATTEMPTS_SQL
+            ))
+            .bind("r")
+            .bind("a")
+            .bind("r")
+            .bind("a")
+            .bind(9_i64)
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+            let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
+            eprintln!("items.id=1056 trim query plan: {details:?}");
+            let searches: Vec<&&str> = details
+                .iter()
+                .filter(|d| d.contains("focus_run_steps"))
+                .collect();
+            assert_eq!(
+                searches.len(),
+                2,
+                "the DELETE and its subquery: {details:?}"
+            );
+            for d in &searches {
+                assert!(
+                    d.starts_with("SEARCH") && d.contains("idx_focus_run_steps_retention"),
+                    "{details:?}"
+                );
+            }
+            assert!(
+                !details.iter().any(|d| d.contains("TEMP B-TREE")),
+                "no sort: {details:?}"
+            );
+        })
+        .await;
+    }
+
     /// items.id=888 (F7): the callers. resume_run refuses `running` and `initializing`,
     /// claims BEFORE it spawns and spawns only the claimed continuation; reenter_step
     /// refuses the two live statuses; the scheduled sweep skips a lost claim before it
@@ -21087,14 +21824,13 @@ steps:
         let mut run: FocusRun = FocusRun::new(
             user_id.to_owned(),
             persona_id.to_owned(),
-            "quick-ask".to_owned(),
+            "quiet-rabbit-chat".to_owned(),
             pool.clone(),
             Arc::new(ConductorScheduler::new()),
             WINDOW.to_owned(),
             false,
             Some(RESUME_TEST_KEY_HEX.to_owned()),
             None,
-            true,
             std::collections::HashSet::new(),
             None,
         );
@@ -21151,7 +21887,7 @@ steps:
                 "INSERT INTO focus_runs
                  (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input,
                   external_input, started_at)
-                 VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, ?, NULL, ?)",
+                 VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, ?, NULL, ?)",
             )
             .bind(&run_id)
             .bind(WINDOW)
@@ -21205,7 +21941,7 @@ steps:
         }
     }
 
-    /// A paused quick-ask run of `chat` (or of no chat), holding its window.
+    /// A paused plain-chat run of `chat` (or of no chat), holding its window.
     async fn seed_paused_chat_run(user_id: &str, persona_id: &str, chat: Option<&str>) -> String {
         let run_id = uuid::Uuid::new_v4().to_string();
         let mut conn = open_outputs_db(user_id, persona_id, RESUME_TEST_KEY_HEX)
@@ -21215,7 +21951,7 @@ steps:
             "INSERT INTO focus_runs
              (id, focus_id, status, is_fast_lane, is_quick_ask, topic_id, user_input,
               external_input, started_at, context_key)
-             VALUES (?, 'quick-ask', 'paused', 0, 1, NULL, ?, ?, ?, ?)",
+             VALUES (?, 'quiet-rabbit-chat', 'paused', 0, 1, NULL, ?, ?, ?, ?)",
         )
         .bind(&run_id)
         .bind(WINDOW)
@@ -21300,7 +22036,7 @@ steps:
             crate::persistence::session_store::latch_write_suppressed(
                 &mut conn,
                 "chat-once",
-                "quick-ask",
+                "quiet-rabbit-chat",
                 "run-earlier",
             )
             .await
@@ -21653,7 +22389,7 @@ mod api_chat_focus_tests {
         assert!(def.steps.iter().all(|s| s.guide_id == "api-chat-guide"));
         assert!(
             !API_CHAT_FOCUS.to_lowercase().contains("quick"),
-            "Quick Ask is a retired concept (decisions.id=804)"
+            "Quiet Rabbit Chat is a retired concept (decisions.id=804)"
         );
     }
 }
@@ -21666,25 +22402,30 @@ mod api_chat_focus_tests {
 mod focus_search_tests {
     use super::*;
 
-    fn quick_ask_text() -> String {
+    fn plain_chat_text() -> String {
         std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../app/core_artifacts/focuses/quick-ask.focus"),
+                .join("../app/core_artifacts/focuses/quiet-rabbit-chat.focus"),
         )
-        .expect("quick-ask.focus is tracked in the repo")
+        .expect("quiet-rabbit-chat.focus is tracked in the repo")
     }
 
     #[test]
-    fn bundled_dir_resolves_quick_ask() {
+    fn bundled_dir_resolves_plain_chat() {
         let bundled = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        std::fs::write(bundled.path().join("quick-ask.focus"), quick_ask_text()).unwrap();
+        std::fs::write(
+            bundled.path().join("quiet-rabbit-chat.focus"),
+            plain_chat_text(),
+        )
+        .unwrap();
 
         let found =
-            find_focus_file_in("quick-ask", Some(bundled.path()), data.path(), None).unwrap();
-        assert_eq!(found, bundled.path().join("quick-ask.focus"));
+            find_focus_file_in("quiet-rabbit-chat", Some(bundled.path()), data.path(), None)
+                .unwrap();
+        assert_eq!(found, bundled.path().join("quiet-rabbit-chat.focus"));
         let def = parse_focus_text(&std::fs::read_to_string(found).unwrap()).unwrap();
-        assert_eq!(def.focus_id, "quick-ask");
+        assert_eq!(def.focus_id, "quiet-rabbit-chat");
     }
 
     #[test]
@@ -21695,44 +22436,44 @@ mod focus_search_tests {
         let community = data.path().join("community_artifacts/focuses");
         std::fs::create_dir_all(&community).unwrap();
         for dir in [bundled.path(), community.as_path(), dev.path()] {
-            std::fs::write(dir.join("quick-ask.focus"), "x").unwrap();
+            std::fs::write(dir.join("quiet-rabbit-chat.focus"), "x").unwrap();
         }
 
         let found = find_focus_file_in(
-            "quick-ask",
+            "quiet-rabbit-chat",
             Some(bundled.path()),
             data.path(),
             Some(dev.path()),
         )
         .unwrap();
-        assert_eq!(found, bundled.path().join("quick-ask.focus"));
+        assert_eq!(found, bundled.path().join("quiet-rabbit-chat.focus"));
 
-        std::fs::remove_file(bundled.path().join("quick-ask.focus")).unwrap();
+        std::fs::remove_file(bundled.path().join("quiet-rabbit-chat.focus")).unwrap();
         let found = find_focus_file_in(
-            "quick-ask",
+            "quiet-rabbit-chat",
             Some(bundled.path()),
             data.path(),
             Some(dev.path()),
         )
         .unwrap();
-        assert_eq!(found, community.join("quick-ask.focus"));
+        assert_eq!(found, community.join("quiet-rabbit-chat.focus"));
 
-        std::fs::remove_file(community.join("quick-ask.focus")).unwrap();
+        std::fs::remove_file(community.join("quiet-rabbit-chat.focus")).unwrap();
         let found = find_focus_file_in(
-            "quick-ask",
+            "quiet-rabbit-chat",
             Some(bundled.path()),
             data.path(),
             Some(dev.path()),
         )
         .unwrap();
-        assert_eq!(found, dev.path().join("quick-ask.focus"));
+        assert_eq!(found, dev.path().join("quiet-rabbit-chat.focus"));
     }
 
     #[test]
     fn missing_everywhere_is_focus_not_found() {
         let data = tempfile::tempdir().unwrap();
-        let err = find_focus_file_in("quick-ask", None, data.path(), None).unwrap_err();
-        assert!(matches!(err, LifecycleError::FocusNotFound(id) if id == "quick-ask"));
+        let err = find_focus_file_in("quiet-rabbit-chat", None, data.path(), None).unwrap_err();
+        assert!(matches!(err, LifecycleError::FocusNotFound(id) if id == "quiet-rabbit-chat"));
     }
 
     /// Debug builds keep the source-tree fallback that `cargo tauri dev` needs.
@@ -21740,11 +22481,11 @@ mod focus_search_tests {
     #[test]
     fn debug_build_consults_the_source_tree() {
         let dev = dev_focus_dir().expect("debug builds have a dev dir");
-        assert!(dev.join("quick-ask.focus").exists());
+        assert!(dev.join("quiet-rabbit-chat.focus").exists());
     }
 
     /// A release build must never consult the build machine's path: with no
-    /// bundled dir and an empty data root, quick-ask is not found even though
+    /// bundled dir and an empty data root, plain-chat is not found even though
     /// the file exists in this checkout.
     #[cfg(not(debug_assertions))]
     #[tokio::test]
@@ -21756,9 +22497,9 @@ mod focus_search_tests {
         assert!(dev_focus_dir().is_none());
         assert!(FOCUS_DIR.get().is_none(), "no test sets the global");
         assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../app/core_artifacts/focuses/quick-ask.focus")
+            .join("../app/core_artifacts/focuses/quiet-rabbit-chat.focus")
             .exists());
-        let err = find_focus_file("quick-ask").unwrap_err();
+        let err = find_focus_file("quiet-rabbit-chat").unwrap_err();
         assert!(matches!(err, LifecycleError::FocusNotFound(_)));
 
         std::env::remove_var("QR_DATA_ROOT");

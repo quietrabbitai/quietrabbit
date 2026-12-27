@@ -256,6 +256,7 @@ mod tests {
         ("persistence/cloud_chat_cookie_store.rs", "caller-supplied connection; the only production caller, upsert_cookies, passes a one-shot cookies db connection"),
         ("persistence/group_store.rs", "caller-supplied connection; the only production caller, apply_synced_permissions, passes a one-shot group db connection"),
         ("persistence/migrations.rs", "caller-supplied connection; every production path is migrate_db_file, which opens a one-shot connection"),
+        ("persistence/held_fact_store.rs", "caller-supplied connection; every production caller passes a one-shot personal.db connection"),
         ("persona_sync/engine.rs", "one-shot: open_personal_db"),
         ("persona_view_sync/engine.rs", "one-shot: open_view_cache_db"),
     ];

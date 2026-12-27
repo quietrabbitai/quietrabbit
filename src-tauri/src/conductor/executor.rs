@@ -231,7 +231,7 @@ pub struct StepContext {
     pub persona_context: String, // rendered MemoryBroker output (Phase 3)
     /// items.id=406: identity fields PG_GATE_3 needs to open outputs.db/
     /// personal.db for the fact-identity persistence cascade (prior-decision
-    /// query, pf_fact_mentions, pf_standing_preferences). Already present on
+    /// query, pf_fact_mentions, pf_remembered_answers). Already present on
     /// FocusRun (lifecycle.rs) — StepContext previously carried "step
     /// metadata only" and left identity to be borrowed separately alongside
     /// it, but gate3 itself now needs these directly, not just the logger
@@ -832,9 +832,7 @@ impl StepExecutor {
                 &prompt,
                 &ctx.store_tokens.device_seed,
             ));
-            let prompt = if hits.remove.is_empty() {
-                prompt
-            } else {
+            if !hits.remove.is_empty() {
                 privacy_gateway
                     .logger
                     .write(DisclosureLogEntry {
@@ -855,9 +853,8 @@ impl StepExecutor {
                     .map_err(|e| ConductorError::DisclosureLogWrite {
                         plain_language: e.plain_language.clone(),
                     })?;
-                crate::conductor::carry_scan::remove_values(&prompt, &hits.remove)
-            };
-            let spans = crate::conductor::carry_scan::source_spans(&prompt, &hits.ask);
+            }
+            let (prompt, spans) = crate::conductor::carry_scan::apply(&prompt, &hits);
             (prompt, spans)
         } else {
             (prompt, Vec::new())
@@ -1155,6 +1152,19 @@ impl StepExecutor {
                 };
                 local_timing = Some(streamed.timing);
                 streamed.result
+            } else if ctx
+                .step
+                .requirement
+                .as_ref()
+                .is_some_and(|r| crate::conductor::signoff::writes_a_draft(&r.block_stable_id))
+            {
+                // items.id=908: a draft that loops is never shown.
+                crate::conductor::loop_guard::without_loops(
+                    &request,
+                    crate::conductor::loop_guard::ending_for(run_document_type(ctx)),
+                    |r| async move { ollama_client().generate(&r).await },
+                )
+                .await
             } else {
                 ollama_client().generate(&request).await
             }
@@ -5763,7 +5773,6 @@ mod tests {
 
     use crate::persistence::provider_spend_store as spend_store;
     use crate::providers::loopback_test_server::{Canned, LoopbackServer};
-    use crate::spend::disclosure::attributes_hash;
 
     const SPEND_USER: &str = "user-spend";
     const PRICE_TEXT: &str =
@@ -5877,17 +5886,17 @@ mod tests {
         let texts = provider_store::list_model_pricing_text(pool, "fixture-host-a")
             .await
             .unwrap();
-        let hash = attributes_hash(&provider, &models, &texts);
         let mut conn = spend_store::open(SPEND_USER, key_hex).await.unwrap();
-        spend_store::insert_consent_conn(
+        crate::spend::consent_check::consent_to_default(
             &mut conn,
-            "fixture-host-a",
-            &hash,
+            crate::spend::consent_terms::CatalogRows {
+                provider: &provider,
+                models: &models,
+                pricing_texts: &texts,
+            },
             no_cap,
-            chrono::Utc::now(),
         )
-        .await
-        .unwrap();
+        .await;
     }
 
     async fn set_cost_limit(
@@ -6067,6 +6076,260 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(ledger_model, "fixture-model-b");
+        })
+        .await;
+    }
+
+    // -- items.id=731: consent per model, the same answer everywhere ----------
+
+    /// Reset the fixture rows to what the test consented to, then apply one change.
+    async fn changed_rows(pool: &sqlx::SqlitePool, change: &[&str]) {
+        let reset = [
+            "UPDATE providers SET extra_headers = NULL, retains_data = 0, \
+             trains_on_data_by_default = 0, display_name = 'fixture-host-a' \
+             WHERE id = 'fixture-host-a'",
+            "UPDATE provider_models SET is_default = (model_id = 'fixture-model-a'), \
+             retains_data_override = NULL",
+            "UPDATE provider_models SET pricing = \
+             '{\"input_per_mtok\":0.50,\"output_per_mtok\":1.50,\"source\":\"curated\"}'",
+        ];
+        for statement in reset.iter().chain(change) {
+            sqlx::query(statement).execute(pool).await.unwrap();
+        }
+    }
+
+    /// What the resolver and the disclosure say of the model a call would use.
+    async fn resolver_and_screen(pool: &sqlx::SqlitePool, key_hex: &str) -> (bool, String) {
+        use crate::conductor::model_resolver::Readiness;
+        use crate::conductor::model_resolver_input::{gather, GatherInput};
+        let gathered = gather(&GatherInput {
+            pool,
+            user_id: SPEND_USER,
+            key_hex,
+            ceiling: ExternalAccess::Unrestricted,
+            local_allowed: false,
+            hosted_allowed: true,
+            est_input_tokens: 10,
+            est_output_tokens: Some(10),
+        })
+        .await;
+        let candidate = gathered
+            .candidates
+            .iter()
+            .find(|c| c.model_id == "fixture-model-a")
+            .expect("the model is a candidate");
+        let ready = match candidate.readiness {
+            Readiness::Ready => true,
+            Readiness::NotConsented => false,
+            other => panic!("unexpected readiness {other:?}"),
+        };
+        let cat = crate::commands::provider_spend::load_catalog(pool, "fixture-host-a")
+            .await
+            .unwrap();
+        let mut conn = spend_store::open(SPEND_USER, key_hex).await.unwrap();
+        let shown = crate::commands::provider_spend::disclosure_impl(&mut conn, &cat, None, false)
+            .await
+            .unwrap();
+        (ready, shown.consent_state)
+    }
+
+    #[tokio::test]
+    async fn the_gate_the_resolver_and_the_screen_agree_on_every_change() {
+        const HEADER: &str = "UPDATE providers SET extra_headers = '{\"X-F\":\"1\"}' \
+                              WHERE id = 'fixture-host-a'";
+        const RETAINS: &str = "UPDATE provider_models SET retains_data_override = 1";
+        const DEARER: &str = "UPDATE provider_models SET pricing = \
+            '{\"input_per_mtok\":0.50,\"output_per_mtok\":1.51,\"source\":\"curated\"}'";
+        const CHEAPER: &str = "UPDATE provider_models SET pricing = \
+            '{\"input_per_mtok\":0.10,\"output_per_mtok\":1.50,\"source\":\"curated\"}'";
+        const RENAMED: &str = "UPDATE providers SET display_name = 'x' WHERE id = 'fixture-host-a'";
+        let cases: [(&str, &[&str], Option<&str>); 6] = [
+            ("unchanged", &[], None),
+            ("renamed", &[RENAMED], None),
+            ("cheaper", &[CHEAPER], None),
+            (
+                "a header",
+                &[HEADER],
+                Some("spend_block.reconsent_required"),
+            ),
+            (
+                "keeps data",
+                &[RETAINS],
+                Some("spend_block.reconsent_required"),
+            ),
+            ("dearer", &[DEARER], Some("spend_block.price_increased")),
+        ];
+        for (name, change, block) in cases {
+            for attendance in [RunAttendance::Attended, RunAttendance::Unattended] {
+                with_temp_shared_db(|pool| async move {
+                    let server = LoopbackServer::start(vec![loopback_chat_ok()]);
+                    let (key_hex, _) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+                    seed_user(&pool).await;
+                    changed_rows(&pool, &[]).await;
+                    grant_consent(&pool, &key_hex, true).await;
+                    // Unattended runs need an approved per-run budget.
+                    set_cost_limit(&key_hex, spend_store::LimitPeriod::Run, 10_000_000, true).await;
+                    set_cost_limit(&key_hex, spend_store::LimitPeriod::Month, 10_000_000, false)
+                        .await;
+                    changed_rows(&pool, change).await;
+                    let model = default_model(&pool, "fixture-host-a").await;
+
+                    let (ready, shown) = resolver_and_screen(&pool, &key_hex).await;
+                    assert_eq!(ready, block.is_none(), "{name}: resolver");
+                    let expected = if block.is_none() {
+                        "consent_state.current"
+                    } else {
+                        "consent_state.stale"
+                    };
+                    assert_eq!(shown, expected, "{name}: screen");
+
+                    let got = call_hosted(&pool, &key_hex, &model, attendance).await;
+                    match block {
+                        None => {
+                            got.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                        }
+                        Some(code) => {
+                            assert_eq!(block_code(&got.unwrap_err()), code, "{name}");
+                            assert_eq!(server.connections(), 0, "{name}: nothing was sent");
+                            assert_eq!(ledger_count(&key_hex).await, 0, "{name}");
+                        }
+                    }
+                })
+                .await;
+            }
+        }
+    }
+
+    /// A consented model whose row is gone (a catalog rollback deletes the
+    /// rows its apply added) asks again before anything is sent.
+    #[tokio::test]
+    async fn a_consented_model_that_lost_its_row_asks_again() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![loopback_chat_ok()]);
+            let (key_hex, model) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            seed_user(&pool).await;
+            add_curated_model(
+                &pool,
+                "fixture-model-b",
+                r#"{"max_completion_tokens":64}"#,
+                "active",
+            )
+            .await;
+            grant_consent(&pool, &key_hex, true).await;
+            sqlx::query("DELETE FROM provider_models WHERE model_id = 'fixture-model-a'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let err = call_hosted(&pool, &key_hex, &model, RunAttendance::Attended)
+                .await
+                .unwrap_err();
+            assert_eq!(block_code(&err), "spend_block.reconsent_required");
+            assert_eq!(server.connections(), 0);
+        })
+        .await;
+    }
+
+    /// A row written before this item holds no document: it asks, once.
+    #[tokio::test]
+    async fn an_old_consent_row_asks_again_and_sends_nothing() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![loopback_chat_ok()]);
+            let (key_hex, model) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            seed_user(&pool).await;
+            let mut conn = spend_store::open(SPEND_USER, &key_hex).await.unwrap();
+            sqlx::query(
+                "INSERT INTO provider_consent \
+                    (id, provider_id, attributes_hash, consented_at, no_cap_confirmed) \
+                 VALUES ('old', 'fixture-host-a', 'h', '2026-01-01T00:00:00Z', 1)",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            let err = call_hosted(&pool, &key_hex, &model, RunAttendance::Attended)
+                .await
+                .unwrap_err();
+            assert_eq!(block_code(&err), "spend_block.reconsent_required");
+            assert_eq!(server.connections(), 0);
+        })
+        .await;
+    }
+
+    /// A model covered by another model's agreement is held, from its first
+    /// use, to what it cost then.
+    #[tokio::test]
+    async fn a_model_first_used_is_held_to_what_it_cost_then() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![loopback_chat_ok(), loopback_chat_ok()]);
+            let (key_hex, _) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            seed_user(&pool).await;
+            add_curated_model(
+                &pool,
+                "fixture-model-b",
+                r#"{"max_completion_tokens":64}"#,
+                "active",
+            )
+            .await;
+            let price = |rate: &str| {
+                format!(
+                    "UPDATE provider_models SET pricing = \
+                     '{{\"input_per_mtok\":{rate},\"output_per_mtok\":{rate}}}' \
+                     WHERE model_id = 'fixture-model-b'"
+                )
+            };
+            sqlx::query(&price("1.0")).execute(&pool).await.unwrap();
+            grant_consent(&pool, &key_hex, true).await;
+            let b = provider_store::get_model_by_provider_and_model_id(
+                &pool,
+                "fixture-host-a",
+                "fixture-model-b",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            call_hosted(&pool, &key_hex, &b, RunAttendance::Attended)
+                .await
+                .unwrap();
+            sqlx::query(&price("1.1")).execute(&pool).await.unwrap();
+            let err = call_hosted(&pool, &key_hex, &b, RunAttendance::Attended)
+                .await
+                .unwrap_err();
+            assert_eq!(block_code(&err), "spend_block.price_increased");
+            assert_eq!(server.connections(), 1);
+        })
+        .await;
+    }
+
+    /// A catalog that moves its default moves nobody who already agreed.
+    #[tokio::test]
+    async fn a_moved_default_does_not_move_a_consented_user() {
+        with_temp_shared_db(|pool| async move {
+            let server = LoopbackServer::start(vec![loopback_chat_ok()]);
+            let (key_hex, _) = spend_rig(&pool, &server, Some(PRICE_TEXT)).await;
+            seed_user(&pool).await;
+            add_curated_model(
+                &pool,
+                "fixture-model-b",
+                r#"{"max_completion_tokens":64}"#,
+                "active",
+            )
+            .await;
+            grant_consent(&pool, &key_hex, true).await;
+            let mut conn = spend_store::open(SPEND_USER, &key_hex).await.unwrap();
+            spend_store::set_followed_model_conn(
+                &mut conn,
+                "fixture-host-a",
+                "fixture-model-a",
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE provider_models SET is_default = (model_id = 'fixture-model-b')")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let picked = select_for_step(&pool, &key_hex).await.unwrap();
+            assert_eq!(picked.model_id, "fixture-model-a");
         })
         .await;
     }
@@ -10248,6 +10511,7 @@ mod tests {
             review_tier: ReviewTier::High,
             fact_key: None,
             allowed: Default::default(),
+            same_as: None,
         };
         let cases = [
             (
@@ -11027,9 +11291,9 @@ mod tests {
     }
 
     /// items.id=1078: the shipped plain-chat template as it loads.
-    fn quick_ask_template() -> String {
+    fn plain_chat_template() -> String {
         let doc: serde_json::Value = serde_saphyr::from_str(include_str!(
-            "../../../app/core_artifacts/focuses/quick-ask.focus"
+            "../../../app/core_artifacts/focuses/quiet-rabbit-chat.focus"
         ))
         .unwrap();
         doc["steps"]["draft"]["prompt_template"]
@@ -11057,7 +11321,7 @@ mod tests {
         let latest = "Find out the fee and write to the council about it.";
         let fold = format!("User: Hello\nAssistant: Hi.\nUser: {latest}\n");
         let mut ctx = hosted_ctx(RunAttendance::Attended, "unused");
-        ctx.step.prompt_template = quick_ask_template();
+        ctx.step.prompt_template = plain_chat_template();
         ctx.user_input = fold.clone();
         ctx.user_messages = vec!["Hello".to_owned(), latest.to_owned()];
         let local = render_prompt(&ctx, &HashMap::new(), "", &HashMap::new(), "");
@@ -11076,7 +11340,7 @@ mod tests {
     #[test]
     fn the_external_render_never_holds_an_instruction_piece() {
         let mut ctx = hosted_ctx(RunAttendance::Attended, "unused");
-        ctx.step.prompt_template = quick_ask_template();
+        ctx.step.prompt_template = plain_chat_template();
         ctx.external_input = "User: Write the price today\n".to_owned();
         ctx.user_messages = vec!["Write the price today".to_owned()];
         let external =
@@ -11196,9 +11460,7 @@ mod tests {
             let mut rendered_by_tier = Vec::new();
             for tier in [1, 2] {
                 let mut slice = MemoryBroker::new()
-                    .assemble_context(
-                        user, persona, focus, None, &key_hex, tier, 8192, false, None, None,
-                    )
+                    .assemble_context(user, persona, focus, None, &key_hex, tier, 8192, None, None)
                     .await;
                 let scopes: Vec<String> = slice
                     .retrieved_blocks
@@ -11516,6 +11778,7 @@ mod tests {
             source_persona_id: "persona-1".to_owned(),
             cross_persona_export: false,
             origin_persona_id: None,
+            restricted: None,
         }
     }
 
@@ -12241,7 +12504,7 @@ mod tests {
     async fn the_shipped_focuses_load_and_no_template_names_persona_context() {
         with_temp_shared_db(|pool| async move {
             for focus in [
-                "quick-ask",
+                "quiet-rabbit-chat",
                 "writing-assistant",
                 "research-and-buy",
                 "role-assessment",

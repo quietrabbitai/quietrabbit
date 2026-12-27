@@ -116,6 +116,11 @@ and store sweeps" below.
     plan_reentry and before any change; after a re-entry it carries its new checkpoint as its basis. The
     scheduled sweep skips a lost claim before finalize_chat_reply. A scan pins the two callers outside
     lifecycle.rs.
+  - reenter_step (items.id=1056) runs its claim, discards, MAX(attempt)+1, insert and trim in ONE BEGIN
+    IMMEDIATE transaction; the track and marks change only after the commit, and the record write and
+    checkpoint follow it (their own connections). The trim keeps the newest 10 discarded
+    focus_run_steps attempts of each discarded step (output_store::DISCARDED_STEP_ATTEMPTS_KEPT, Jason
+    2026-12-19). It never deletes a live row or a step's highest attempt, so numbers never repeat.
   - write_checkpoint_for returns the new snapshot id.
   - Checked with the claim: the step review's needs_resume auto-resume (at most 2, stepReview.ts; a repeat
     loses and takes resume_failed), Try again (ChatPane), lateReplyRecovery (reads status only).
@@ -286,3 +291,14 @@ deleted before that, and removals that failed or were cut off.
   preserved prefix. resume_pin ignores the key.
 - Limit: a command that passed its session check before the clear but takes its lease after stop_paid_calls
   still escapes the stop (as before).
+
+## Chats History could not reach (items.id=1079)
+- A chat is filed when its first reply is saved (decisions.id=844). A reply cut off by a quit or crash
+  never gets there, so the login recovery task files it right after the demote:
+  lifecycle::cut_off_chat_keys (chats of `paused` runs; the demote is the only writer of `paused`),
+  then chat_store::file_unlisted_chats. A reply that failed while the app ran stays unlisted.
+- The same pass files the old unnamed chat "tier3-access-{persona_id}" once it holds a reply. The pane
+  no longer uses that key (navShell/unsentChat.ts chatForPersona); opened from History it goes on, and
+  ensure_chat_and_bump_activity moves its row up. It makes no row for such a key.
+- The pane keeps its chat across leaving for the Board or the Library. A new one starts on "New chat",
+  on a Persona pick and on a fresh mount.

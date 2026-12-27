@@ -166,7 +166,7 @@ async fn calibration_and_timing_on_the_bundled_sidecar() {
 }
 
 /// Condition 3: the reply's own 10-message window with a long paste in it, run
-/// as a real quick-ask run on the bundled sidecar.
+/// as a real plain-chat run on the bundled sidecar.
 #[tokio::test]
 #[ignore = "needs QR's bundled Ollama and the model under QR_WEB_SEARCH_SCRATCH"]
 async fn a_long_paste_in_the_window_on_the_bundled_sidecar() {
@@ -228,6 +228,8 @@ async fn a_long_paste_in_the_window_on_the_bundled_sidecar() {
         model_id: None,
         reply_status: ReplyStatus::Complete,
         outbound_content: None,
+        kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
+        check_json: None,
     };
     let line = "Opening hours 9 to 5, closed on public holidays, tickets sold at the door. ";
     for paste_chars in [8_000_usize, 16_000, 24_000, 32_000, 48_000] {
@@ -250,14 +252,13 @@ async fn a_long_paste_in_the_window_on_the_bundled_sidecar() {
         let mut run: FocusRun = FocusRun::new(
             user.clone(),
             persona.clone(),
-            "quick-ask".to_owned(),
+            "quiet-rabbit-chat".to_owned(),
             pool.clone(),
             Arc::new(ConductorScheduler::new()),
             user_input,
             false,
             Some(key.clone()),
             None,
-            true,
             HashSet::new(),
             None,
         );

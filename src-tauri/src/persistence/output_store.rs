@@ -40,7 +40,8 @@ use sqlx::SqliteConnection;
 use thiserror::Error;
 
 use crate::conductor::privacy::output_scan::OutputScanResult;
-use crate::conductor::privacy::types::{ElementDecision, ElementDecisionKind};
+use crate::conductor::privacy::types::{ElementDecision, ElementDecisionKind, RememberChoice};
+use crate::persistence::personal_store::RememberScope;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -129,7 +130,7 @@ pub struct OutputRecord {
     /// update_active_document() supersedes it with a newer one -- points at
     /// the new record's id. NULL until superseded.
     pub superseded_by: Option<String>,
-    /// Set by export_output() on the finalized->potentially-stale
+    /// Set by mark_exported() on the finalized->potentially-stale
     /// transition (decisions.id=421/826), cleared by
     /// return_output_from_export() on the way back to finalized. NULL means
     /// never exported (or already returned).
@@ -1411,6 +1412,46 @@ pub async fn claim_run(
     Ok(changed == 1)
 }
 
+/// items.id=1056 (Jason 2026-12-19): how many 'discarded' focus_run_steps attempts
+/// of one step (focus_run_id, action_id) are kept. A compiled constant, not a
+/// setting. Only reenter_step creates discarded rows, one per re-entry, so without
+/// this cap they grow with every revisit (outputs_009.sql RETENTION).
+pub const DISCARDED_STEP_ATTEMPTS_KEPT: i64 = 10;
+
+/// items.id=1056: delete one step's discarded attempts older than its newest
+/// DISCARDED_STEP_ATTEMPTS_KEPT discarded ones. The subquery finds the attempt of
+/// the Nth newest discarded row (NULL when there are N or fewer, so nothing is
+/// deleted); both halves are range scans of idx_focus_run_steps_retention. Only
+/// rows with status 'discarded' match, so the live row is never deleted, and the
+/// highest attempt of the step is never deleted either (it is the live row or one
+/// of the N newest), so MAX(attempt)+1 never hands out a number again. Binds:
+/// run, action, run, action, N - 1.
+pub(crate) const TRIM_DISCARDED_STEP_ATTEMPTS_SQL: &str = "DELETE FROM focus_run_steps
+     WHERE focus_run_id = ? AND action_id = ? AND status = 'discarded'
+       AND attempt < (SELECT attempt FROM focus_run_steps
+                      WHERE focus_run_id = ? AND action_id = ? AND status = 'discarded'
+                      ORDER BY attempt DESC LIMIT 1 OFFSET ?)";
+
+/// items.id=1056: run TRIM_DISCARDED_STEP_ATTEMPTS_SQL for one step on `conn`.
+/// reenter_step calls it inside its BEGIN IMMEDIATE transaction, after the insert.
+/// Returns the number of rows deleted.
+pub async fn trim_discarded_step_attempts(
+    conn: &mut SqliteConnection,
+    focus_run_id: &str,
+    action_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let deleted = sqlx::query(TRIM_DISCARDED_STEP_ATTEMPTS_SQL)
+        .bind(focus_run_id)
+        .bind(action_id)
+        .bind(focus_run_id)
+        .bind(action_id)
+        .bind(DISCARDED_STEP_ATTEMPTS_KEPT - 1)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+    Ok(deleted)
+}
+
 /// items.id=681 stage 3: cancel one run with `reason` if it is still parked, in its
 /// own BEGIN IMMEDIATE transaction. Used when a resume found the run stale
 /// (conductor::resume_staleness). Returns whether it cancelled.
@@ -1817,8 +1858,33 @@ pub async fn write_element_consent_decisions(
     run_id: &str,
     decisions_json: &str,
 ) -> Result<u32, OutputStoreError> {
+    write_consent_decisions_asked_of(user_id, persona_id, key_hex, run_id, decisions_json, None)
+        .await
+}
+
+/// `asked_of` names the provider of a review that keeps no step_reviews row (API
+/// Chat). A step review's provider comes from its own row.
+async fn write_consent_decisions_asked_of(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    run_id: &str,
+    decisions_json: &str,
+    asked_of: Option<&str>,
+) -> Result<u32, OutputStoreError> {
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
     let decisions = write_element_consent_decisions_conn(&mut conn, run_id, decisions_json).await?;
+    // items.id=1089: who a remembered release is for comes from the review's own
+    // record on this side, never from the webview.
+    let asked_for = crate::persistence::step_review_store::asked_span_providers(&mut conn, run_id)
+        .await
+        .map_err(|e| OutputStoreError::Validation(format!("step reviews unreadable: {e}")))?;
+    let mentions: Vec<(String, String)> = sqlx::query_as(
+        "SELECT fact_key, original_text FROM pf_fact_mentions WHERE focus_run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_all(&mut conn)
+    .await?;
 
     // items.id=406 (decisions.id=756): "remember this for [Persona]" --
     // explicit, off-by-default opt-in (D5-152 pattern reuse). Written here,
@@ -1829,18 +1895,46 @@ pub async fn write_element_consent_decisions(
     // fact none of the three deterministic layers resolved.
     let mut remember_failed: u32 = 0;
     for d in &decisions {
-        if !d.save_for_persona {
+        if d.remember == RememberChoice::No {
             continue;
         }
         let Some(fact_key) = &d.fact_key else {
             continue;
         };
+        // items.id=1089: a span joined from overlapping details is never remembered.
+        if fact_key.starts_with(crate::conductor::privacy::gate3::JOINED_KEY_PREFIX) {
+            continue;
+        }
         let decision_str = match d.decision {
             ElementDecisionKind::Generalize => "generalize",
             ElementDecisionKind::KeepPrivate => "keep_private",
             ElementDecisionKind::ReleaseOriginal => "release_original",
         };
-        if let Err(e) = crate::persistence::personal_store::write_standing_preference(
+        let scope = if run_id.starts_with(COPY_REVIEW_RUN_ID_PREFIX) {
+            Some(RememberScope::Copy)
+        } else {
+            asked_for
+                .get(&d.span_id)
+                .map(String::as_str)
+                .or(asked_of)
+                .map(|p| match d.remember {
+                    RememberChoice::All => RememberScope::Online,
+                    _ => RememberScope::Provider(p),
+                })
+        };
+        // With no provider on record a release has nobody to be for: it is not
+        // saved, and the user is told. Keep private counts everywhere.
+        let Some(scope) = scope.or_else(|| {
+            matches!(d.decision, ElementDecisionKind::KeepPrivate).then_some(RememberScope::Online)
+        }) else {
+            remember_failed = remember_failed.saturating_add(1);
+            continue;
+        };
+        let detail = mentions
+            .iter()
+            .find(|(k, _)| k == fact_key)
+            .map(|(_, text)| text.as_str());
+        if let Err(e) = crate::persistence::personal_store::remember_answer(
             user_id,
             persona_id,
             key_hex,
@@ -1849,10 +1943,12 @@ pub async fn write_element_consent_decisions(
             decision_str,
             d.suggestion_text.as_deref(),
             d.user_modified_text.as_deref(),
+            detail,
+            scope,
         )
         .await
         {
-            log::warn!("failed to write standing preference for fact_key={fact_key}: {e}");
+            log::warn!("failed to remember an answer for fact_key={fact_key}: {e}");
             remember_failed = remember_failed.saturating_add(1);
         }
     }
@@ -1973,12 +2069,21 @@ pub async fn write_chat_copy_consent_decisions(
     key_hex: &str,
     run_id: &str,
     decisions_json: &str,
+    asked_of: Option<&str>,
 ) -> Result<u32, OutputStoreError> {
     {
         let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
         ensure_copy_review_run_conn(&mut conn, run_id).await?;
     }
-    write_element_consent_decisions(user_id, persona_id, key_hex, run_id, decisions_json).await
+    write_consent_decisions_asked_of(
+        user_id,
+        persona_id,
+        key_hex,
+        run_id,
+        decisions_json,
+        asked_of,
+    )
+    .await
 }
 
 async fn write_element_consent_decisions_conn(
@@ -2020,13 +2125,13 @@ async fn write_element_consent_decisions_conn(
         .bind(run_id)
         .bind(decision_str)
         // items.id=406: save_preference now carries ElementDecision's own
-        // save_for_persona flag for element_consent rows (previously always
+        // remember flag for element_consent rows (previously always
         // NULL here -- 'floor' rows are the only other user of this column
         // and are unaffected). The actual standing-preference write happens
         // in write_element_consent_decisions (the caller of this function),
         // after this SAVEPOINT commits -- this bound value is audit-trail
         // parity, not the write path itself.
-        .bind(d.save_for_persona as i64)
+        .bind((d.remember != RememberChoice::No) as i64)
         .bind(&d.span_id)
         .bind(&d.suggestion_text)
         .bind(&d.user_modified_text)
@@ -2567,14 +2672,119 @@ pub async fn find_ingested_duplicate(
     }))
 }
 
-/// Backfills an ingested document's content with OCR'd text once the
-/// detached background OCR task (commands/ingest.rs, items.id=150 Part 2)
-/// finishes: the nullable column is the pending sentinel and this UPDATE fills
-/// it in later. The outputs_fts trigger fires on this UPDATE same as any other, so the row
-/// becomes FTS5-searchable with no extra work here. The `source` guard
-/// mirrors bump_ingested_document_version's own guard below.
+/// items.id=1090: the key under which an imported document says why it has no
+/// searchable text. Absent when nothing is outstanding.
+pub const TEXT_STATE_KEY: &str = "text_state";
+/// An image the image reader has not read yet (image_text.rs).
+pub const TEXT_STATE_IMAGE_PENDING: &str = "image_pending";
+/// An image the image reader could not read.
+pub const TEXT_STATE_IMAGE_FAILED: &str = "image_failed";
+/// A text file in an encoding that is not read.
+/// A PDF with no readable text in it, which may be a scan.
+pub const TEXT_STATE_PDF_NO_TEXT: &str = "pdf_no_text";
+pub const TEXT_STATE_ENCODING: &str = "encoding";
+
+/// items.id=1090: an imported image waiting to be read.
+#[derive(Debug, Clone)]
+pub struct PendingImage {
+    pub id: String,
+    pub storage_path: String,
+    pub storage_version: i32,
+    /// Reads that have failed so far.
+    pub tries: i64,
+}
+
+/// items.id=1090: the Persona's images waiting to be read, oldest first.
+pub async fn pending_images(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+) -> Result<Vec<PendingImage>, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let rows = sqlx::query(
+        "SELECT id, storage_path, storage_version,
+                COALESCE(json_extract(extra_metadata, '$.text_tries'), 0) AS tries
+         FROM outputs
+         WHERE source = 'external_ingested'
+           AND deleted_at IS NULL
+           AND storage_path IS NOT NULL
+           AND json_extract(extra_metadata, '$.text_state') = ?
+         ORDER BY created_at, rowid",
+    )
+    .bind(TEXT_STATE_IMAGE_PENDING)
+    .fetch_all(&mut conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(PendingImage {
+                id: r.try_get("id")?,
+                storage_path: r.try_get("storage_path")?,
+                storage_version: r.try_get("storage_version")?,
+                tries: r.try_get("tries")?,
+            })
+        })
+        .collect()
+}
+
+/// items.id=1090: why a document has no searchable text, or None.
+pub async fn text_state(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    output_id: &str,
+) -> Result<Option<String>, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let row = sqlx::query(
+        "SELECT json_extract(extra_metadata, '$.text_state') AS state
+         FROM outputs WHERE id = ?",
+    )
+    .bind(output_id)
+    .fetch_optional(&mut conn)
+    .await?;
+    Ok(match row {
+        Some(r) => r.try_get("state")?,
+        None => None,
+    })
+}
+
+/// items.id=1090: counts a failed read of an image; `give_up` also stops it
+/// being tried again.
+pub async fn note_failed_image_read(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    output_id: &str,
+    give_up: bool,
+) -> Result<(), OutputStoreError> {
+    let state = if give_up {
+        TEXT_STATE_IMAGE_FAILED
+    } else {
+        TEXT_STATE_IMAGE_PENDING
+    };
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    sqlx::query(
+        "UPDATE outputs
+         SET extra_metadata = json_set(extra_metadata,
+                 '$.text_state', ?,
+                 '$.text_tries', COALESCE(json_extract(extra_metadata, '$.text_tries'), 0) + 1),
+             updated_at = ?
+         WHERE id = ? AND source = 'external_ingested' AND deleted_at IS NULL",
+    )
+    .bind(state)
+    .bind(crate::providers::utils::now())
+    .bind(output_id)
+    .execute(&mut conn)
+    .await?;
+    Ok(())
+}
+
+/// Stores the text the image reader found in an imported image (items.id=150
+/// Part 2) and clears its waiting mark in the same write (items.id=1090);
+/// `None` is an image with no text. The outputs_fts trigger fires on this
+/// UPDATE, so the row becomes searchable. The `source` guard mirrors
+/// bump_ingested_document_version's own guard below.
 ///
-/// A deleted row is left alone (items.id=643, decisions.id=859): OCR can
+/// A deleted row is left alone (items.id=643, decisions.id=859): the read can
 /// finish after the user deleted the document, and its text must not come
 /// back. Matching no row is Ok.
 pub async fn backfill_ingested_content(
@@ -2582,14 +2792,16 @@ pub async fn backfill_ingested_content(
     persona_id: &str,
     key_hex: &str,
     output_id: &str,
-    content: &str,
+    content: Option<&str>,
 ) -> Result<(), OutputStoreError> {
     let timestamp = crate::providers::utils::now();
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
 
     sqlx::query(
         "UPDATE outputs
-         SET content = ?, updated_at = ?
+         SET content = COALESCE(?, content),
+             extra_metadata = json_remove(extra_metadata, '$.text_state', '$.text_tries'),
+             updated_at = ?
          WHERE id = ? AND source = 'external_ingested' AND deleted_at IS NULL",
     )
     .bind(content)
@@ -2683,6 +2895,29 @@ pub async fn update_active_document(
     update_active_document_conn(&mut conn, new_output_id, previous_output_id).await
 }
 
+/// items.id=908: takes back a version that the chat could not show: the previous
+/// document is current again and the new row is removed. Removing a row that was
+/// never written is not an error.
+pub async fn retract_version(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    new_output_id: &str,
+    previous_output_id: &str,
+) -> Result<(), OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    sqlx::query("UPDATE outputs SET superseded_by = NULL WHERE id = ? AND superseded_by = ?")
+        .bind(previous_output_id)
+        .bind(new_output_id)
+        .execute(&mut conn)
+        .await?;
+    sqlx::query("DELETE FROM outputs WHERE id = ?")
+        .bind(new_output_id)
+        .execute(&mut conn)
+        .await?;
+    Ok(())
+}
+
 /// The savepoint body of `update_active_document`, on a caller-supplied
 /// connection (its only production caller passes the one-shot outputs.db
 /// connection) so a test can see what state the connection is left in.
@@ -2748,11 +2983,10 @@ async fn update_active_document_conn(
     Ok(())
 }
 
-/// Wires the Library Export action (decisions.id=421/826): fires the
-/// finalized -> potentially-stale transition and stamps `exported_at`.
-/// Rejects any other starting status -- this is a defined single-arrow
-/// transition, not an idempotent no-op like delete/cancel_focus_run.
-pub async fn export_output(
+/// Stamps a saved export (decisions.id=421/826, items.id=1051): sets
+/// `exported_at`. A finalized document becomes potentially-stale; a draft and
+/// every other status stay as they are.
+pub async fn mark_exported(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
@@ -2760,42 +2994,26 @@ pub async fn export_output(
 ) -> Result<(), OutputStoreError> {
     let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
     let timestamp = crate::providers::utils::now();
-
-    let status: Option<String> = sqlx::query("SELECT status FROM outputs WHERE id = ?")
-        .bind(output_id)
-        .fetch_optional(&mut conn)
-        .await?
-        .map(|r| r.try_get("status"))
-        .transpose()?;
-
-    match status.as_deref() {
-        None => {
-            return Err(OutputStoreError::Validation(format!(
-                "no such output: '{output_id}'"
-            )))
-        }
-        Some("finalized") => {}
-        Some(other) => {
-            return Err(OutputStoreError::Validation(format!(
-                "cannot export output in status '{other}': must be finalized"
-            )))
-        }
-    }
-
-    sqlx::query(
-        "UPDATE outputs SET status = 'potentially-stale', exported_at = ?, updated_at = ?
-         WHERE id = ?",
+    let done = sqlx::query(
+        "UPDATE outputs
+         SET status = CASE status WHEN 'finalized' THEN 'potentially-stale' ELSE status END,
+             exported_at = ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL",
     )
     .bind(&timestamp)
     .bind(&timestamp)
     .bind(output_id)
     .execute(&mut conn)
     .await?;
-
+    if done.rows_affected() == 0 {
+        return Err(OutputStoreError::Validation(format!(
+            "no such output: '{output_id}'"
+        )));
+    }
     Ok(())
 }
 
-/// Reverse of export_output (decisions.id=421/826): fires the
+/// Reverse of mark_exported (decisions.id=421/826): fires the
 /// potentially-stale -> finalized transition on return/re-import and clears
 /// `exported_at`. Standalone primitive -- this codebase has no
 /// `import_external_draft` flow yet to wire it into (out of this item's
@@ -3610,14 +3828,14 @@ mod tests {
 
         // Third element deliberately omits suggestion_text/user_modified_text/
         // fact_key -- the fully-NULL-optionals shape must be accepted, not
-        // just the all-fields-populated case. save_for_persona relies on its
+        // just the all-fields-populated case. remember relies on its
         // #[serde(default)] (false) when omitted, same reasoning.
         let decisions_json = r#"[
             {"span_id": "span-1", "decision": "generalize", "category": "private_person",
              "suggestion_text": "[person]", "user_modified_text": null, "fact_key": null},
             {"span_id": "span-2", "decision": "release_original", "category": "private_email",
              "suggestion_text": null, "user_modified_text": "edited value",
-             "fact_key": "abc123", "save_for_persona": true},
+             "fact_key": "abc123", "remember": "this"},
             {"span_id": "span-3", "decision": "keep_private", "category": "secret",
              "suggestion_text": null, "user_modified_text": null}
         ]"#;
@@ -3653,15 +3871,11 @@ mod tests {
         );
 
         // items.id=406: save_preference now carries ElementDecision's own
-        // save_for_persona flag for element_consent rows (previously always
+        // remember flag for element_consent rows (previously always
         // NULL) -- span-2 opted in, span-3 didn't specify (defaults false).
         let save_preference_2: Option<i64> = rows[1].try_get("save_preference").unwrap();
         let fact_key_2: Option<String> = rows[1].try_get("fact_key").unwrap();
-        assert_eq!(
-            save_preference_2,
-            Some(1),
-            "span-2 set save_for_persona: true"
-        );
+        assert_eq!(save_preference_2, Some(1), "span-2 set remember: this");
         assert_eq!(fact_key_2.as_deref(), Some("abc123"));
 
         let abstraction_tier: Option<i64> = rows[2].try_get("abstraction_tier").unwrap();
@@ -3672,7 +3886,7 @@ mod tests {
         assert_eq!(
             save_preference,
             Some(0),
-            "span-3 omitted save_for_persona -- defaults false, not NULL"
+            "span-3 omitted remember -- defaults false, not NULL"
         );
         assert!(
             suggestion_text_3.is_none() && user_modified_text_3.is_none(),
@@ -4738,9 +4952,15 @@ mod tests {
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
         let focus_run_id = "run-fact-cascade-1";
 
-        test_seed_focus_run(user_id, persona_id, key_hex, focus_run_id, "quick-ask")
-            .await
-            .expect("seed focus_run must succeed");
+        test_seed_focus_run(
+            user_id,
+            persona_id,
+            key_hex,
+            focus_run_id,
+            "quiet-rabbit-chat",
+        )
+        .await
+        .expect("seed focus_run must succeed");
 
         // load_fact_mentions_for_run on an empty conversation: no mentions yet.
         let empty = load_fact_mentions_for_run(user_id, persona_id, key_hex, focus_run_id)
@@ -4832,10 +5052,10 @@ mod tests {
         let persona_id = "fact-scope-persona";
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
 
-        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quick-ask")
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quiet-rabbit-chat")
             .await
             .unwrap();
-        test_seed_focus_run(user_id, persona_id, key_hex, "run-b", "quick-ask")
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-b", "quiet-rabbit-chat")
             .await
             .unwrap();
 
@@ -4890,7 +5110,7 @@ mod tests {
         std::env::set_var("QR_DATA_ROOT", tempdir.path());
         let (user_id, persona_id) = ("tie-user", "tie-persona");
         let key_hex = "deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb";
-        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quick-ask")
+        test_seed_focus_run(user_id, persona_id, key_hex, "run-a", "quiet-rabbit-chat")
             .await
             .unwrap();
         for decision in ["keep_private", "release_original"] {
@@ -4934,7 +5154,7 @@ mod tests {
 
     /// Test-only: flips an output's status directly (bypassing the
     /// lifecycle state machine, which is out of this item's scope) so
-    /// export_output/return_output_from_export have a row in the right
+    /// mark_exported/return_output_from_export have a row in the right
     /// starting state to act on.
     async fn set_status_for_test(
         user_id: &str,
@@ -5173,7 +5393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_output_transitions_finalized_to_potentially_stale_and_stamps_exported_at() {
+    async fn mark_exported_transitions_finalized_to_potentially_stale_and_stamps_exported_at() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
@@ -5202,7 +5422,7 @@ mod tests {
             .unwrap();
             set_status_for_test(user_id, persona_id, INGEST_KEY_HEX, "exp-doc", "finalized").await;
 
-            export_output(user_id, persona_id, INGEST_KEY_HEX, "exp-doc")
+            mark_exported(user_id, persona_id, INGEST_KEY_HEX, "exp-doc")
                 .await
                 .expect("export must succeed from finalized");
 
@@ -5223,7 +5443,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_output_rejects_a_non_finalized_status() {
+    async fn mark_exported_leaves_a_draft_a_draft() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         let saved_root = std::env::var("QR_DATA_ROOT").ok();
         let tempdir = tempfile::tempdir().expect("failed to create tempdir");
@@ -5252,8 +5472,17 @@ mod tests {
             .await
             .unwrap();
 
-            let result = export_output(user_id, persona_id, INGEST_KEY_HEX, "draft-doc").await;
-            assert!(matches!(result, Err(OutputStoreError::Validation(_))));
+            mark_exported(user_id, persona_id, INGEST_KEY_HEX, "draft-doc")
+                .await
+                .unwrap();
+            let record = get_output(user_id, persona_id, INGEST_KEY_HEX, "draft-doc")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.status, "draft");
+            assert!(record.exported_at.is_some());
+            let missing = mark_exported(user_id, persona_id, INGEST_KEY_HEX, "gone").await;
+            assert!(matches!(missing, Err(OutputStoreError::Validation(_))));
         };
         verify.await;
 
@@ -5300,7 +5529,7 @@ mod tests {
                 "finalized",
             )
             .await;
-            export_output(user_id, persona_id, INGEST_KEY_HEX, "return-doc")
+            mark_exported(user_id, persona_id, INGEST_KEY_HEX, "return-doc")
                 .await
                 .unwrap();
 

@@ -182,6 +182,9 @@ pub struct WriterContext<'a> {
     pub document_type: Option<&'a str>,
     /// items.id=906: the turn says to go ahead (conductor::go_ahead), for brief_put.
     pub go_ahead: bool,
+    /// items.id=908: the user's messages of the window, for brief_put alone (who a
+    /// cover letter is for, conductor::cover_employer). Never logged.
+    pub user_messages: &'a [String],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +205,9 @@ pub struct Done {
     pub outcome: Outcome,
     /// (pass variable, id) when the row published one. Never set for a refusal.
     pub published: Option<(String, String)>,
+    /// items.id=908: the brief just stored, for a quick run to draft from in the
+    /// same pass.
+    pub stored_brief: Option<String>,
     /// items.id=906: brief_show's text, which the lifecycle records as the pass's reply.
     pub reply: Option<String>,
 }
@@ -323,6 +329,7 @@ pub(crate) fn refused() -> Done {
     Done {
         outcome: Outcome::RefusedOneTime,
         published: None,
+        stored_brief: None,
         reply: None,
     }
 }
@@ -331,6 +338,7 @@ fn refused_no_consent() -> Done {
     Done {
         outcome: Outcome::RefusedNoConsent,
         published: None,
+        stored_brief: None,
         reply: None,
     }
 }
@@ -339,6 +347,7 @@ pub(crate) fn done(outcome: Outcome) -> Done {
     Done {
         outcome,
         published: None,
+        stored_brief: None,
         reply: None,
     }
 }
@@ -387,12 +396,26 @@ async fn run_inner(
             // the latch's, never an input refusal.
             latch_first(conn, key).await?;
             let value = a.required(Slot::Value)?;
-            let Some(reply) = parse_brief(value) else {
+            let Some(mut reply) = parse_brief(value) else {
                 return Ok(published(Outcome::RefusedInput, state, BRIEF_INVALID));
             };
+            // items.id=908: who a cover letter is for comes from the user's words,
+            // and is asked for once.
+            let cover_letter = ctx.document_type == Some("cover_letter");
+            if cover_letter {
+                reply.recipient = crate::conductor::cover_employer::recipient(
+                    given(reply.recipient.as_deref()),
+                    ctx.user_messages,
+                );
+            }
             if !ctx.go_ahead {
-                if let Some(word) = reply.question(ctx.document_type) {
-                    if count_question(conn, key, ctx).await? {
+                let (asked, recipient_asked) = questions_asked(conn, key, ctx).await?;
+                if let Some(word) =
+                    reply.question(ctx.document_type, cover_letter && recipient_asked)
+                {
+                    let names_recipient = word == BRIEF_NEED_RECIPIENT || word == BRIEF_NEED_BOTH;
+                    let recipient_asked = recipient_asked || names_recipient;
+                    if count_question(conn, key, ctx, asked, recipient_asked).await? {
                         return Ok(published(Outcome::RefusedInput, state, word));
                     }
                 }
@@ -428,7 +451,10 @@ async fn run_inner(
                 PutOutcome::Unchanged { .. } => Outcome::AlreadyApplied,
             };
             log_artifact_write(kind, outcome, &pass_artifact_store::fingerprint(&text));
-            Ok(published(outcome, state, BRIEF_STORED))
+            Ok(Done {
+                stored_brief: Some(text),
+                ..published(outcome, state, BRIEF_STORED)
+            })
         }
 
         // items.id=906: what the user is shown as stored is the stored text itself,
@@ -831,6 +857,7 @@ fn published(outcome: Outcome, var: &str, word: &str) -> Done {
     Done {
         outcome,
         published: Some((var.to_owned(), word.to_owned())),
+        stored_brief: None,
         reply: None,
     }
 }
@@ -861,11 +888,16 @@ fn given(text: Option<&str>) -> Option<&str> {
 impl ElicitReply {
     /// The word for the question this reply calls for, or None when nothing that the
     /// document type needs is blank.
-    pub(crate) fn question(&self, document_type: Option<&str>) -> Option<&'static str> {
-        let needs_recipient = document_type.is_some_and(|id| {
-            crate::conductor::model_block::document_type::registry()
-                .is_ok_and(|r| r.document_type(id).is_some_and(|t| t.needs_recipient))
-        });
+    pub(crate) fn question(
+        &self,
+        document_type: Option<&str>,
+        recipient_asked: bool,
+    ) -> Option<&'static str> {
+        let needs_recipient = !recipient_asked
+            && document_type.is_some_and(|id| {
+                crate::conductor::model_block::document_type::registry()
+                    .is_ok_and(|r| r.document_type(id).is_some_and(|t| t.needs_recipient))
+            });
         if given(self.task.as_deref()).is_none() {
             return Some(BRIEF_NEED_PURPOSE);
         }
@@ -917,22 +949,35 @@ pub(crate) fn parse_brief(text: &str) -> Option<ElicitReply> {
     serde_json::from_str(&text[start..=end]).ok()
 }
 
+/// The questions this chat has had, and whether one of them asked who the document
+/// is for. The record reads "2", or "2 r" when one did.
+async fn questions_asked(
+    conn: &mut SqliteConnection,
+    key: &str,
+    ctx: &WriterContext<'_>,
+) -> Result<(u32, bool), StoreWriteError> {
+    let record = RecordKind::BriefQuestions;
+    let text = pass_artifact_store::get_record(conn, key, ctx.focus_id, record).await?;
+    let mut parts = text.as_deref().unwrap_or("").split(' ');
+    let asked = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    Ok((asked, parts.next() == Some("r")))
+}
+
 /// items.id=906: count one more question for this chat, or false when the chat has
 /// had its MAX_BRIEF_QUESTIONS.
 async fn count_question(
     conn: &mut SqliteConnection,
     key: &str,
     ctx: &WriterContext<'_>,
+    asked: u32,
+    recipient_asked: bool,
 ) -> Result<bool, StoreWriteError> {
     let record = RecordKind::BriefQuestions;
-    let asked = pass_artifact_store::get_record(conn, key, ctx.focus_id, record)
-        .await?
-        .and_then(|t| t.parse::<u32>().ok())
-        .unwrap_or(0);
     if asked >= MAX_BRIEF_QUESTIONS {
         return Ok(false);
     }
-    let next = (asked + 1).to_string();
+    let mark = if recipient_asked { " r" } else { "" };
+    let next = format!("{}{mark}", asked + 1);
     pass_artifact_store::update_record(conn, key, ctx.focus_id, record, ctx.run_id, |_| Ok(next))
         .await?;
     Ok(true)

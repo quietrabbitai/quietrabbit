@@ -63,6 +63,8 @@ sha2 = "0.10"
 # of other crates in the tree; declared directly here rather than relying
 # on that transitive path, same reasoning as getrandom above.
 regex = "1"
+# items.id=1087: every other place a high-risk detail stands, in one pass.
+aho-corasick = "1"
 
 # Hardware-capability detection (items.id=435) -- RAM/CPU probing for
 # hardware_probe.rs, matched against providers.hardware_requirement.
@@ -415,8 +417,8 @@ rustix = { version = "1.1.6", features = ["fs"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
-# For a test that reads this crate's own source (items.id=1091); this version
-# of syn is already in the tree through the derive macros.
+# Reads this crate's own source in tests/secret_names.rs (items.id=1091); this
+# version is already in the tree through the derive macros.
 syn = { version = "2", features = ["full"] }
 quote = "1"
 # Hostile-fixture generation in tests/doc_parse_child.rs (items.id=837); already

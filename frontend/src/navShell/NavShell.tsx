@@ -30,6 +30,7 @@ import './NavShell.css'
 import { commands, type PersonaInfo, type PrivacyFilterStatus } from '../bindings'
 import { AccountSecurityScreen } from '../auth/AccountSecurityScreen'
 import { PhraseReminder } from './PhraseReminder'
+import { DamagedPersonaFiles } from './DamagedPersonaFiles'
 import type { PhraseReminderKind } from '../auth/firstRun'
 import type { SignOutNotice } from '../auth/rotationErrors'
 import { StepReviewHost } from '../stepReview/StepReviewHost'
@@ -172,6 +173,13 @@ export function NavShell({ onSignOut, phraseReminder }: NavShellProps) {
           onMakeOne={() => setAccountSecurityOpen('recoveryPhrase')}
         />
       )}
+      {navState.activePersonaId && (
+        <DamagedPersonaFiles
+          // Its own key: two siblings with the same one leave elements behind.
+          key={`damaged-${navState.activePersonaId}`}
+          personaId={navState.activePersonaId}
+        />
+      )}
       {personaError && (
         <p role="alert" className="nav-shell__persona-load-error">
           {t('navShell.personaLoadError', { message: sharedErrorText(t, personaError) })}
@@ -225,7 +233,7 @@ export function NavShell({ onSignOut, phraseReminder }: NavShellProps) {
           Persona switch); it hides the native Cloud Chat pane itself while it shows. */}
       {navState.activePersonaId && (
         <StepReviewHost
-          key={navState.activePersonaId}
+          key={`review-${navState.activePersonaId}`}
           personaId={navState.activePersonaId}
         />
       )}

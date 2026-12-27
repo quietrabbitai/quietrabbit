@@ -6,7 +6,9 @@
 // nothing, so no line break and no form submit.
 //
 // Dead keys and input methods are items.id=1076: their events are composing
-// ones, which send nothing here.
+// ones, which send nothing here; paneText.ts sends what they compose.
+
+import type { ZoomDirection } from '../bindings.ts'
 
 export interface PaneKeyboardEvent {
   key: string
@@ -58,4 +60,27 @@ export function keyDownStrokes(e: PaneKeyboardEvent): PaneKeyStroke[] {
 export function keyUpStrokes(e: PaneKeyboardEvent): PaneKeyStroke[] {
   if (isComposing(e)) return []
   return [{ type: 'KeyUp', keyCode: e.keyCode, code: e.code, character: e.key.length === 1 ? e.key.charCodeAt(0) : 0 }]
+}
+
+/** items.id=364: Ctrl+=/Ctrl+-/Ctrl+0 are intercepted here rather than
+ *  forwarded to CEF as ordinary keys -- a Chrome-runtime CEF browser has no
+ *  window chrome of its own to bind these as a zoom accelerator (that's
+ *  normally a browser-UI concern), so this app applies the zoom itself via
+ *  `adjustPaneZoom` (see `ZoomDirection`'s own doc, commands/cloud_chat_pane.rs).
+ *  `'='`/`'+'` both map to zoom-in since the physical key that types '+' on
+ *  a US layout requires Shift, and browsers report that combo's `e.key` as
+ *  `'+'`, not `'='`. */
+export function zoomDirectionForKey(e: { ctrlKey: boolean; key: string }): ZoomDirection | null {
+  if (!e.ctrlKey) return null
+  switch (e.key) {
+    case '=':
+    case '+':
+      return 'In'
+    case '-':
+      return 'Out'
+    case '0':
+      return 'Reset'
+    default:
+      return null
+  }
 }

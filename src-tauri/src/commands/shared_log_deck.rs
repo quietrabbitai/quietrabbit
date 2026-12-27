@@ -37,6 +37,10 @@ pub enum Tag {
     KeptBack,
     Choice,
     Hidden,
+    /// The user copied reviewed text to the clipboard.
+    Copied,
+    /// The user saved a document to a file.
+    Saved,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +59,9 @@ pub const EXCLUDED_BY_TIER: [&str; 1] = ["provenance_cross_persona_omitted"];
 
 /// Every disclosure_log event_type a writer emits (read from the writers and pinned
 /// by a source scan: gate1, gate2, gate3, executor, output_scan, lifecycle).
-pub const DISCLOSURE_EVENTS: [&str; 28] = [
+pub const DISCLOSURE_EVENTS: [&str; 30] = [
+    "clipboard_copy",
+    "word_export",
     "gate1_pass",
     "gate2_contamination_detected",
     "gate3_tier_ceiling_block",
@@ -102,6 +108,9 @@ pub fn classify_disclosure(event_type: &str, override_declined: bool) -> Classif
         "websearch_opened" => item(Sent, "sent.webSearch"),
         "websearch_opened_private" => item(Sent, "sent.webSearchPrivate"),
         "websearch_cancelled" => item(Choice, "choice.webSearchCancelled"),
+        // items.id=1089: the user took text out.
+        "clipboard_copy" => item(Copied, "took.copied"),
+        "word_export" => item(Saved, "took.savedWord"),
         // Kept back
         "gate3_tier_ceiling_block" => item(KeptBack, "held.tierCeiling"),
         "gate3_sensitivity_block" => item(KeptBack, "held.sensitivity"),
@@ -236,7 +245,7 @@ pub fn sql_list(events: &[&str]) -> String {
 /// Every consent event type of consent_audit_store::ConsentEventType, plus the
 /// history cleared marker (written by the purge, unit 3). A string this version
 /// does not know gets the unknown background sentence.
-pub const CONSENT_EVENTS: [&str; 9] = [
+pub const CONSENT_EVENTS: [&str; 10] = [
     "collection_consent_granted",
     "collection_consent_withdrawn",
     "document_ceiling_raised",
@@ -246,6 +255,7 @@ pub const CONSENT_EVENTS: [&str; 9] = [
     "standing_consent_use",
     "output_privacy_disclosure",
     HISTORY_CLEARED,
+    "high_sensitivity_storage",
 ];
 
 pub const HISTORY_CLEARED: &str = "history_cleared";
@@ -263,6 +273,7 @@ pub fn classify_consent(event_type: &str, has_reference: bool) -> Option<(Tag, &
         "tier3_generation" => choice("choice.generated"),
         "tier3_validation" => choice("choice.checked"),
         "output_privacy_disclosure" => choice("choice.outputChecked"),
+        "high_sensitivity_storage" => choice("choice.savedHere"),
         HISTORY_CLEARED => None,
         _ => Some((Tag::Hidden, UNKNOWN_KEY)),
     }

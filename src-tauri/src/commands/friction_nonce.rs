@@ -94,7 +94,7 @@ mod tests {
     fn request(persona: &str, tier: Option<PrivacyPreference>) -> UpdateFocusSettingsRequest {
         UpdateFocusSettingsRequest {
             persona_id: persona.to_owned(),
-            focus_id: "quick-ask".to_owned(),
+            focus_id: "quiet-rabbit-chat".to_owned(),
             context_flow: None,
             library_visibility: None,
             privacy_tier: tier,

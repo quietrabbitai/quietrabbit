@@ -28,6 +28,7 @@
 // password that was already chosen) never call this, so an account whose
 // password predates the policy can always sign in and always cancel.
 
+use crate::auth::kdf;
 use std::sync::OnceLock;
 
 use unicode_normalization::UnicodeNormalization;
@@ -54,7 +55,7 @@ pub enum PasswordPolicyError {
 
 /// The NFKC form of `password`, zeroized on drop.
 fn nfkc(password: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(password.len()));
+    let mut out = Zeroizing::new(String::with_capacity(password.len() * kdf::NFKC_MAX_GROWTH));
     out.extend(password.nfkc());
     out
 }
@@ -85,8 +86,8 @@ pub fn is_blocklisted(password: &str) -> bool {
     if listed(&lower) || listed(lower.trim()) {
         return true;
     }
-    let spaceless: Zeroizing<String> =
-        Zeroizing::new(lower.chars().filter(|c| !c.is_whitespace()).collect());
+    let mut spaceless = Zeroizing::new(String::with_capacity(lower.len()));
+    spaceless.extend(lower.chars().filter(|c| !c.is_whitespace()));
     listed(&spaceless)
 }
 

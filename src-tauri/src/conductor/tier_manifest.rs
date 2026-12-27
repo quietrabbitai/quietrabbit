@@ -43,7 +43,7 @@ pub const DEFAULT_TIER: ExternalAccess = ExternalAccess::LocalOnly;
 pub const SHIPPED_FOCUS_TIERS: &[(&str, ExternalAccess)] = &[
     ("api-chat", ExternalAccess::Unrestricted),
     ("qr-admin", ExternalAccess::LocalOnly),
-    ("quick-ask", ExternalAccess::LocalOnly),
+    ("quiet-rabbit-chat", ExternalAccess::LocalOnly),
     ("research-and-buy", ExternalAccess::AnonymousRequired),
     ("role-assessment", ExternalAccess::AnonymousRequired),
     ("writing-assistant", ExternalAccess::AnonymousRequired),

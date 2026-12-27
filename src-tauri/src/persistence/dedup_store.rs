@@ -889,13 +889,14 @@ pub(crate) const FRESH_COLUMNS: [&str; 5] = [
 
 /// Settings and provenance that two joined facts can disagree on. A copy takes the
 /// source row's. A join takes the stricter (decisions.id=546, decisions.id=956 D7).
-pub(crate) const JOINED_COLUMNS: [&str; 6] = [
+pub(crate) const JOINED_COLUMNS: [&str; 7] = [
     "sensitivity",
     "abstraction_tier2",
     "abstraction_tier3",
     "source_persona_id",
     "cross_persona_export",
     "origin_persona_id",
+    "restricted",
 ];
 
 /// Taken unchanged from the row the new one is made from: the loser's for a copy,
@@ -920,6 +921,7 @@ struct FactSettings {
     source_persona_id: String,
     cross_persona_export: bool,
     origin_persona_id: Option<String>,
+    restricted: Option<i64>,
 }
 
 impl FactSettings {
@@ -936,6 +938,7 @@ impl FactSettings {
     ///   winner's stays.
     /// - source_persona_id (the Persona the row lives in, `persona_id` for every
     ///   native row): another Persona's id on either side stays, the winner's first.
+    /// - restricted (items.id=973): marked if either is; ordinary only if both are.
     fn join(&self, loser: &Self, persona_id: &str) -> Self {
         let severity = crate::conductor::library_sources::severity_of;
         let stricter = crate::conductor::personal_fact_bridge::stricter;
@@ -960,6 +963,11 @@ impl FactSettings {
                 .origin_persona_id
                 .clone()
                 .or_else(|| loser.origin_persona_id.clone()),
+            restricted: match (self.restricted, loser.restricted) {
+                (Some(1), _) | (_, Some(1)) => Some(1),
+                (Some(0), Some(0)) => Some(0),
+                _ => None,
+            },
         }
     }
 
@@ -979,7 +987,7 @@ async fn active_settings_conn(
 ) -> Result<Option<FactSettings>, PersonalStoreError> {
     let row = sqlx::query(
         "SELECT id, sensitivity, abstraction_tier2, abstraction_tier3,
-                source_persona_id, cross_persona_export, origin_persona_id
+                source_persona_id, cross_persona_export, origin_persona_id, restricted
          FROM entity_facts
          WHERE entity_id = ? AND field_name = ? AND valid_until IS NULL",
     )
@@ -997,6 +1005,7 @@ async fn active_settings_conn(
             source_persona_id: r.try_get("source_persona_id")?,
             cross_persona_export: r.try_get::<i64, _>("cross_persona_export")? != 0,
             origin_persona_id: r.try_get("origin_persona_id")?,
+            restricted: r.try_get("restricted")?,
         })
     })
     .transpose()
@@ -1028,6 +1037,7 @@ async fn insert_from_conn(
     .bind(&settings.source_persona_id)
     .bind(i64::from(settings.cross_persona_export))
     .bind(&settings.origin_persona_id)
+    .bind(settings.restricted)
     .bind(&settings.id)
     .execute(&mut *conn)
     .await?;
@@ -1086,13 +1096,14 @@ async fn carry_user_fields_conn(
         } else {
             sqlx::query(
                 "UPDATE entity_facts SET field_value = ?, sensitivity = ?,
-                        abstraction_tier2 = ?, abstraction_tier3 = ?
+                        abstraction_tier2 = ?, abstraction_tier3 = ?, restricted = ?
                  WHERE id = ?",
             )
             .bind(&combined)
             .bind(&joined.sensitivity)
             .bind(&joined.abstraction_tier2)
             .bind(&joined.abstraction_tier3)
+            .bind(joined.restricted)
             .bind(&winner_row.id)
             .execute(&mut *conn)
             .await?;
@@ -1117,6 +1128,7 @@ mod tests {
     const V2: &str = include_str!("../../schema/personal_002.sql");
     const V3: &str = include_str!("../../schema/personal_003.sql");
     const V11: &str = include_str!("../../schema/personal_011.sql");
+    const V19: &str = include_str!("../../schema/personal_019.sql");
 
     async fn test_db() -> SqliteConnection {
         let mut conn = SqliteConnectOptions::new()
@@ -1124,7 +1136,7 @@ mod tests {
             .connect()
             .await
             .expect("in-memory connection failed");
-        for schema in [V1, V2, V3, V11] {
+        for schema in [V1, V2, V3, V11, V19] {
             for stmt in parse_statements(schema) {
                 sqlx::query(&stmt)
                     .execute(&mut conn)

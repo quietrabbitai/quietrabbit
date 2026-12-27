@@ -6,6 +6,7 @@ pub mod appimage_mount;
 pub mod auth;
 #[cfg(test)]
 mod bracket_text_tests;
+pub mod chat_search;
 pub mod chat_stream;
 pub mod cloud_chat_gpu_pane;
 pub mod commands;
@@ -13,10 +14,12 @@ pub mod conductor;
 pub mod core_limit;
 pub mod data_dir_mode;
 pub mod doc_parse;
+pub mod docx_export;
 pub mod exit_deadline;
 pub mod final_failure;
 pub mod group_sync;
 pub mod hardware_probe;
+pub mod image_text;
 pub mod ipc;
 pub mod moving_day;
 // Ownership of the Ollama sidecar's processes: a process group on unix, a Job
@@ -48,6 +51,7 @@ pub mod retry_wait;
 #[cfg(debug_assertions)]
 pub mod rig_hooks;
 pub mod spend;
+pub mod support;
 pub mod task_progress;
 pub mod task_supervision;
 #[cfg(all(test, target_os = "linux"))]
@@ -55,6 +59,8 @@ mod test_harness;
 #[cfg(test)]
 pub mod test_support;
 pub mod webkit_children;
+#[cfg(target_os = "linux")]
+pub mod webview_preedit;
 pub mod write_failure;
 
 /// items.id=860: the debug-only rig hooks (`rig_hooks.rs`) must not exist in a release build. The

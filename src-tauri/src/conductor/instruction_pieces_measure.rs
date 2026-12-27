@@ -1,5 +1,5 @@
 //! items.id=1078: the measurement of the instruction pieces on QR's own bundled
-//! Ollama, through the app's own run: the shipped quick-ask Focus, the chat's history
+//! Ollama, through the app's own run: the shipped plain-chat Focus, the chat's history
 //! folded as send_message folds it, LOAD, AUTHORIZE, execute and the saved
 //! output. It writes one JSON
 //! line per reply, with the pieces read back from the saved output's record; the
@@ -58,6 +58,8 @@ fn record(sender: &str, content: &str) -> MessageRecord {
         model_id: None,
         reply_status: ReplyStatus::Complete,
         outbound_content: None,
+        kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
+        check_json: None,
     }
 }
 
@@ -134,14 +136,13 @@ async fn instruction_pieces_on_the_bundled_sidecar() {
                 let mut run: FocusRun = FocusRun::new(
                     user.clone(),
                     persona.clone(),
-                    "quick-ask".to_owned(),
+                    "quiet-rabbit-chat".to_owned(),
                     pool.clone(),
                     scheduler.clone(),
                     build_conversation_prompt(&history),
                     false,
                     Some(key.clone()),
                     None,
-                    true,
                     HashSet::new(),
                     None,
                 );

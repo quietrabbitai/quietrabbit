@@ -327,6 +327,9 @@ pub struct ConsentSpanItem {
     /// span the Privacy Filter found; less only for a span raised by source. Display
     /// information for the frontend: the server applies the rule whatever it sends.
     pub allowed: crate::conductor::privacy::allowed_answers::AllowedAnswers,
+    /// items.id=1087: spans of this review with the same value are one question,
+    /// answered once. Good for this review only, and never remembered.
+    pub same_as: Option<String>,
 }
 
 /// Full payload for the consent_request push event emitted by gate3.
@@ -363,6 +366,18 @@ pub enum ElementDecisionKind {
     ReleaseOriginal,
 }
 
+/// items.id=1089: what the user ticked. `This` is the narrower choice (this online
+/// service, or copies on a copy review), `All` every online service. Keep private
+/// counts everywhere whichever is sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RememberChoice {
+    #[default]
+    No,
+    This,
+    All,
+}
+
 /// Per-element decision returned from the frontend after the user reviews
 /// the Privacy Guardian modal. One ElementDecision per ConsentSpanItem.
 #[derive(Debug, Deserialize, specta::Type)]
@@ -390,13 +405,11 @@ pub struct ElementDecision {
     /// (audit trail) but can never be found again by a future prior-
     /// decision query, so it will always re-ask next time.
     pub fact_key: Option<String>,
-    /// items.id=406 (decisions.id=756): the "remember this for [Persona]"
-    /// affordance -- off by default, D5-152 pattern reuse (an explicit
-    /// opt-in boolean triggering a second, separate write). Ignored (no
-    /// standing preference written) when `fact_key` is None, since there is
-    /// nothing stable to key a standing preference on.
+    /// items.id=406, items.id=1089: the "remember this decision" choice, off by
+    /// default. Ignored when `fact_key` is None. Who a release is for is decided
+    /// server-side from the review's own record, never sent by the webview.
     #[serde(default)]
-    pub save_for_persona: bool,
+    pub remember: RememberChoice,
 }
 
 // -- Extract-and-confirm IPC types --------------------------------------------

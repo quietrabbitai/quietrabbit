@@ -28,9 +28,16 @@
 pub const CURATED_LOCAL_MODEL_TAGS: &[&str] = &["llama3.2:3b", "llama3.1:8b", "qwen2.5:7b"];
 
 /// The vision-OCR model ingestion runs (commands/ingest.rs). Not a curated
-/// chat model: it is never routed to and never offered for install, but it is
-/// pinned below like the curated ones (items.id=1035 rider, Efficiency 15).
+/// chat model: no providers row, never routed to, never offered as one. It can
+/// be installed on its own (items.id=1090) and is pinned below like the curated
+/// ones (items.id=1035 rider, Efficiency 15).
 pub const OCR_MODEL_TAG: &str = "seriouswebby/paddleocr-vl-1.6:latest";
+
+/// The model search by meaning runs (items.id=1098), an optional download. It
+/// is the older EmbeddingGemma, chosen by the measurement of that item. Not a
+/// chat model: no providers row, never routed to, never offered as one. The
+/// vectors it made are marked with its digest (chat_search/meaning.rs).
+pub const SEARCH_MODEL_TAG: &str = "embeddinggemma:latest";
 
 /// items.id=1035 (M-6): the manifest digest each model QR runs must have.
 /// Ollama reports a model's digest in `/api/tags` as the sha256 of its
@@ -57,6 +64,10 @@ pub const PINNED_MODEL_DIGESTS: &[(&str, &str)] = &[
         "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e",
     ),
     (
+        SEARCH_MODEL_TAG,
+        "85462619ee721b466c5927d109d4cb765861907d5417b9109caebc4e614679f1",
+    ),
+    (
         OCR_MODEL_TAG,
         "1869c3c942efa741250b7dada8dc4760db10fd46a52dc257afdf8f10134c2729",
     ),
@@ -71,12 +82,24 @@ pub fn pinned_digest(tag: &str) -> Option<&'static str> {
         .map(|(_, d)| *d)
 }
 
+/// Whether the app has a pin under `tag` in any spelling. Such a name is the
+/// app's own: an account's pin is never read for it (providers::pin_set).
+pub fn is_compiled_name(tag: &str) -> bool {
+    PINNED_MODEL_DIGESTS
+        .iter()
+        .any(|(t, _)| t.eq_ignore_ascii_case(tag))
+}
+
 /// Whether the digest Ollama reports for an installed model is the pinned
 /// one. Ollama writes it as bare hex; a `sha256:` prefix is accepted too.
 /// Exact comparison otherwise (no case folding).
 pub fn digest_matches_pin(tag: &str, reported: &str) -> bool {
-    let reported = reported.strip_prefix("sha256:").unwrap_or(reported);
-    pinned_digest(tag) == Some(reported)
+    pinned_digest(tag).is_some_and(|pin| digest_is(pin, reported))
+}
+
+/// The same comparison against a pin already in hand.
+pub fn digest_is(pin: &str, reported: &str) -> bool {
+    reported.strip_prefix("sha256:").unwrap_or(reported) == pin
 }
 
 /// Whether `tag` is exactly one of [`CURATED_LOCAL_MODEL_TAGS`].
@@ -98,7 +121,10 @@ mod tests {
     /// and every pin is a full lowercase sha256.
     #[test]
     fn every_model_qr_runs_has_a_digest_pin() {
-        for tag in CURATED_LOCAL_MODEL_TAGS.iter().chain([&OCR_MODEL_TAG]) {
+        for tag in CURATED_LOCAL_MODEL_TAGS
+            .iter()
+            .chain([&OCR_MODEL_TAG, &SEARCH_MODEL_TAG])
+        {
             let pin = pinned_digest(tag).unwrap_or_else(|| panic!("{tag} has no pin"));
             assert_eq!(pin.len(), 64, "{tag}");
             assert!(
@@ -109,7 +135,7 @@ mod tests {
         }
         assert_eq!(
             PINNED_MODEL_DIGESTS.len(),
-            CURATED_LOCAL_MODEL_TAGS.len() + 1,
+            CURATED_LOCAL_MODEL_TAGS.len() + 2,
             "a pin for a model QR does not run widens nothing, but is a mistake"
         );
     }
@@ -125,6 +151,13 @@ mod tests {
         assert!(!digest_matches_pin("llama3.1:8b", pin));
         assert!(!digest_matches_pin("llama3.2:1b", pin), "no pin, no match");
         assert_eq!(pinned_digest("llama3.2:latest"), None);
+    }
+
+    /// items.id=1098: the search model is pulled and pinned, and is not a
+    /// model a chat could be given.
+    #[test]
+    fn the_search_model_is_not_a_chat_model() {
+        assert!(!is_curated_local_model_tag(SEARCH_MODEL_TAG));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 // field choices come from the backend (DeviceSheet.addable_facts), so this screen
 // holds no copy of the device catalogue.
 import type { DevicePurgeSummary } from '../bindings.ts'
+import { notSavedKind } from '../lib/heldDetail.ts'
 
 /** The backend's short error codes (commands/device_library.rs), grouped by what
  *  the user should be told. The components pick the copy. */
@@ -18,9 +19,12 @@ export type DeviceErrorKind =
   | 'invalid_value'
   | 'runs_running'
   | 'unavailable'
+  | 'not_saved'
   | 'other'
 
 export function deviceErrorKind(code: string): DeviceErrorKind {
+  // items.id=973: fact_not_saved:<kind>.
+  if (notSavedKind(code) !== null) return 'not_saved'
   switch (code) {
     case 'device_not_found':
       return 'not_found'

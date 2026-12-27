@@ -8,7 +8,6 @@
 //
 // Three retrieval tiers (ADR-013 Section 5.3):
 //   Tier A — always loaded: Domain Context standing summary (hard token ceiling).
-//             Quick Ask: Tier A skipped — no Domain Context loaded.
 //   Tier B — session-loaded: domain_context_blocks + plan_state_blocks within
 //             remaining budget after Tier A. Unified budget pool — DC first,
 //             then PS against whatever remains. Only when topic_id is non-null.
@@ -34,12 +33,10 @@
 // Isolation invariant (ADR-013 Section 8.9, D6-301):
 //   Privacy isolation scoped to (focus_id, topic_id).
 //   Storage resolution additionally requires persona_id.
-//   Persona is not a privacy boundary — Focus is the privacy container (D6-291).
+//   This broker scopes retrieval by Focus and Topic (D6-291). Personas stay a
+//   privacy boundary: facts never cross one without the user's export and a
+//   confirmation each session (decisions.id=546).
 //   Non-empty string assertions applied before any retrieval — fail closed.
-//
-// Quick Ask invariant (ADR-013 Section 9.7):
-//   Quick Ask runs load Profile only — no Domain Context, no Plan State.
-//   is_quick_ask=True → Tier A and Tier B both skipped.
 //
 // highest_sensitivity on ContextSlice:
 //   Advisory metadata only — not used for routing or Gate1 decisions.
@@ -155,7 +152,7 @@ pub struct MemoryBlock {
 /// loaded_block_count:     blocks successfully loaded within budget.
 /// deferred_block_count:   eligible blocks that exceeded budget (not loaded).
 /// retrieval_timestamp:    when assemble_context() ran — for manifest delta.
-/// active_topic_id:        the topic loaded, or None for unnamed/Quick Ask runs.
+/// active_topic_id:        the topic loaded, or None for unnamed/Quiet Rabbit Chat runs.
 #[derive(Debug, Default)]
 pub struct ContextSlice {
     pub retrieved_blocks: Vec<MemoryBlock>,
@@ -308,10 +305,7 @@ impl MemoryBroker {
     /// tier_a_ceiling: overrides QR_TIER_A_TOKEN_CEILING env var if provided.
     /// reserve_margin: overrides QR_MEMORY_RESERVE_MARGIN env var if provided.
     ///
-    /// Quick Ask invariant: is_quick_ask=true → returns empty ContextSlice.
-    ///   No Domain Context, no Plan State loaded.
-    ///
-    /// topic_id=None and not is_quick_ask → unnamed run.
+    /// topic_id=None → unnamed run.
     ///   Tier A (standing summary) loaded if domain_context.db exists.
     ///   Tier B skipped — no active topic.
     #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
@@ -324,7 +318,6 @@ impl MemoryBroker {
         key_hex: &str,
         execution_tier: i32,
         model_context_window: i32,
-        is_quick_ask: bool,
         tier_a_ceiling: Option<i32>,
         reserve_margin: Option<f64>,
     ) -> ContextSlice {
@@ -349,17 +342,6 @@ impl MemoryBroker {
 
         let effective_tier_a_ceiling = tier_a_ceiling.unwrap_or_else(default_tier_a_ceiling);
         let effective_reserve_margin = reserve_margin.unwrap_or_else(default_reserve_margin);
-
-        // Quick Ask invariant — no memory context loaded.
-        if is_quick_ask {
-            log::debug!(
-                "memory_broker: Quick Ask run — skipping all context retrieval focus={}",
-                focus_id
-            );
-            let reserve = (model_context_window as f64 * effective_reserve_margin) as i32;
-            slice.token_budget_remaining = model_context_window - reserve;
-            return slice;
-        }
 
         // Budget computation.
         let reserve = (model_context_window as f64 * effective_reserve_margin) as i32;
