@@ -1242,6 +1242,7 @@ TABLE provider_models
   retention_days_override INTEGER notnull=0 pk=0 default=None
   context_window_source TEXT notnull=0 pk=0 default=None
   context_window_as_of TEXT notnull=0 pk=0 default=None
+  replaces TEXT notnull=0 pk=0 default=None
 TABLE providers
   id TEXT notnull=0 pk=1 default=None
   display_name TEXT notnull=1 pk=0 default=None

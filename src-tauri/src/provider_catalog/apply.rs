@@ -115,6 +115,8 @@ const MODEL_GOVERNED: &[(&str, Kind)] = &[
     ("is_default", Kind::Int),
     ("status", Kind::Text),
     ("retires_at", Kind::Text),
+    // items.id=1085 U5 (shared_062.sql).
+    ("replaces", Kind::Text),
 ];
 
 /// A reason the document cannot be applied. `code` is a stable string from
@@ -803,6 +805,7 @@ pub async fn apply_catalog(
     }
     check_limits(conn, &ctx.touched_models).await?;
     check_defaults(conn, &default_before).await?;
+    check_replaces(conn, &touched).await?;
 
     let mut effects = Vec::new();
     for id in &touched {
@@ -813,6 +816,61 @@ pub async fn apply_catalog(
     }
     ctx.out.consent_effects = effects;
     Ok(ctx.out)
+}
+
+/// items.id=1085 U5: every `replaces` of a touched provider names another
+/// model of the same provider, an older model has at most one live (not
+/// retired) successor, and following `replaces` never comes back to where it
+/// started. A release migration is held to the same rule by a test.
+pub(crate) async fn check_replaces(
+    conn: &mut SqliteConnection,
+    providers: &[String],
+) -> Result<(), Reject> {
+    for pid in providers {
+        let rows: Vec<(String, Option<String>, String)> = sqlx::query_as(
+            "SELECT model_id, replaces, status FROM provider_models WHERE provider_id = ?",
+        )
+        .bind(pid)
+        .fetch_all(&mut *conn)
+        .await?;
+        if let Some(bad) = replaces_fault(&rows) {
+            return reject(codes::REJECT_REPLACES, model_row_id(pid, &bad));
+        }
+    }
+    Ok(())
+}
+
+/// The first model of one provider's rows (model_id, replaces, status) whose
+/// `replaces` breaks the rule of check_replaces, or None. Pure.
+pub(crate) fn replaces_fault(rows: &[(String, Option<String>, String)]) -> Option<String> {
+    let link: BTreeMap<&str, &str> = rows
+        .iter()
+        .filter_map(|(m, r, _)| r.as_deref().map(|r| (m.as_str(), r)))
+        .collect();
+    let known: BTreeSet<&str> = rows.iter().map(|(m, _, _)| m.as_str()).collect();
+    let mut live_successor: BTreeMap<&str, &str> = BTreeMap::new();
+    for (model, replaces, status) in rows {
+        let Some(old) = replaces.as_deref() else {
+            continue;
+        };
+        if old == model || !known.contains(old) {
+            return Some(model.clone());
+        }
+        if status != "retired" && live_successor.insert(old, model).is_some() {
+            return Some(model.clone());
+        }
+    }
+    for start in link.keys() {
+        let mut at = *start;
+        for _ in 0..=link.len() {
+            match link.get(at) {
+                Some(next) if next == start => return Some((*start).to_owned()),
+                Some(next) => at = next,
+                None => break,
+            }
+        }
+    }
+    None
 }
 
 async fn required_options_all(
@@ -1156,7 +1214,7 @@ async fn apply_model(
     let row = sqlx::query(
         "SELECT id, pricing, context_window_tokens, context_window_as_of, request_options,
                 token_factor, output_overhead, qr_recommended, qr_recommendation_rank,
-                requires_paid, is_default, status, retires_at
+                requires_paid, is_default, status, retires_at, replaces
            FROM provider_models WHERE provider_id = ? AND model_id = ?",
     )
     .bind(pid)
@@ -1179,6 +1237,7 @@ async fn apply_model(
     let cur_default: i64 = row.try_get("is_default")?;
     let cur_status: String = row.try_get("status")?;
     let cur_retires: Option<String> = row.try_get("retires_at")?;
+    let cur_replaces: Option<String> = row.try_get("replaces")?;
 
     let mut sets: Vec<(&'static str, Val)> = Vec::new();
     let mut fields: Vec<&'static str> = Vec::new();
@@ -1310,6 +1369,15 @@ async fn apply_model(
             fields.push("retires_at");
         }
     }
+    if let Some(r) = &u.replaces {
+        if r.as_deref().is_some_and(|old| !model_id_ok(old)) {
+            return reject(codes::REJECT_REPLACES, format!("{row_id}.replaces"));
+        }
+        if r.as_deref() != cur_replaces.as_deref() {
+            sets.push(("replaces", Val::Text(r.clone())));
+            fields.push("replaces");
+        }
+    }
 
     ctx.touched_models.insert(db_id.clone());
     if sets.is_empty() {
@@ -1370,6 +1438,9 @@ async fn add_model(conn: &mut SqliteConnection, ctx: &mut Ctx, n: &NewModel) -> 
             return reject(codes::REJECT_BAD_VALUE, format!("{row_id}.retires_at"));
         }
     }
+    if n.replaces.as_deref().is_some_and(|old| !model_id_ok(old)) {
+        return reject(codes::REJECT_REPLACES, format!("{row_id}.replaces"));
+    }
     let pricing = render_pricing(&n.pricing, ctx.today)?;
     let options = json_text(&json!({ n.output_limit.key.as_str(): n.output_limit.tokens }));
 
@@ -1381,8 +1452,8 @@ async fn add_model(conn: &mut SqliteConnection, ctx: &mut Ctx, n: &NewModel) -> 
             (id, provider_id, model_id, context_window_tokens, is_default, created_at,
              pricing, request_options, token_factor, output_overhead, status, retires_at,
              requires_paid, qr_recommended, qr_recommendation_rank,
-             context_window_source, context_window_as_of)
-         VALUES (?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, 'curated', ?)",
+             context_window_source, context_window_as_of, replaces)
+         VALUES (?, ?, ?, ?, ?, datetime('now'), ?, ?, ?, ?, ?, ?, ?, ?, ?, 'curated', ?, ?)",
     )
     .bind(&row_id)
     .bind(pid)
@@ -1399,6 +1470,7 @@ async fn add_model(conn: &mut SqliteConnection, ctx: &mut Ctx, n: &NewModel) -> 
     .bind(i64::from(n.qr_recommended))
     .bind(n.qr_recommendation_rank.map(i64::from))
     .bind(&c.as_of)
+    .bind(n.replaces.clone())
     .execute(&mut *conn)
     .await?;
     ctx.out.undo.added_models.push(AddedModel {

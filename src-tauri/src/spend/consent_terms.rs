@@ -166,6 +166,9 @@ pub const MODEL_COLUMNS: &[(&str, Handling)] = {
         ("qr_recommendation_rank", Ignored),
         ("context_window_source", Ignored),
         ("context_window_as_of", Ignored),
+        // items.id=1085 U5: which older model this one replaces. It only
+        // offers a user of that model a summary; consent reads the rows.
+        ("replaces", Ignored),
     ]
 };
 
