@@ -125,6 +125,17 @@ pub fn screen(passage: &str, raw: Vec<RawFact>) -> Screened {
             not_saved(&mut out, kind);
             continue;
         }
+        // A label is a name, never a detail: one holding a number of the fixed
+        // patterns is not offered. A value the label check let through (a vetoing
+        // label word) is still held when the patterns find a number in it.
+        if !locate(&fact.label).is_empty() {
+            out.ungrounded += 1;
+            continue;
+        }
+        let in_value = locate(&fact.value)
+            .into_iter()
+            .map(|h| h.kind)
+            .find(|k| k.class() == Class::HighRisk);
         if fact.about != About::TheUser || fact.when != When::Now {
             out.not_about_now += 1;
             continue;
@@ -142,7 +153,7 @@ pub fn screen(passage: &str, raw: Vec<RawFact>) -> Screened {
         let label = labels::canonical(label);
         let held = match judged {
             Typed::Mark(kind) => Some(kind),
-            _ => None,
+            _ => in_value,
         };
         let duplicate = out.facts.iter().any(|f| {
             labels::label_key(&f.label) == labels::label_key(&label)
@@ -270,6 +281,23 @@ mod tests {
                 "{secret}"
             );
         }
+    }
+
+    /// A label holding a number of the fixed patterns is not offered; a value whose
+    /// label word vetoed the label check is still held when it holds a card number.
+    #[test]
+    fn a_number_in_a_label_or_behind_a_veto_word_is_never_plain() {
+        let said = "My old card 4111 1111 1111 1111 is cancelled.";
+        let kept = screen(
+            said,
+            vec![
+                raw(said, "card 4111 1111 1111 1111", "cancelled"),
+                raw(said, "passport office note", "4111 1111 1111 1111"),
+            ],
+        );
+        assert_eq!(kept.ungrounded, 1);
+        assert_eq!(kept.facts.len(), 1);
+        assert_eq!(kept.facts[0].held, Some(Kind::CardNumber));
     }
 
     #[test]

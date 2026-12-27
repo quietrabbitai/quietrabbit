@@ -260,6 +260,45 @@ async fn a_high_risk_detail_waits_as_its_kind_and_message_only() {
     assert!(listed().await.is_empty());
 }
 
+/// A held row keeps no word the model wrote: its label comes from the kind, and a
+/// number in an ordinary proposal's label or value makes the row a held one.
+#[tokio::test]
+async fn a_held_row_keeps_no_word_the_model_wrote() {
+    let _env = DataRoot::new().await;
+    notice_one(
+        CHAT,
+        "m1",
+        held("my passport 123456789", PASSPORT, Kind::Passport),
+    )
+    .await;
+    notice_one(
+        CHAT,
+        "m2",
+        fact("passport office note", "4111 1111 1111 1111"),
+    )
+    .await;
+    let rows = raw_rows().await;
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "passport number".to_owned(),
+                None,
+                Some("passport".to_owned()),
+                Some("m1".to_owned())
+            ),
+            (
+                "card number".to_owned(),
+                None,
+                Some("card_number".to_owned()),
+                Some("m2".to_owned())
+            ),
+        ]
+    );
+    assert!(!on_disk_in_clear(PASSPORT));
+    assert!(!on_disk_in_clear("4111 1111"));
+}
+
 /// The number cannot be found again: the message is gone, holds two numbers of that
 /// kind, or is not in the suggestion's chat. The form is not filled.
 #[tokio::test]

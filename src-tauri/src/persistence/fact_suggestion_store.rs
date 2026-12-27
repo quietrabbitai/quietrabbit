@@ -10,7 +10,9 @@
 //   * A dismissed fact is not suggested again: its fingerprint is kept (a hash of the
 //     label's words and the evened value), never the value.
 //   * A card, passport, bank account or ID number is listed as its kind and its
-//     message only. On Add, the fixed-pattern check finds it in that message again
+//     message only, under a label code writes from the kind (the model's label
+//     could hold the number); a number of the fixed patterns anywhere in a
+//     proposal's label or value makes it such a row. On Add, the fixed-pattern check finds it in that message again
 //     and fills in the form, which the user saves (point (f)). A dismissed one is
 //     keyed by its kind and message.
 //   * A password, key or recovery phrase never reaches the list: the engine never
@@ -128,6 +130,23 @@ async fn dismissed(conn: &mut SqliteConnection, fingerprint: &str) -> Result<boo
     Ok(n > 0)
 }
 
+/// The label a held row carries: written by code from its kind, never the
+/// model's words, which could hold the number itself.
+fn held_label(kind: high_risk::Kind) -> &'static str {
+    use high_risk::Kind as K;
+    match kind {
+        K::CardNumber => "card number",
+        K::BankAccount => "bank account number",
+        K::Iban => "IBAN",
+        K::Passport => "passport number",
+        K::DriversLicence => "driving licence number",
+        K::NationalId => "national ID number",
+        K::NationalIdentityNumber => "national identity number",
+        K::VisaNumber => "visa number",
+        other => other.id(),
+    }
+}
+
 /// What add did with one fact.
 enum Put {
     New,
@@ -143,17 +162,30 @@ async fn add_in_tx(
     fact: &ProposedFact,
     now: &str,
 ) -> Result<Put, sqlx::Error> {
-    // Code decides again here: a secret is never listed, whatever the caller says.
+    // Code decides again here, whatever the caller says: a secret is never listed,
+    // and a number of the fixed patterns anywhere in the label or value makes the
+    // row a held one, which keeps no word the model wrote.
+    let in_text: Vec<high_risk::Kind> = high_risk::locate(&fact.label)
+        .into_iter()
+        .chain(high_risk::locate(&fact.value))
+        .map(|h| h.kind)
+        .collect();
+    if in_text
+        .iter()
+        .any(|k| k.class() != high_risk::Class::HighRisk)
+    {
+        return Ok(Put::Skipped);
+    }
     let held = match judge(&fact.label, &fact.value, false) {
         Typed::NotSaved(_) => return Ok(Put::Skipped),
         Typed::Mark(kind) => Some(kind),
-        _ => fact.held,
+        _ => fact.held.or(in_text.first().copied()),
     };
-    let key = key_of(&fact.label);
     if let Some(kind) = held {
         if dismissed(conn, &held_fingerprint(kind.id(), message_id)).await? {
             return Ok(Put::Skipped);
         }
+        let label = held_label(kind);
         let done = sqlx::query(
             "INSERT OR IGNORE INTO fact_suggestions
              (source_kind, source_id, message_id, label, label_key, value, held_kind,
@@ -163,8 +195,8 @@ async fn add_in_tx(
         .bind(SOURCE_CHAT)
         .bind(chat_id)
         .bind(message_id)
-        .bind(&fact.label)
-        .bind(&key)
+        .bind(label)
+        .bind(key_of(label))
         .bind(kind.id())
         .bind(fact.sensitivity)
         .bind(now)
@@ -176,6 +208,7 @@ async fn add_in_tx(
             Put::Skipped
         });
     }
+    let key = key_of(&fact.label);
     if dismissed(conn, &fingerprint(&key, &fact.value)).await? {
         return Ok(Put::Skipped);
     }
