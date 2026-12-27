@@ -160,6 +160,7 @@ fn command_builder() -> Builder<tauri::Wry> {
         commands::system::get_capability_profile,
         commands::system::get_hardware_profile,
         commands::system::get_provider_recommendation,
+        commands::system::get_local_models_runs_well,
         commands::system::release_primary_selection,
         commands::privacy_model::retry_privacy_model_setup,
         // Group 13 -- Cloud Chat pane lifecycle & provider catalog

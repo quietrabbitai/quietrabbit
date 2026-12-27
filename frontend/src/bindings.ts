@@ -602,6 +602,12 @@ export const commands = {
 	getHardwareProfile: () => typedError<HardwareProfile, string>(__TAURI_INVOKE("get_hardware_profile")),
 	getProviderRecommendation: () => typedError<ProviderRecommendation, string>(__TAURI_INVOKE("get_provider_recommendation")),
 	/**
+	 *  items.id=1064 P4: what runs well on this computer, for the signed-in user:
+	 *  each local model fast, usable, slow or too large, measured or estimated
+	 *  (recommendation::runs_well). Reads only.
+	 */
+	getLocalModelsRunsWell: () => typedError<RunsWell[], string>(__TAURI_INVOKE("get_local_models_runs_well")),
+	/**
 	 *  items.id=1035 (M-15): gives up the Linux PRIMARY selection if this app
 	 *  holds it. Called by the frontend for a selection in the chat transcript
 	 *  (see primary_selection.rs). Takes nothing, returns nothing and reads no
@@ -3872,6 +3878,30 @@ export type RunPlanView = {
 	/**  How long the run may take, from the user's measured speeds (items.id=1064 P2). */
 	duration: RunDurationView,
 };
+
+export type RunsWell = {
+	/**  The provider id of a curated row, None for an added model. */
+	provider_id: string | null,
+	/**  The tag or name the model runs as. */
+	model: string,
+	band: RunsWellBand,
+	basis: RunsWellBasis,
+	/**  The measured median, whole tokens a second (Measured only). */
+	tokens_per_second: number | null,
+	/**  Samples behind it (Measured only; at most 20). */
+	samples: number,
+	installed: boolean,
+};
+
+export type RunsWellBand = "fast" | "usable" | "slow" | "too_large";
+
+export type RunsWellBasis = 
+/**  From this user's own runs on this computer. */
+"measured" | 
+/**  From the hardware and the model's requirement. */
+"estimated" | 
+/**  From an added model's file size only (provisional, decisions.id=1001 D3). */
+"estimated_from_size";
 
 export type SaveKeyRequest = {
 	session_id: string,

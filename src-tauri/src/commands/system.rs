@@ -21,6 +21,8 @@
 //   (hardware_probe::get_or_detect), matchable against providers.
 //   hardware_requirement (Part 4a). No caller in this app yet -- this
 //   command exists so items.id=437's onboarding UI has something to call.
+// get_local_models_runs_well: items.id=1064 P4 -- what runs well on this
+//   computer (recommendation::runs_well); needs a session.
 // get_provider_recommendation: items.id=607, items.id=712 -- Step 1 engine
 //   (see recommendation.rs). Callable before login: like get_health it only
 //   needs the shared.db pool; without a resident session the key-presence
@@ -339,6 +341,67 @@ pub async fn get_provider_recommendation(
     Ok(recommendation::recommend(&profile, &catalog))
 }
 
+/// items.id=1064 P4: what runs well on this computer, for the signed-in user:
+/// each local model fast, usable, slow or too large, measured or estimated
+/// (recommendation::runs_well). Reads only.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_local_models_runs_well(
+    pool: tauri::State<'_, sqlx::SqlitePool>,
+    key_registry: tauri::State<'_, KeyRegistry>,
+) -> Result<Vec<recommendation::RunsWell>, String> {
+    crate::auth::session::require_session(&key_registry).await?;
+    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
+    let (user_id, key) = crate::commands::persona::session_user_and_key(&key_registry).await?;
+    let profile = hardware_probe::get_or_detect(&pool).await;
+    runs_well_for(&pool, &user_id, &key, &profile).await
+}
+
+/// The command's work with the profile passed in. A keys database that cannot
+/// be read leaves only the curated rows, estimated (logged).
+pub(crate) async fn runs_well_for(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+    key_hex_str: &str,
+    profile: &HardwareProfile,
+) -> Result<Vec<recommendation::RunsWell>, String> {
+    let providers = provider_store::list_active_providers(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut models: Vec<recommendation::LocalModel> = providers
+        .iter()
+        .filter(|p| p.is_local)
+        .filter_map(|p| {
+            Some(recommendation::LocalModel::Curated {
+                candidate: local_candidate(p)?,
+                tag: p.local_model_tag.clone()?,
+            })
+        })
+        .collect();
+    let mut speeds = Vec::new();
+    match integration_keys_store::open_integration_keys_db(user_id, key_hex_str).await {
+        Ok(mut conn) => {
+            speeds = crate::providers::model_speed::read_all_conn(&mut conn).await;
+            match crate::persistence::user_local_model_store::list_conn(&mut conn).await {
+                Ok(added) => {
+                    models.extend(
+                        added
+                            .into_iter()
+                            .map(|m| recommendation::LocalModel::Added {
+                                name: m.name.as_str().to_owned(),
+                                size_bytes: m.size_bytes,
+                            }),
+                    )
+                }
+                Err(e) => log::warn!("runs well: the added models could not be read: {e}"),
+            }
+        }
+        Err(e) => log::warn!("runs well: the keys database could not be opened: {e}"),
+    }
+    let speeds = crate::conductor::run_duration::speeds_by_name(speeds);
+    Ok(recommendation::runs_well(profile, &models, &speeds))
+}
+
 // Tests target qr_hosted_is_configured() directly rather than the get_health
 // command -- it's the only new logic here; get_health itself is glue over
 // OllamaClient::check_health() (a real network call, irrelevant to this
@@ -423,6 +486,65 @@ mod tests {
             saved_root,
             pool,
         }
+    }
+
+    /// items.id=1064 P4: every curated row is listed, estimated, until the
+    /// user's speed of it is measured; then the measured band is shown.
+    #[tokio::test]
+    async fn runs_well_lists_the_curated_models_and_uses_a_measured_speed() {
+        let master_key = [0x55u8; crate::auth::kdf::MASTER_KEY_LEN];
+        let env = setup("user-rw", &master_key).await;
+        let key = key_hex(&master_key);
+        let profile = HardwareProfile {
+            profile_version: hardware_probe::PROFILE_VERSION,
+            ram_mb: 4_000,
+            ram_class: RamClass::from_mb(4_000),
+            cpu_cores: 4,
+            gpus: Vec::new(),
+            primary_gpu: None,
+            gpu_reading: hardware_probe::GpuReading::Complete,
+        };
+        let before = runs_well_for(&env.pool, "user-rw", &key, &profile)
+            .await
+            .unwrap();
+        let tags: Vec<&str> = before.iter().map(|r| r.model.as_str()).collect();
+        // items.id=1105 (joined at handoff 29): the writing model has no
+        // hardware_requirement (shared_061.sql), so it is never offered as a
+        // general model; every other curated model is listed.
+        let writing: Vec<&str> = crate::conductor::writing_profile::profiles()
+            .iter()
+            .map(|p| p.model_tag.as_str())
+            .collect();
+        assert!(!writing.is_empty());
+        for tag in crate::providers::curated_models::CURATED_LOCAL_MODEL_TAGS {
+            if writing.contains(tag) {
+                assert!(
+                    !tags.contains(tag),
+                    "{tag}, a writing model, listed in {tags:?}"
+                );
+            } else {
+                assert!(tags.contains(tag), "{tag} missing from {tags:?}");
+            }
+        }
+        assert!(before
+            .iter()
+            .all(|r| r.basis == recommendation::RunsWellBasis::Estimated));
+
+        let tag = crate::providers::curated_models::CURATED_LOCAL_MODEL_TAGS[0];
+        let figures = crate::providers::model_speed::OllamaFigures {
+            eval_count: Some(100),
+            eval_duration_ns: Some(2_000_000_000),
+            ..Default::default()
+        };
+        crate::providers::model_speed::record("user-rw", &key, tag, &figures).await;
+        let after = runs_well_for(&env.pool, "user-rw", &key, &profile)
+            .await
+            .unwrap();
+        let r = after.iter().find(|r| r.model == tag).unwrap();
+        assert_eq!(r.basis, recommendation::RunsWellBasis::Measured);
+        assert_eq!(r.band, recommendation::RunsWellBand::Fast);
+        assert_eq!(r.tokens_per_second, Some(50));
+        assert_eq!(r.samples, 1);
     }
 
     // -- G4-1: get_health and the writer lease --------------------------------
