@@ -314,7 +314,8 @@ pub(crate) async fn get_document_settings_for_session(
     focus_id: &str,
 ) -> Result<DocumentSettingsView, String> {
     use crate::conductor::run_settings::{
-        resolve, saved_settings_patch, selected_document_type, ResolveError, SavedSettingsContext,
+        persona_layers, resolve_with_custom, selected_document_type, ResolveError,
+        SavedSettingsContext,
     };
     require_persona(pool, user_id, persona_id).await?;
     require_focus_id(focus_id)?;
@@ -352,19 +353,21 @@ pub(crate) async fn get_document_settings_for_session(
         })
         .collect();
 
-    let document_type = selected_document_type(config.as_ref(), &stored);
-    let saved = match &document_type {
-        Some(t) => saved_settings_patch(
-            &SavedSettingsContext {
-                user_id,
-                persona_id,
-                key_hex,
-            },
-            t,
-        )
-        .await
-        .map_err(|e| unavailable("saved settings", e))?,
-        None => None,
+    // items.id=905 (task 202): the chat's custom type, else the saved adjustment.
+    let (saved, custom) = persona_layers(
+        &SavedSettingsContext {
+            user_id,
+            persona_id,
+            key_hex,
+        },
+        config.as_ref(),
+        &stored,
+    )
+    .await
+    .map_err(|e| unavailable("saved settings", e))?;
+    let document_type = match &custom {
+        Some(t) => Some(t.id.clone()),
+        None => selected_document_type(config.as_ref(), &stored),
     };
     // A stale stored answer is the user's to fix (get_launch_state flags it), so it
     // has the submit's own code. Anything else is a store or data problem.
@@ -372,16 +375,28 @@ pub(crate) async fn get_document_settings_for_session(
         ResolveError::StaleAnswer { .. } => "invalid_answer".to_owned(),
         other => unavailable("resolve the settings", other),
     };
-    let chosen = resolve(config.as_ref(), &stored, saved.as_ref(), reg)
-        .map_err(resolve_err)?
-        .resolution
-        .settings;
+    let chosen = resolve_with_custom(
+        config.as_ref(),
+        &stored,
+        saved.as_ref(),
+        reg,
+        custom.as_ref(),
+    )
+    .map_err(resolve_err)?
+    .resolution
+    .settings;
     let mut without_change = stored.clone();
     without_change.remove(bound_spec::RUN_CHANGE);
-    let usual = resolve(config.as_ref(), &without_change, saved.as_ref(), reg)
-        .map_err(resolve_err)?
-        .resolution
-        .settings;
+    let usual = resolve_with_custom(
+        config.as_ref(),
+        &without_change,
+        saved.as_ref(),
+        reg,
+        custom.as_ref(),
+    )
+    .map_err(resolve_err)?
+    .resolution
+    .settings;
     let changed = match (&usual, &chosen) {
         (Some(u), Some(c)) => DocumentSettingName::ALL
             .iter()
@@ -534,14 +549,49 @@ pub(crate) async fn get_launch_state_for_session(
     let mut conn = output_store::open_outputs_db_retrying(user_id, persona_id, key_hex)
         .await
         .map_err(|e| unavailable("open outputs.db", e))?;
-    state_from(&mut conn, config.as_ref(), context_key, focus_id).await
+    let stored = launch_answer_store::read_answers(&mut conn, context_key, focus_id)
+        .await
+        .map_err(|e| unavailable("read the stored answers", e))?;
+    let custom = chat_custom_type(user_id, persona_id, key_hex, config.as_ref(), &stored).await?;
+    state_from(
+        &mut conn,
+        config.as_ref(),
+        context_key,
+        focus_id,
+        custom.as_ref(),
+    )
+    .await
 }
 
+/// items.id=905 (task 202): the custom type a chat's stored answer names, if any.
+async fn chat_custom_type(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    config: Option<&LaunchConfig>,
+    stored: &crate::conductor::run_settings::StoredAnswers,
+) -> Result<Option<crate::conductor::model_block::document_type::DocumentType>, String> {
+    crate::conductor::run_settings::stored_custom_type(
+        &crate::conductor::run_settings::SavedSettingsContext {
+            user_id,
+            persona_id,
+            key_hex,
+        },
+        config,
+        stored,
+    )
+    .await
+    .map_err(|e| unavailable("read the custom document type", e))
+}
+
+/// `custom`: the Persona's custom type the stored document_type answer names (task
+/// 202); such an answer is valid, not stale, when its base is an option.
 async fn state_from(
     conn: &mut sqlx::SqliteConnection,
     config: Option<&LaunchConfig>,
     context_key: &str,
     focus_id: &str,
+    custom: Option<&crate::conductor::model_block::document_type::DocumentType>,
 ) -> Result<LaunchState, String> {
     // A latch that cannot be read is an error here too: the screen must not say
     // "saved" about a chat whose mode it does not know.
@@ -562,8 +612,9 @@ async fn state_from(
         } else {
             None
         };
-        let stale = answer.as_deref().is_some_and(|v| q.option(v).is_none());
-        let valid = answer.as_deref().filter(|v| q.option(v).is_some());
+        let ok = |v: &&str| q.option(v).is_some() || q.takes_custom(v, custom);
+        let stale = answer.as_deref().is_some_and(|v| !ok(&v));
+        let valid = answer.as_deref().filter(ok);
         questions.push(LaunchQuestionState {
             question_id: q.id.clone(),
             effective: valid.unwrap_or(&q.default_option).to_owned(),
@@ -651,8 +702,25 @@ pub(crate) async fn submit_launch_answers_for_session(
         .iter()
         .map(|a| (a.question_id.as_str(), a.value.as_str()))
         .collect();
-    let validated = launch_config::validate_submission(&config, &pairs, run_change, reg)
-        .map_err(|e| e.code().to_owned())?;
+    // items.id=905 (task 202): a document_type answer may name one of the Persona's
+    // custom types; it is read here, with the key, and must exist.
+    let as_stored: crate::conductor::run_settings::StoredAnswers = pairs
+        .iter()
+        .filter_map(|(qid, v)| {
+            config
+                .question(qid)
+                .map(|q| (q.slot.clone(), (*v).to_owned()))
+        })
+        .collect();
+    let custom = chat_custom_type(user_id, persona_id, key_hex, Some(&config), &as_stored).await?;
+    let validated = launch_config::validate_submission_with_custom(
+        &config,
+        &pairs,
+        run_change,
+        reg,
+        custom.as_ref(),
+    )
+    .map_err(|e| e.code().to_owned())?;
     let mut conn = output_store::open_outputs_db_retrying(user_id, persona_id, key_hex)
         .await
         .map_err(|e| unavailable("open outputs.db", e))?;
@@ -663,7 +731,18 @@ pub(crate) async fn submit_launch_answers_for_session(
             PutError::LatchUnreadable(m) => unavailable("read the one-time latch", m),
             PutError::Store(m) => unavailable("save the answers", m),
         })?;
-    state_from(&mut conn, Some(&config), context_key, focus_id).await
+    let stored = launch_answer_store::read_answers(&mut conn, context_key, focus_id)
+        .await
+        .map_err(|e| unavailable("read the stored answers", e))?;
+    let custom = chat_custom_type(user_id, persona_id, key_hex, Some(&config), &stored).await?;
+    state_from(
+        &mut conn,
+        Some(&config),
+        context_key,
+        focus_id,
+        custom.as_ref(),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -940,6 +1019,120 @@ mod tests {
         assert!(v.document_type.is_none() && v.usual.is_none() && v.chosen.is_none());
         assert!(v.changed.is_empty());
         assert_eq!(v.scales.len(), 6);
+    }
+
+    /// items.id=905 series B part 2 (task 202): a chat can choose the Persona's custom
+    /// type. The submit takes its id (and another Persona's, or a deleted one's, is
+    /// refused), the launch state shows it as the answer, the settings screen shows its
+    /// settings, a run LOADS it as its base with its settings, and once it is deleted
+    /// the stored answer is stale and a run fails closed.
+    #[tokio::test]
+    async fn a_chat_can_choose_the_personas_custom_type() {
+        use crate::conductor::model_block::document_type::Latitude;
+        use crate::persistence::custom_document_type_store::{
+            create_custom_type, delete_custom_type, NewCustomType,
+        };
+        let e = env().await;
+        let reg = registry().unwrap();
+        let base = reg.document_type("cover_letter").unwrap();
+        let mut theirs = base.settings.clone();
+        theirs.tone = "firm".to_owned();
+        theirs.latitude = Latitude::Strict;
+        let mine = create_custom_type(
+            &e.user,
+            &e.persona,
+            &e.key,
+            reg,
+            &NewCustomType {
+                base_id: "cover_letter",
+                name: "Firm cover letter",
+                settings: theirs.clone(),
+                context_fields: Vec::new(),
+                sender: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let config = read_config(&e.pool, WA).await.unwrap().unwrap();
+        let q = config
+            .question_for_slot("document_type")
+            .unwrap()
+            .id
+            .clone();
+
+        let state = submit_wa(&e, CHAT, &[a(&q, &mine.id)], None).await.unwrap();
+        let shown = state.questions.iter().find(|s| s.question_id == q).unwrap();
+        assert_eq!(shown.effective, mine.id);
+        assert!(!shown.stale && !shown.from_default);
+        let v = settings(&e, CHAT, WA).await.unwrap();
+        assert_eq!(v.document_type.as_deref(), Some(mine.id.as_str()));
+        assert_eq!(v.usual.as_ref(), Some(&theirs));
+
+        // A run of the chat loads it as its base, with its settings.
+        let mut run: crate::conductor::lifecycle::FocusRun =
+            crate::conductor::lifecycle::FocusRun::new(
+                e.user.clone(),
+                e.persona.clone(),
+                WA.to_owned(),
+                e.pool.clone(),
+                std::sync::Arc::new(crate::conductor::concurrency::ConductorScheduler::new()),
+                "Write it.".to_owned(),
+                false,
+                Some(e.key.clone()),
+                None,
+                std::collections::HashSet::new(),
+                None,
+            );
+        run.context_key = Some(CHAT.to_owned());
+        run.load().await.unwrap();
+        assert_eq!(run.launch.document_type.as_deref(), Some("cover_letter"));
+        assert_eq!(run.launch.settings.as_ref(), Some(&theirs));
+        assert_eq!(
+            run.launch.custom.as_ref().map(|c| c.id.as_str()),
+            Some(mine.id.as_str())
+        );
+
+        // An id that is not this Persona's custom type is refused.
+        assert_eq!(
+            submit_wa(&e, "other-chat", &[a(&q, "c_000000000000")], None)
+                .await
+                .unwrap_err(),
+            "invalid_answer"
+        );
+        // Deleted: the stored answer is stale and a run fails closed.
+        delete_custom_type(&e.user, &e.persona, &e.key, &mine.id)
+            .await
+            .unwrap();
+        let state = get_launch_state_for_session(&e.pool, &e.user, &e.key, &e.persona, CHAT, WA)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .questions
+                .iter()
+                .find(|s| s.question_id == q)
+                .unwrap()
+                .stale
+        );
+        let mut run: crate::conductor::lifecycle::FocusRun =
+            crate::conductor::lifecycle::FocusRun::new(
+                e.user.clone(),
+                e.persona.clone(),
+                WA.to_owned(),
+                e.pool.clone(),
+                std::sync::Arc::new(crate::conductor::concurrency::ConductorScheduler::new()),
+                "Write it.".to_owned(),
+                false,
+                Some(e.key.clone()),
+                None,
+                std::collections::HashSet::new(),
+                None,
+            );
+        run.context_key = Some(CHAT.to_owned());
+        assert!(
+            run.load().await.is_err(),
+            "a stale custom answer fails closed"
+        );
     }
 
     #[tokio::test]

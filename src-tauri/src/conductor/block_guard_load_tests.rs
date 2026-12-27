@@ -306,6 +306,7 @@ fn resolved(document_type: &str) -> Resolved {
             mode: None,
             document_type: Some(document_type.to_owned()),
             settings: Some(t.settings.clone()),
+            custom: None,
         },
         mode_envelope: None,
     }

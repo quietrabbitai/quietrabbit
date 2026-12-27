@@ -1617,3 +1617,91 @@ async fn every_mode_and_type_plans_on_the_writing_model() {
     })
     .await;
 }
+
+/// items.id=905 series B part 2 (task 202): a chat that chose the Persona's custom
+/// type runs as its base with the custom type's settings. The run's document type,
+/// and the launch value seeded under document_type, are the base, so the resolver
+/// finds the base's profile (the items.id=896 rider: a custom type used to resolve to
+/// no profile and park as TooWeak); the settings in force are the custom type's, and
+/// the fields it kept ride on the resolution. A stored custom id with no custom type
+/// (deleted) is a stale answer, and no saved adjustment is read for a custom type.
+#[tokio::test]
+async fn a_chat_that_chose_a_custom_type_runs_as_its_base_with_its_settings() {
+    use crate::conductor::model_block::document_type::{Latitude, SenderField, SettingsPatch};
+    use crate::conductor::run_settings::{resolve_with_custom, ResolveError};
+    use crate::persistence::custom_document_type_store::{build, NewCustomType};
+    sandbox(async {
+        let p = pool().await;
+        let reg = registry().unwrap();
+        let config = read_validated(&p, FOCUS, reg).await.unwrap();
+        let base = reg.document_type("cover_letter").unwrap();
+        let mut settings = base.settings.clone();
+        settings.tone = "neutral".to_owned();
+        settings.latitude = Latitude::Strict;
+        let custom = build(
+            reg,
+            &NewCustomType {
+                base_id: "cover_letter",
+                name: "Plain cover letter",
+                settings: settings.clone(),
+                context_fields: vec!["job_title".to_owned()],
+                sender: vec![SenderField::Name],
+            },
+            "c_0123456789ab",
+        )
+        .unwrap();
+        let stored: StoredAnswers = [
+            ("launch_mode".to_owned(), "medium".to_owned()),
+            ("document_type".to_owned(), custom.id.clone()),
+        ]
+        .into_iter()
+        .collect();
+        // A saved adjustment of the base is not a layer of a custom type.
+        let saved = SettingsPatch {
+            tone: Some("warm".to_owned()),
+            ..Default::default()
+        };
+        let resolved =
+            resolve_with_custom(config.as_ref(), &stored, Some(&saved), reg, Some(&custom))
+                .unwrap();
+        let launch = &resolved.resolution;
+        assert_eq!(launch.document_type.as_deref(), Some("cover_letter"));
+        assert_eq!(
+            launch.values.get("document_type").map(String::as_str),
+            Some("cover_letter"),
+            "the seeded value is the base"
+        );
+        assert_eq!(launch.settings.as_ref(), Some(&settings));
+        let kept = launch.custom.as_ref().expect("the custom type rides along");
+        assert_eq!(kept.id, custom.id);
+        assert_eq!(kept.context_fields, vec!["job_title".to_owned()]);
+        assert_eq!(kept.sender, vec![SenderField::Name]);
+        assert_eq!(
+            crate::conductor::model_resolver::profile_for_document_type(
+                launch.values["document_type"].as_str(),
+                reg,
+                &[]
+            )
+            .as_deref(),
+            Some("cover_letter")
+        );
+        // The Writing Assistant re-expands with it.
+        let mut def = load_focus_definition_from_db(&p, FOCUS)
+            .await
+            .unwrap()
+            .unwrap();
+        reexpand(&mut def, &resolved, None).unwrap();
+
+        // The custom id with no custom type (deleted), or with the plain resolve: stale.
+        for got in [
+            resolve_with_custom(config.as_ref(), &stored, None, reg, None),
+            resolve(config.as_ref(), &stored, None, reg),
+        ] {
+            assert!(
+                matches!(got, Err(ResolveError::StaleAnswer { .. })),
+                "{got:?}"
+            );
+        }
+    })
+    .await;
+}

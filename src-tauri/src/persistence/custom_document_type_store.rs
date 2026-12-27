@@ -58,9 +58,12 @@ pub enum CustomTypeError {
     Unreadable(String),
 }
 
+/// Every custom id starts with this, and no shipped id does (pinned by test).
+pub const CUSTOM_ID_PREFIX: &str = "c_";
+
 fn new_id() -> String {
     let hex = uuid::Uuid::new_v4().simple().to_string();
-    format!("c_{}", &hex[..12])
+    format!("{CUSTOM_ID_PREFIX}{}", &hex[..12])
 }
 
 /// A trimmed name of 1 to MAX_NAME_CHARS characters with no control character,

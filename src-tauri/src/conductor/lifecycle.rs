@@ -2405,7 +2405,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// pre-latch answers (reads are not latch-gated) and otherwise uses the defaults.
     async fn apply_launch_settings(&mut self) -> Result<(), LifecycleError> {
         use crate::conductor::run_settings::{
-            reexpand, resolve, saved_settings_patch, LaunchResolution, SavedSettingsContext,
+            persona_layers, reexpand, resolve_with_custom, LaunchResolution, SavedSettingsContext,
         };
         use crate::conductor::writing_profile::PassModel;
         let fail = |m: String| LifecycleError::LaunchAnswers(m);
@@ -2462,25 +2462,30 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .map_err(|e| fail(e.to_string()))?,
             None => Default::default(),
         };
-        // Layer 2, the read seam (nothing stores saved adjustments until items.id=905).
-        let selected_type =
-            crate::conductor::run_settings::selected_document_type(config.as_ref(), &stored);
-        let saved = match &selected_type {
-            Some(t) => saved_settings_patch(
-                &SavedSettingsContext {
-                    user_id: &self.user_id,
-                    persona_id: &self.persona_id,
-                    key_hex: self.key_hex.as_deref().unwrap_or(""),
-                },
-                t,
-            )
-            .await
-            .map_err(LifecycleError::LaunchAnswers)?,
-            None => None,
-        };
+        // items.id=905: the Persona's custom type the chat chose, else layer 2 (the
+        // saved adjustment of the selected shipped type).
+        let (saved, custom) = persona_layers(
+            &SavedSettingsContext {
+                user_id: &self.user_id,
+                persona_id: &self.persona_id,
+                key_hex: self.key_hex.as_deref().unwrap_or(""),
+            },
+            config.as_ref(),
+            &stored,
+        )
+        .await
+        .map_err(LifecycleError::LaunchAnswers)?;
+        // items.id=1105: the shipped types in the wording of this pass's profile
+        // (join of handoff 29: 905's custom types resolve against the same set).
         let types = crate::conductor::writing_profile::registry_for(profile).map_err(fail)?;
-        let resolved = resolve(config.as_ref(), &stored, saved.as_ref(), types)
-            .map_err(|e| fail(e.to_string()))?;
+        let resolved = resolve_with_custom(
+            config.as_ref(),
+            &stored,
+            saved.as_ref(),
+            types,
+            custom.as_ref(),
+        )
+        .map_err(|e| fail(e.to_string()))?;
         let def = self.focus_def.as_mut().expect("load() just set focus_def");
         reexpand(def, &resolved, profile).map_err(|e| fail(e.to_string()))?;
         self.launch = resolved.resolution;
