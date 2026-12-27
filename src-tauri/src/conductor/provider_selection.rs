@@ -547,6 +547,46 @@ mod tests {
         .await;
     }
 
+    /// task 199 (review of items.id=756): a model stored for a provider at a
+    /// Persona BEFORE the provider has any row makes a row only to hold the
+    /// model. It is a copy too: when the user then chooses that provider
+    /// account-wide, the Persona follows the choice. Before this fix the row was
+    /// written unmarked (copied_from_scope NULL), counted as the user's own
+    /// Allowed choice, and the Persona resolved NotConfigured.
+    #[tokio::test]
+    async fn a_model_stored_before_any_choice_follows_a_later_account_choice() {
+        use crate::persistence::user_provider_preference_store::{
+            set_model_selection, SelectionScope,
+        };
+        with_db(|pool| async move {
+            let [(first, _), (_second, _)] = hosted_pair(&pool).await;
+            set_model_selection(
+                &mut open_keys().await,
+                USER,
+                &SelectionScope::Persona {
+                    persona_id: PERSONA.to_owned(),
+                },
+                None,
+                &first,
+                Some("m-1"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                resolve(&pool, ExternalAccess::Unrestricted).await,
+                ExternalProviderResolution::NotConfigured,
+                "storing a model chooses no provider by itself"
+            );
+            prefer(&first).await;
+            assert_eq!(
+                resolve(&pool, ExternalAccess::Unrestricted).await,
+                ExternalProviderResolution::Selected(first.clone()),
+                "the row made to hold the model follows the account choice"
+            );
+        })
+        .await;
+    }
+
     /// items.id=756 (built on recommendation): clearing the account choice also
     /// takes Preferred off that provider's copies, so no Persona keeps sending to
     /// a provider the user no longer chose. A row the user chose stays.

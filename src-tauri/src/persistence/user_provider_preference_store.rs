@@ -959,13 +959,14 @@ async fn copy_for_selection(
         },
     )
     .await?;
-    let source = inherited.as_ref().map(|p| {
-        if p.persona_id.is_none() && p.focus_id.is_none() {
-            "account"
-        } else {
-            "persona"
-        }
-    });
+    // A provider with no row at all resolves to the account default (Allowed),
+    // so its row is a copy of the account scope too (task 199): it follows a
+    // later account choice like any other copy. Never NULL here: NULL marks a
+    // row the user's own choice wrote.
+    let source = match inherited.as_ref() {
+        Some(p) if p.persona_id.is_some() || p.focus_id.is_some() => "persona",
+        _ => "account",
+    };
     sqlx::query("UPDATE user_provider_preference SET copied_from_scope = ? WHERE id = ?")
         .bind(source)
         .bind(&row.id)
