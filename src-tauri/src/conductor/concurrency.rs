@@ -204,8 +204,15 @@ impl ConductorScheduler {
 
     /// Take a run execution slot for `run_id`, released when the guard drops (also
     /// while a panic unwinds or when the future holding it is dropped). None on
-    /// timeout (resource contention), as acquire_run_slot's false.
+    /// timeout (resource contention), as acquire_run_slot's false, and None at once
+    /// when `run_id` already holds a slot: one run holds one slot (task 200 F4; a
+    /// second guard for the same id would overwrite its entry, the first drop would
+    /// free the only entry, and the second would free nothing, leaking a slot).
     pub async fn run_slot(&self, run_id: &str, priority: PathPriority) -> Option<RunSlotGuard<'_>> {
+        if self.state.lock().unwrap().active_runs.contains_key(run_id) {
+            log::warn!("conductor_scheduler: run_id={run_id} already holds a run slot");
+            return None;
+        }
         if self.acquire_run_slot(run_id, priority).await {
             Some(RunSlotGuard {
                 scheduler: self,
@@ -476,6 +483,30 @@ mod run_slot_guard_tests {
             run_slot_is_free(&s).await,
             "aborting the task dropped the guard"
         );
+    }
+
+    /// Task 200 F4: one run holds one slot. A second guard for the same run id is
+    /// refused, so dropping both cannot leak a slot.
+    #[tokio::test]
+    async fn one_run_id_holds_one_run_slot() {
+        let mut s = ConductorScheduler::new();
+        s.run_slots = tokio::sync::Semaphore::new(2);
+        s.run_slot_timeout = Duration::from_millis(150);
+        let first = s
+            .run_slot("same", PathPriority::Background)
+            .await
+            .expect("free");
+        let second = s.run_slot("same", PathPriority::Background).await;
+        assert!(
+            second.is_none(),
+            "a run id that holds a slot gets no second one"
+        );
+        drop(second);
+        drop(first);
+        // Both slots are free again.
+        let a = s.run_slot("a", PathPriority::Background).await;
+        let b = s.run_slot("b", PathPriority::Background).await;
+        assert!(a.is_some() && b.is_some(), "no slot leaked");
     }
 
     /// Only the guard calls the bare pair, so the first caller in the app cannot
