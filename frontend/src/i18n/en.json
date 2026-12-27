@@ -1066,6 +1066,8 @@
   },
   "copyReview": {
     "focusContext": "This came up while copying text from your Library.",
+    "focusContextMyFacts": "You are copying from My Facts.",
+    "focusContextDeviceLibrary": "You are copying from your device library.",
     "ready": "The privacy check is done.",
     "copyNow": "Copy now",
     "removed": "Details you always keep private were replaced with [removed].",

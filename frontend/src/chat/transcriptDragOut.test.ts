@@ -26,6 +26,7 @@ assert.match(hook, /watchTranscriptSelection\(\s*document,/, 'PRIMARY is given u
 assert.match(hook, /releasePrimarySelection\(\)/, 'PRIMARY is given up')
 assert.match(hook, /document\.addEventListener\('copy', handleCopy\)/, 'copy is intercepted')
 assert.match(hook, /e\.preventDefault\(\) \/\/ synchronous/, 'the native copy is stopped')
+assert.match(hook, /if \(e\.defaultPrevented\) return/, 'one copy, one review')
 
 // --- the elements that show saved text ---
 const callers = [
@@ -44,6 +45,22 @@ const callers = [
     drag: /onDragStart=\{blockContentDrag\}/,
     wired: /const blockContentDrag = useCopyGestures\(\s*\(\) => contentRef\.current,/,
     reviews: /\(text\) => runCopyReview\(text, 'native'\)/,
+  },
+  {
+    file: '../navShell/MyFactsView.tsx',
+    element: /<div className="my-facts" ref=[^>]*>/,
+    ref: /ref=\{contentRef\}/,
+    drag: /onDragStart=\{blockDrag\}/,
+    wired: /const blockDrag = useCopyGestures\(\s*\(\) => contentRef\.current,/,
+    reviews: /\(text\) => copyReview\.run\(text, 'native'\)/,
+  },
+  {
+    file: './DeviceLibrary.tsx',
+    element: /<section\s+className="device-library"[^>]*>/,
+    ref: /ref=\{contentRef\}/,
+    drag: /onDragStart=\{blockDrag\}/,
+    wired: /const blockDrag = useCopyGestures\(\s*\(\) => contentRef\.current,/,
+    reviews: /\(text\) => copyReview\.run\(text, 'native'\)/,
   },
 ]
 for (const caller of callers) {

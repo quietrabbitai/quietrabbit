@@ -193,4 +193,20 @@ assert.equal(
 // nothing resolved at all -> unchanged text
 assert.equal(applyAllCopyDecisions(text, [], [], []), text)
 
+// items.id=1087 (decisions.id=1011 point 6): a held fact offers "[private detail]"
+// under the general answer only; kept private it leaves "[removed]".
+const held = {
+  ...spans[0],
+  category: 'qr_held_fact',
+  suggestion: '[private detail]',
+}
+const keptPrivate = applyAllCopyDecisions(
+  text,
+  [held],
+  [dec('a', { decision: 'keep_private', suggestion_text: '[private detail]' })],
+  [],
+)
+assert.equal(keptPrivate, `Email ${COPY_REMOVED_PLACEHOLDER} at ana@example.com today`)
+assert.ok(!keptPrivate.includes('[private detail]'), 'kept private leaves [removed]')
+
 console.log('copyDecisions.test.ts: all assertions passed')

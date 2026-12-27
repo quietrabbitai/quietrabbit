@@ -31,12 +31,16 @@
 // or imply that chat transcripts, earlier replies or the consent record are
 // deleted, and it says they are not (deviceLibraryRules.test.ts pins both). The copy is
 // PLACEHOLDER, owned by Chat-BRAND (items.id=839).
-import { useState } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
 import type { DevicePrivacyLevel } from '../bindings'
 import { EMPTY_FORMS, formsFor, isRetryable, type DeviceForms, type HeldForms } from './deviceLibraryRules'
 import { useDeviceLibrary, type DeviceActionError } from './useDeviceLibrary'
+import { CopyReviewModal } from '../copyReview/CopyReviewModal'
+import { CopyReviewNotice } from '../copyReview/CopyReviewNotice'
+import { useCopyGestures } from '../copyReview/useCopyGestures'
+import { useCopyReview } from '../copyReview/useCopyReview'
 import './DeviceLibrary.css'
 import { HeldNotice } from '../navShell/HeldNotice'
 import { mayBeSavedAnyway, notSavedKind, notSavedText, type HeldText } from '../lib/heldDetail.ts'
@@ -113,11 +117,31 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
   const { renaming, renameDraft, editingField, editDraft, addField, addValue } = current.forms
   const fill = (part: Partial<DeviceForms>) => setHeld((h) => ({ ...h, forms: { ...h.forms, ...part } }))
 
+  // items.id=1087: saved text leaves only through the copy review. The Edit and
+  // Rename boxes are inputs, which the review does not see (the user opened one
+  // to edit that detail).
+  const copyReview = useCopyReview(personaId, 'fail')
+  const contentRef = useRef<HTMLElement>(null)
+  const blockDrag = useCopyGestures(
+    () => contentRef.current,
+    (text) => copyReview.run(text, 'native'),
+  )
+  // A pending copy goes with the device it was taken from.
+  const { reset: dropCopy } = copyReview
+  useEffect(() => dropCopy(), [dropCopy, personaId, lib.selected])
+
   const sheet = lib.sheet
   const error = lib.actionError
 
   return (
-    <section className="device-library" aria-labelledby="device-library-heading">
+    <>
+    <section
+      className="device-library"
+      aria-labelledby="device-library-heading"
+      ref={contentRef}
+      onDragStart={blockDrag}
+    >
+      <CopyReviewNotice review={copyReview} />
       <h3 id="device-library-heading" className="device-library__heading">
         {t('navShell.chat.devices.heading')}
       </h3>
@@ -512,6 +536,11 @@ export function DeviceLibrary({ personaId, focusId, onClose }: DeviceLibraryProp
         </div>
       )}
     </section>
+    <CopyReviewModal
+      review={copyReview}
+      labels={{ focusContext: t('copyReview.focusContextDeviceLibrary') }}
+    />
+    </>
   )
 }
 
