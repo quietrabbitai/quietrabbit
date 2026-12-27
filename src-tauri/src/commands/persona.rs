@@ -557,6 +557,9 @@ pub async fn update_focus_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // handoff 28 task 213: a test that catches a mutation no other test noticed.
+    include!("mutation_guard_213_persona_tests.rs");
     use crate::persistence::output_store;
     use crate::test_support::{mock_app_with_registry, populate_registry, ENV_MUTEX};
     use tauri::Manager;
