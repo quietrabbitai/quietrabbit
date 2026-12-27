@@ -12,7 +12,7 @@
 // WHICH MODEL (Q5, Chat-PM: the chat's own local model from a tested list). Only a
 // model on TESTED_MODELS runs, the pattern of web_search's CALIBRATED_MODELS, so a
 // chat never loads a second model. THE LIST IS EMPTY until a model passes the
-// quality test (U3, plan section G): until then every
+// quality test (U3, plan section G; quality.rs prints its counts): until then every
 // request answers NoModel and the card opens with the user's sentence to edit.
 // Nothing becomes visible to the user before that test passes.
 //
@@ -24,6 +24,8 @@ pub mod check;
 pub mod labels;
 pub mod passage;
 pub mod prompt;
+#[cfg(test)]
+mod quality;
 
 use std::future::Future;
 use std::pin::Pin;
