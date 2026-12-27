@@ -1889,6 +1889,11 @@ mod tests {
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
         (
+            "commands/consent.rs::held_fact_spans",
+            "items.id=1087: matches rows already read against a text in memory, on \
+             spawn_blocking; the task touches no database, and the command holds its lease",
+        ),
+        (
             "commands/ingest.rs::text_file_mirror",
             "decodes bytes already in memory on spawn_blocking; touches no database",
         ),
