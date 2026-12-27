@@ -314,6 +314,12 @@ run waiting for the one inference slot gives up after 60 s ("busy"), and ingest
 and extract calls do not take the slot: Ollama queues them behind a reply in
 progress (seen: 16.7 s), so their own first-output wait includes that queue.
 
+## Speed and keep_alive (items.id=1064)
+- The final line's eval_count, eval_duration, prompt_eval_count, prompt_eval_duration and
+  load_duration are kept on LocalTiming.figures (generate_timed, generate_streamed); the
+  executor turns them into the user's model speed (providers/model_speed.rs). LIVE NOT
+  CHECKED: the values a real 0.40.19 sends.
+
 ## Thinking off (items.id=1100)
 The /api/generate and /api/chat bodies carry `"think": false`, with no /api/show lookup: on 0.40.19
 only `true` is refused for a model without thinking. A new body that writes text sends it too (a source

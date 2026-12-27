@@ -90,6 +90,7 @@ use crate::providers::errors::ProviderError;
 use crate::providers::hosted_call::{CallContext, HostedRoute};
 use crate::providers::hosted_client::{HostedClient, HostedRequest};
 use crate::providers::hosted_stream::{StreamEnd, StreamOutcome, StreamSink};
+use crate::providers::model_speed::OllamaFigures;
 use crate::providers::ollama_client::{check_context_window, LocalTiming, OllamaClient};
 use crate::providers::types::{
     CompletionStatus, ContextWindowStatusKind, GenerateOptions, GenerateRequest, GenerateResponse,
@@ -1082,6 +1083,8 @@ impl StepExecutor {
             .map(|h| ReplySink::new(h.clone(), ctx.step.action_id.clone()));
         let mut stream_tail = StreamTail::default();
         let mut local_timing: Option<LocalTiming> = None;
+        // items.id=1064 P1: Ollama's figures of a local call, for its speed.
+        let mut speed_figures: Option<OllamaFigures> = None;
 
         // items.id=778: a whole-body call has no partial text to keep, so a
         // stop simply ends the step. A streamed call is stopped through its
@@ -1151,6 +1154,7 @@ impl StepExecutor {
                     cancelled: streamed.cancelled,
                 };
                 local_timing = Some(streamed.timing);
+                speed_figures = Some(streamed.timing.figures);
                 streamed.result
             } else if ctx
                 .step
@@ -1166,7 +1170,9 @@ impl StepExecutor {
                 )
                 .await
             } else {
-                ollama_client().generate(&request).await
+                let (result, timing) = ollama_client().generate_timed(&request).await;
+                speed_figures = Some(timing.figures);
+                result
             }
         };
         // Handoff 4 task 14: after an explicit sign-out no further paid hosted
@@ -1324,6 +1330,19 @@ impl StepExecutor {
                 personal_flagged: g2.flagged,
                 audit_unavailable: g2.audit_unavailable,
             });
+        }
+
+        // items.id=1064 P1: a finished local call adds to its model's speed,
+        // after the screen was told the reply is complete, so the write never
+        // delays it.
+        if let Some(figures) = speed_figures.filter(|_| !hosted_step) {
+            crate::providers::model_speed::record(
+                &ctx.user_id,
+                &ctx.key_hex,
+                &request.model_id,
+                &figures,
+            )
+            .await;
         }
 
         // -- Step 12 — update TaskTrack --
@@ -6670,7 +6689,7 @@ mod tests {
             .find("if let Some(error) = missing_provider_error(")
             .expect("the 4.5 gate");
         let local = prod
-            .find("ollama_client().generate(&request)")
+            .find("ollama_client().generate_timed(&request)")
             .expect("the local branch");
         assert!(guard < gate, "the guard must precede step 4.5");
         assert!(gate < local);
@@ -15377,6 +15396,39 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             assert!(!logs.iter().any(|l| l.contains("zebrafin")));
+        }
+
+        /// items.id=1064 P1: a finished local reply adds one sample to its
+        /// model's speed in the account's keys database.
+        #[tokio::test]
+        async fn a_finished_local_reply_adds_to_its_models_speed() {
+            let steps = vec![
+                piece("words"),
+                line(
+                    serde_json::json!({"model": "stub", "response": "", "done": true,
+                    "eval_count": 40, "eval_duration": 2_000_000_000u64,
+                    "prompt_eval_count": 10, "prompt_eval_duration": 20_000_000u64,
+                    "load_duration": 1_000_000_000u64}),
+                ),
+            ];
+            with_rig(steps, |pool, rig, server| async move {
+                let _server = server;
+                let (out, _, _) = run_once(&rig.ctx, &pool).await;
+                assert!(out.unwrap().is_none());
+                let speeds =
+                    crate::providers::model_speed::read_all(SPEND_USER, &rig.key_hex).await;
+                assert_eq!(speeds.len(), 1, "{speeds:?}");
+                assert!(
+                    crate::providers::curated_models::CURATED_LOCAL_MODEL_TAGS
+                        .contains(&speeds[0].0.as_str()),
+                    "the speed is kept under the model the step used: {}",
+                    speeds[0].0
+                );
+                assert_eq!(speeds[0].1.samples, 1);
+                assert!((speeds[0].1.reply_median - 20.0).abs() < 1e-9);
+                assert_eq!(speeds[0].1.load_ms, Some(1_000));
+            })
+            .await;
         }
 
         #[tokio::test]

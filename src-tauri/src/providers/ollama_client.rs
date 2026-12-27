@@ -78,6 +78,7 @@ use crate::auth::writer_gate;
 use crate::conductor::failure::ConductorError;
 use crate::ollama_sidecar::conn_proof::{refused_connection, ProveSidecarConnection};
 use crate::providers::hosted_stream::{sleep_until_opt, Coalescer, StreamSink};
+use crate::providers::model_speed::OllamaFigures;
 use crate::providers::pin_set::{self, Pin};
 use crate::providers::types::{
     ChatMessage, ContextWindowStatus, ContextWindowStatusKind, GenerateOptions, GenerateRequest,
@@ -509,9 +510,23 @@ impl OllamaClient {
         &self,
         request: &GenerateRequest,
     ) -> Result<GenerateResponse, ConductorError> {
+        self.generate_timed(request).await.0
+    }
+
+    /// [`Self::generate`], with what the call took (items.id=1064 P1): the
+    /// timing is the final line's figures when the call reached it, also when
+    /// it then failed.
+    pub async fn generate_timed(
+        &self,
+        request: &GenerateRequest,
+    ) -> (Result<GenerateResponse, ConductorError>, LocalTiming) {
         let mut reply = StreamedReply::default();
-        let latency_ms = self.generate_into(request, &mut reply, None, None).await?;
-        Ok(reply.into_response(&request.model_id, latency_ms))
+        let ended = self.generate_into(request, &mut reply, None, None).await;
+        let timing = reply.timing;
+        (
+            ended.map(|latency_ms| reply.into_response(&request.model_id, latency_ms)),
+            timing,
+        )
     }
 
     /// [`Self::generate`], with Ollama asked to answer in the JSON shape `schema`
@@ -1543,6 +1558,8 @@ pub struct LocalTiming {
     /// reach it.
     pub load_ms: Option<u64>,
     pub generation_ms: Option<u64>,
+    /// The final line's figures, for the model's speed (items.id=1064 P1).
+    pub figures: OllamaFigures,
 }
 
 /// How a streamed local call ended. Holds reply text: never printed.
@@ -1618,6 +1635,7 @@ impl StreamedReply {
             let millis = |key: &str| v[key].as_u64().map(|ns| ns / 1_000_000);
             self.timing.load_ms = millis("load_duration");
             self.timing.generation_ms = millis("eval_duration");
+            self.timing.figures = OllamaFigures::from_done_line(&v);
             return Line::Done;
         }
         Line::More
@@ -1947,6 +1965,42 @@ mod tests {
         assert_eq!(reply.content, "Hello");
         assert_eq!(reply.prompt_token_count, 5);
         assert_eq!(reply.output_token_count, 2);
+    }
+
+    /// items.id=1064 P1: the final line's five figures come back with the
+    /// reply, from the whole-body call too.
+    #[tokio::test]
+    async fn generate_timed_returns_the_final_lines_figures() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![ndjson(vec![
+            line(serde_json::json!({"model": "local-model", "response": "Hi", "done": false})),
+            line(
+                serde_json::json!({"model": "local-model", "response": "", "done": true,
+                "prompt_eval_count": 5, "prompt_eval_duration": 7_000_000u64,
+                "eval_count": 40, "eval_duration": 2_000_000_000u64,
+                "load_duration": 900_000_000u64}),
+            ),
+        ])]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let (got, timing) = OllamaClient::new()
+            .generate_timed(&generate_request())
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert_eq!(got.expect("a reply").content, "Hi");
+        assert_eq!(
+            timing.figures,
+            crate::providers::model_speed::OllamaFigures {
+                eval_count: Some(40),
+                eval_duration_ns: Some(2_000_000_000),
+                prompt_eval_count: Some(5),
+                prompt_eval_duration_ns: Some(7_000_000),
+                load_duration_ns: Some(900_000_000),
+            }
+        );
+        assert_eq!(timing.load_ms, Some(900));
     }
 
     /// items.id=1105: only the server's own load words, before any output,
