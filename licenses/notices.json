@@ -95,11 +95,8 @@
         "pattern": "name = \"cef-dll-sys\"\\nversion = \"[^+\"]*\\+([^\"]+)\""
       },
       "licence": "BSD-3-Clause",
-      "where": "In the cef folder of this package.",
-      "note": "Chromium and the libraries it uses are listed, with their licences, in cef/CREDITS.html in this package. Some of them are under the LGPL; see \"Source code\" below.",
-      "platforms": [
-        "linux"
-      ],
+      "where": "Part of this package.",
+      "note": "Chromium and the libraries it uses are listed, with their licences, in CEF's CREDITS.html in this package. Some of them are under the LGPL; see \"Source code\" below.",
       "texts": [
         "licenses/cef/LICENSE.txt"
       ]

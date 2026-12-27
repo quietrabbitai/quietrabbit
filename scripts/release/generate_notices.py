@@ -76,6 +76,7 @@ TAURI_CONFIG = REPO / "src-tauri" / "tauri.conf.json"
 NOTICES_CONFIG = REPO / "src-tauri" / "tauri.notices.conf.json"
 RELEASE_WORKFLOW = REPO / ".github" / "workflows" / "linux-release.yml"
 CURATED_MODELS = REPO / "src-tauri" / "src" / "providers" / "curated_models.rs"
+CARGO_TOML = REPO / "src-tauri" / "Cargo.toml"
 # As the release job's Tauri commands, which run in src-tauri/, must pass it.
 NOTICES_CONFIG_FLAG = "--config tauri.notices.conf.json"
 RELEASE_COMMANDS = ("cargo tauri build", "cargo tauri bundle")
@@ -101,6 +102,10 @@ LICENCE_NAME = re.compile(
     re.IGNORECASE,
 )
 LICENCE_DIRS = ("LICENSES", "licenses", "LICENCES")
+# task 199: of those files, the ones that hold a licence itself. A NOTICE,
+# AUTHORS or COPYRIGHT file alone is printed but does not stand for the
+# licence text, so the standard text is printed beside it.
+LICENCE_PROPER = re.compile(r"^(licen[cs]e|copying|unlicense)([-._ ].*)?$", re.IGNORECASE)
 # Licences whose choice must be recorded when an expression offers one.
 COPYLEFT = re.compile(r"^(A?GPL|LGPL)-")
 RULE = "=" * 78
@@ -161,6 +166,21 @@ def licence_files(package_dir: Path, named: str | None = None) -> list[Path]:
                     found.add(sub.resolve())
     return sorted(found, key=lambda p: p.relative_to(package_dir.resolve()).as_posix()
                   if p.is_relative_to(package_dir.resolve()) else p.name)
+
+
+def holds_a_licence(package_dir: Path, files: list[Path], named: str | None = None) -> bool:
+    """Whether any of a package's licence files is a licence itself (task 199),
+    not only a NOTICE, AUTHORS or COPYRIGHT file."""
+    root = package_dir.resolve()
+    named_path = (package_dir / named).resolve() if named else None
+    for path in files:
+        if path == named_path or LICENCE_PROPER.match(path.name):
+            return True
+        if path.is_relative_to(root) and any(
+            part in LICENCE_DIRS for part in path.relative_to(root).parts[:-1]
+        ):
+            return True
+    return False
 
 
 def read_text(path: Path) -> str:
@@ -282,11 +302,12 @@ def crate_texts(crate: dict, texts: Texts, choices: dict) -> str:
         expression_line = expression or "see its licence file"
     package_dir = Path(crate["manifest_path"]).parent
     files = licence_files(package_dir, crate.get("license_file"))
-    if files:
-        for path in files:
-            name = path.relative_to(package_dir.resolve()).as_posix() if path.is_relative_to(package_dir.resolve()) else path.name
-            texts.add(read_text(path), f"{label} ({name})")
-    else:
+    for path in files:
+        name = path.relative_to(package_dir.resolve()).as_posix() if path.is_relative_to(package_dir.resolve()) else path.name
+        texts.add(read_text(path), f"{label} ({name})")
+    if not holds_a_licence(package_dir, files, crate.get("license_file")):
+        if not expression:
+            raise NoticeError(f"{label} names a licence file that is not there and no licence")
         wanted = [choices[crate["name"]]] if crate["name"] in choices else licence_ids(expression)
         authors = ", ".join(crate.get("authors") or []) or "the authors of " + crate["name"]
         for licence in wanted:
@@ -347,10 +368,11 @@ def generate(target: str, meta: dict | None = None, npm: list[dict] | None = Non
     for package in npm:
         label = f"{package['name']} {package['version']}"
         files = licence_files(package["dir"])
-        if files:
-            for path in files:
-                texts.add(read_text(path), f"{label} ({path.name})")
-        else:
+        for path in files:
+            texts.add(read_text(path), f"{label} ({path.name})")
+        if not holds_a_licence(package["dir"], files):
+            if not package["license"]:
+                raise NoticeError(f"{label} has no licence file and declares no licence")
             for licence in licence_ids(package["license"]):
                 texts.add(spdx_text(licence), f"{label} (standard {licence} text)")
         lines.append(f"{label}: {package['license'] or 'see its licence file'}")
@@ -408,12 +430,44 @@ def draft_fields(manifest: dict) -> list[str]:
     return found
 
 
+LOCK_CRATE = re.compile(r'name = "([^"]+)"')
+
+
+def platform_problems(notices: dict, cargo_toml: Path) -> list[str]:
+    """task 199: every platform name is one we build, and an entry whose version
+    is read from Cargo.lock for a crate that Cargo.toml's [dependencies] (not a
+    [target.*] table) names is linked on every platform, so it is listed on
+    every platform."""
+    import tomllib
+
+    known = sorted(set(PLATFORM_OF.values()))
+    everywhere = set(tomllib.loads(cargo_toml.read_text(encoding="utf-8")).get("dependencies", {}))
+    problems = []
+    for entry in notices.get("components", []):
+        platforms = entry.get("platforms")
+        if platforms is None:
+            continue
+        for name in platforms:
+            if name not in known:
+                problems.append(f"{entry['name']}: unknown platform {name!r} (one of {', '.join(known)})")
+        version = entry.get("version")
+        if isinstance(version, dict) and version.get("file", "").endswith("Cargo.lock"):
+            crate = LOCK_CRATE.search(version.get("pattern", ""))
+            if crate and crate.group(1) in everywhere and set(platforms) != set(known):
+                problems.append(
+                    f"{entry['name']}: {crate.group(1)} is linked on every platform "
+                    f"({cargo_toml.name} [dependencies]) but is listed only for {', '.join(platforms)}"
+                )
+    return problems
+
+
 def check_config(
     overlay: Path = NOTICES_CONFIG, base: Path = TAURI_CONFIG, workflow: Path = RELEASE_WORKFLOW,
-    hand: Path = MANIFEST, curated: Path = CURATED_MODELS,
+    hand: Path = MANIFEST, curated: Path = CURATED_MODELS, cargo_toml: Path = CARGO_TOML,
 ) -> list[str]:
     problems = []
     notices = json.loads(hand.read_text())
+    problems += [f"{hand.name}: {p}" for p in platform_problems(notices, cargo_toml)]
     for field in draft_fields(notices):
         problems.append(f"{hand.name}: {field} contains {DRAFT_MARKER}; it would ship")
     listed = [t for c in notices.get("components", []) for t in c.get("model_tags", [])]
@@ -559,6 +613,35 @@ def self_test() -> int:
                 else:
                     expect(name, False, "no error")
 
+            # task 199: a NOTICE or AUTHORS file alone does not stand for the
+            # licence, and a package with no text at all stops the build.
+            only_notice = crate("onlynotice", "1.0.0", "MIT", files=[("NOTICE", "notice of onlynotice\n")])
+            no_text = crate("notext", "1.0.0", "")
+            no_text["license_file"] = "LICENSE.gone"
+            root2 = dict(root, _deps=root["_deps"] + [("onlynotice 1.0.0", None)])
+            meta2 = meta_of([root2, a, b, c, dev, build, macro, hidden, choose, only_notice])
+            out2 = generate("x86_64-unknown-linux-gnu", meta2, npm, manifest, "9.9.9")
+            expect("a NOTICE alone keeps the standard text beside it",
+                   "notice of onlynotice" in out2
+                   and "onlynotice 1.0.0 (standard MIT text; copyright A. Author)" in out2, out2)
+            root3 = dict(root, _deps=root["_deps"] + [("notext 1.0.0", None)])
+            meta3 = meta_of([root3, a, b, c, dev, build, macro, hidden, choose, no_text])
+            refuses("a crate with a missing licence file and no licence stops the build",
+                    lambda: generate("x86_64-unknown-linux-gnu", meta3, npm, manifest, "1"),
+                    "notext 1.0.0 names a licence file")
+            (tmp / "nm_authors").mkdir()
+            (tmp / "nm_authors" / "AUTHORS").write_text("the authors\n")
+            npm_authors = npm + [{"name": "auth", "version": "1.0.0", "license": "MIT",
+                                  "dir": tmp / "nm_authors"}]
+            out4 = generate("x86_64-unknown-linux-gnu", meta, npm_authors, manifest, "9.9.9")
+            expect("an npm AUTHORS file alone keeps the standard text beside it",
+                   "auth 1.0.0 (standard MIT text)" in out4, out4)
+            (tmp / "nm_none").mkdir()
+            npm_none = npm + [{"name": "none", "version": "1.0.0", "license": "", "dir": tmp / "nm_none"}]
+            refuses("an npm package with no text and no licence stops the build",
+                    lambda: generate("x86_64-unknown-linux-gnu", meta, npm_none, manifest, "1"),
+                    "none 1.0.0 has no licence file")
+
             refuses("unrecorded choice",
                     lambda: generate("x86_64-unknown-linux-gnu", meta, npm, dict(manifest, choices={}), "1"),
                     "record the licence")
@@ -610,6 +693,9 @@ def self_test() -> int:
             expect("npm dev packages left out", [p["name"] for p in found] == ["react"])
 
             overlay, base, flow = tmp / "o.json", tmp / "b.json", tmp / "w.yml"
+            cargo = tmp / "Cargo.toml"
+            cargo.write_text('[dependencies]\ncef-dll-sys = "1"\n'
+                             '[target.\'cfg(target_os = "linux")\'.dependencies]\nlinuxonly = "1"\n')
             hand = tmp / "notices.json"
             hand.write_text(json.dumps(manifest))
             no_models = tmp / "no_models.rs"
@@ -623,24 +709,24 @@ def self_test() -> int:
                 f"  unshare --net cargo tauri bundle {NOTICES_CONFIG_FLAG} --verbose\n"
             )
             flow.write_text(good_flow)
-            expect("the release overlay and job pass", check_config(overlay, base, flow, hand, no_models) == [])
+            expect("the release overlay and job pass", check_config(overlay, base, flow, hand, no_models, cargo) == [])
             overlay.write_text(json.dumps({"bundle": {"resources": {}}}))
-            expect("an overlay without the file fails", check_config(overlay, base, flow, hand, no_models) != [])
+            expect("an overlay without the file fails", check_config(overlay, base, flow, hand, no_models, cargo) != [])
             overlay.write_text(json.dumps(ships))
             base.write_text(json.dumps(ships))
-            expect("the everyday config naming it fails", check_config(overlay, base, flow, hand, no_models) != [])
+            expect("the everyday config naming it fails", check_config(overlay, base, flow, hand, no_models, cargo) != [])
             base.write_text(json.dumps({"bundle": {"resources": {}}}))
             flow.write_text(good_flow.replace(f"bundle {NOTICES_CONFIG_FLAG}", "bundle"))
-            expect("a bundle step without the overlay fails", check_config(overlay, base, flow, hand, no_models) != [])
+            expect("a bundle step without the overlay fails", check_config(overlay, base, flow, hand, no_models, cargo) != [])
             flow.write_text(good_flow + "  cargo tauri build --no-bundle\n")
-            expect("a second build line without it fails", check_config(overlay, base, flow, hand, no_models) != [])
+            expect("a second build line without it fails", check_config(overlay, base, flow, hand, no_models, cargo) != [])
             flow.write_text(good_flow)
             hand.write_text(json.dumps(dict(manifest, _comment="DRAFT: a note to Jason")))
             expect("DRAFT in a _comment is not shipped and passes",
-                   check_config(overlay, base, flow, hand, no_models) == [])
+                   check_config(overlay, base, flow, hand, no_models, cargo) == [])
             hand.write_text(json.dumps(dict(manifest, source_offer=["[DRAFT: x]"])))
             expect("DRAFT in a shipped field of notices.json fails the config check",
-                   any("DRAFT" in p for p in check_config(overlay, base, flow, hand, no_models)))
+                   any("DRAFT" in p for p in check_config(overlay, base, flow, hand, no_models, cargo)))
 
             # Every model the app can download has its entry (task 187).
             curated = tmp / "curated_models.rs"
@@ -655,17 +741,39 @@ def self_test() -> int:
                  "model_tags": ["m1:3b", "m2:8b", "pub/ocr:latest"]}])
             hand.write_text(json.dumps(listed))
             expect("every model listed passes",
-                   check_config(overlay, base, flow, hand, curated) == [])
+                   check_config(overlay, base, flow, hand, curated, cargo) == [])
             missing = json.loads(json.dumps(listed))
             missing["components"][-1]["model_tags"] = ["m1:3b", "m2:8b"]
             hand.write_text(json.dumps(missing))
             expect("a model with no entry fails",
-                   any("pub/ocr:latest" in p for p in check_config(overlay, base, flow, hand, curated)))
+                   any("pub/ocr:latest" in p for p in check_config(overlay, base, flow, hand, curated, cargo)))
             stale = json.loads(json.dumps(listed))
             stale["components"][-1]["model_tags"].append("gone:1b")
             hand.write_text(json.dumps(stale))
             expect("an entry for a model the app no longer downloads fails",
-                   any("gone:1b" in p for p in check_config(overlay, base, flow, hand, curated)))
+                   any("gone:1b" in p for p in check_config(overlay, base, flow, hand, curated, cargo)))
+
+            # task 199: platforms are checked against what is linked where.
+            (tmp / "Cargo.lock").write_text('name = "cef-dll-sys"\nversion = "1.0.0+2.0.0"\n')
+
+            def with_entry(platforms, crate_name="cef-dll-sys"):
+                entry = {"name": "CEF", "licence": "BSD-3-Clause", "where": "w",
+                         "version": {"file": "Cargo.lock",
+                                     "pattern": f'name = "{crate_name}"\\nversion = "[^+"]*\\+([^"]+)"'}}
+                if platforms is not None:
+                    entry["platforms"] = platforms
+                hand.write_text(json.dumps(dict(listed, components=listed["components"] + [entry])))
+                return check_config(overlay, base, flow, hand, curated, cargo)
+
+            expect("a crate linked everywhere listed everywhere passes", with_entry(None) == [])
+            expect("a crate linked everywhere listed on every platform passes",
+                   with_entry(["linux", "windows", "macos"]) == [])
+            expect("a crate linked everywhere listed for Linux only fails",
+                   any("linked on every platform" in p for p in with_entry(["linux"])))
+            expect("a Linux-only crate may be listed for Linux only",
+                   with_entry(["linux"], "linuxonly") == [])
+            expect("an unknown platform name fails",
+                   any("unknown platform 'Linux'" in p for p in with_entry(["Linux"], "linuxonly")))
         finally:
             SPDX_DIR, REPO = saved
 
