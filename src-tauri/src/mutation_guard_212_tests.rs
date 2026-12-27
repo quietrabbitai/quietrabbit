@@ -271,3 +271,102 @@ fn w02_a_filter_call_that_does_not_finish_fails_the_search_check() {
         "only the finished call is Ok"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Step 4: the mutations run last (P12, P16, W10).
+// ---------------------------------------------------------------------------
+
+/// P12 (persistence/persona_store.rs list_personas_for_user): a user's Persona
+/// list holds only the Personas that user belongs to.
+#[tokio::test]
+async fn p12_the_persona_list_holds_only_the_users_own_personas() {
+    use crate::persistence::persona_store::{
+        create_persona_for_test, list_personas_for_user, TEST_PERSONA_KEY_HEX,
+    };
+    let _lock = crate::test_support::ENV_MUTEX.lock().await;
+    let saved = std::env::var("QR_DATA_ROOT").ok();
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("QR_DATA_ROOT", dir.path());
+    let listed = async {
+        crate::persistence::migrations::migrate_shared_db()
+            .await
+            .unwrap();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(crate::providers::utils::connect_options_unencrypted(
+                &crate::providers::utils::db_path_shared(),
+            ))
+            .await
+            .unwrap();
+        for (id, name, primary, key) in [
+            ("u-ines", "Ines", true, 1u8),
+            ("u-tomas", "Tomas", false, 2u8),
+        ] {
+            crate::auth::user_store::create_user(
+                &pool,
+                id,
+                name,
+                "admin",
+                primary,
+                b"salt1234",
+                1024,
+                1,
+                1,
+                &[key; 32],
+            )
+            .await
+            .unwrap();
+        }
+        create_persona_for_test(&pool, "p-ines", "Home", "standard", "u-ines", None)
+            .await
+            .unwrap();
+        create_persona_for_test(&pool, "p-tomas", "Work", "standard", "u-tomas", None)
+            .await
+            .unwrap();
+        list_personas_for_user(&pool, "u-ines", TEST_PERSONA_KEY_HEX)
+            .await
+            .unwrap()
+    }
+    .await;
+    match saved {
+        Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+        None => std::env::remove_var("QR_DATA_ROOT"),
+    }
+    let ids: Vec<&str> = listed.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, vec!["p-ines"]);
+}
+
+/// P16 (commands/persona.rs) and W10 (commands/web_search.rs): every command
+/// that takes a Persona id from the webview checks that the session's account
+/// belongs to it before it opens anything. A source pin: these are Tauri command
+/// bodies.
+#[test]
+fn p16_w10_persona_commands_check_membership_first() {
+    for (file, src) in [
+        (
+            "commands/persona.rs",
+            production(include_str!("commands/persona.rs")),
+        ),
+        (
+            "commands/web_search.rs",
+            production(include_str!("commands/web_search.rs")),
+        ),
+    ] {
+        for cmd in src.split("#[tauri::command]").skip(1) {
+            let name = cmd.split("fn ").nth(1).unwrap().split('(').next().unwrap();
+            let body = cmd.split("\n}\n").next().unwrap();
+            // list_personas takes no Persona id; create_persona makes a new one.
+            if !body.contains("persona_id") || name == "create_persona" {
+                continue;
+            }
+            let check = body
+                .find("require_persona_of(")
+                .unwrap_or_else(|| panic!("{file} {name}: no membership check"));
+            for later in ["writer_gate::command(", "session_key(", ".with_key("] {
+                if let Some(at) = body.find(later) {
+                    assert!(check < at, "{file} {name}: the check comes before {later}");
+                }
+            }
+        }
+    }
+}
