@@ -319,6 +319,9 @@ progress (seen: 16.7 s), so their own first-output wait includes that queue.
   load_duration are kept on LocalTiming.figures (generate_timed, generate_streamed); the
   executor turns them into the user's model speed (providers/model_speed.rs). LIVE NOT
   CHECKED: the values a real 0.40.19 sends.
+- The executor's client sends keep_alive RUN_KEEP_ALIVE ("10m") with every generate call of a
+  run, so one model's next step does not load it again after a gap. Other clients send none
+  (Ollama's 5 minutes). The resolver stays pure: nothing reads which model is loaded.
 
 ## Thinking off (items.id=1100)
 The /api/generate and /api/chat bodies carry `"think": false`, with no /api/show lookup: on 0.40.19

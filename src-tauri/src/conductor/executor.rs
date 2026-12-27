@@ -173,7 +173,11 @@ pub(crate) fn hosted_client() -> &'static HostedClient {
 }
 
 fn ollama_client() -> &'static OllamaClient {
-    OLLAMA_CLIENT.get_or_init(OllamaClient::new)
+    // items.id=1064 P3: every local call of a run keeps its model loaded for
+    // the run's next step of that model.
+    OLLAMA_CLIENT.get_or_init(|| {
+        OllamaClient::new().with_keep_alive(crate::providers::ollama_client::RUN_KEEP_ALIVE)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -15427,6 +15431,30 @@ mod tests {
                 assert_eq!(speeds[0].1.samples, 1);
                 assert!((speeds[0].1.reply_median - 20.0).abs() < 1e-9);
                 assert_eq!(speeds[0].1.load_ms, Some(1_000));
+            })
+            .await;
+        }
+
+        /// items.id=1064 P3: a run's local call asks Ollama to keep its model
+        /// loaded for the run's next step of that model.
+        #[tokio::test]
+        async fn a_runs_local_call_sends_the_run_keep_alive() {
+            let steps = vec![
+                piece("words"),
+                line(serde_json::json!({"model": "stub", "response": "", "done": true})),
+            ];
+            with_rig(steps, |pool, rig, server| async move {
+                let (out, _, _) = run_once(&rig.ctx, &pool).await;
+                assert!(out.unwrap().is_none());
+                let sent = server.captured();
+                let generate = sent
+                    .iter()
+                    .find(|r| r.json().get("prompt").is_some())
+                    .expect("the generate request");
+                assert_eq!(
+                    generate.json()["keep_alive"],
+                    serde_json::json!(crate::providers::ollama_client::RUN_KEEP_ALIVE)
+                );
             })
             .await;
         }

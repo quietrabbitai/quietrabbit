@@ -377,7 +377,21 @@ pub struct OllamaClient {
     /// [`FIRST_OUTPUT_WAIT`] and [`STALL_WAIT`]; shortened by tests.
     first_output_wait: Duration,
     stall_wait: Duration,
+    /// Sent as `keep_alive` with each generate call when set (items.id=1064
+    /// P3, [`RUN_KEEP_ALIVE`]). None: Ollama's own default.
+    keep_alive: Option<&'static str>,
 }
+
+/// items.id=1064 P3 (reload grouping; Jason's ruling D6 on items.id=1040: the
+/// resolver stays pure, so grouping is by keep_alive only). How long Ollama
+/// keeps a model loaded after a call of a Focus run. Ollama's default is five
+/// minutes; a run's next step of the same model can come later than that (a
+/// review, a park while the user approves, a long gate), and would then load
+/// the model again. Ten minutes covers those gaps for one model's consecutive
+/// steps. A step of another model is loaded as before, and Ollama's own
+/// scheduler unloads an idle model when the new one needs the memory. The
+/// models still unload when the key leaves (keep_alive 0, items.id=1029).
+pub const RUN_KEEP_ALIVE: &str = "10m";
 
 impl Default for OllamaClient {
     fn default() -> Self {
@@ -401,6 +415,16 @@ impl OllamaClient {
                 .expect("reqwest pull client build should never fail"),
             first_output_wait: FIRST_OUTPUT_WAIT,
             stall_wait: STALL_WAIT,
+            keep_alive: None,
+        }
+    }
+
+    /// This client's generate calls ask Ollama to keep the model loaded for
+    /// `keep_alive` (a duration Ollama reads, such as "10m").
+    pub fn with_keep_alive(self, keep_alive: &'static str) -> Self {
+        Self {
+            keep_alive: Some(keep_alive),
+            ..self
         }
     }
 
@@ -647,6 +671,9 @@ impl OllamaClient {
         // items.id=263: a fixed answer shape, for generate_structured only.
         if let Some(schema) = format {
             payload["format"] = schema.clone();
+        }
+        if let Some(keep_alive) = self.keep_alive {
+            payload["keep_alive"] = serde_json::json!(keep_alive);
         }
 
         let url = format!("{base}/api/generate");
@@ -2001,6 +2028,37 @@ mod tests {
             }
         );
         assert_eq!(timing.load_ms, Some(900));
+    }
+
+    /// items.id=1064 P3: a run's client asks Ollama to keep the model loaded
+    /// for the run; a plain client sends no keep_alive (Ollama's default).
+    #[tokio::test]
+    async fn a_run_client_sends_its_keep_alive_and_a_plain_one_sends_none() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let done = || {
+            ndjson(vec![line(
+                serde_json::json!({"model": "local-model", "response": "ok",
+                "done": true, "eval_count": 1}),
+            )])
+        };
+        let server = LoopbackServer::start(vec![done(), done()]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        OllamaClient::new()
+            .with_keep_alive(RUN_KEEP_ALIVE)
+            .generate(&generate_request())
+            .await
+            .unwrap();
+        OllamaClient::new()
+            .generate(&generate_request())
+            .await
+            .unwrap();
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        let sent = server.captured();
+        assert_eq!(sent[0].json()["keep_alive"], serde_json::json!("10m"));
+        assert!(sent[1].json().get("keep_alive").is_none());
     }
 
     /// items.id=1105: only the server's own load words, before any output,
