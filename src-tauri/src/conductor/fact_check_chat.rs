@@ -15,7 +15,7 @@
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 
-use crate::conductor::fact_check::{self, FactKind};
+use crate::conductor::fact_check::{self, FactKind, Unspoken};
 use crate::persistence::message_store::{self, MessageRecord, MessageStoreError};
 
 /// Above this many details the user is offered one rewrite instead of a list.
@@ -69,6 +69,10 @@ pub struct CheckRecord {
     /// version counts them the same way.
     #[serde(default)]
     pub notes_shown: bool,
+    /// items.id=1105: what else this draft was read for, so that a check of a
+    /// later version reads for the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unspoken: Option<Unspoken>,
 }
 
 impl CheckRecord {
@@ -131,6 +135,18 @@ pub fn examine(
     given: &Given<'_>,
     kept: &[String],
 ) -> Option<CheckRecord> {
+    examine_also(output_id, draft, given, kept, None)
+}
+
+/// examine(), and for a writing profile's draft the days and promises the user
+/// did not give (items.id=1105).
+pub fn examine_also(
+    output_id: &str,
+    draft: &str,
+    given: &Given<'_>,
+    kept: &[String],
+    unspoken: Option<Unspoken>,
+) -> Option<CheckRecord> {
     let allowed: Vec<&str> = given
         .user
         .iter()
@@ -139,7 +155,11 @@ pub fn examine(
         .chain(kept.iter().map(String::as_str))
         .collect();
     let mut items: Vec<CheckItem> = Vec::new();
-    for f in fact_check::check(draft, &allowed) {
+    let mut found = fact_check::check(draft, &allowed);
+    if let Some(scope) = unspoken {
+        found.extend(fact_check::unspoken(draft, &allowed, scope));
+    }
+    for f in found {
         let said_before = |v: &String| v.eq_ignore_ascii_case(&f.said);
         if kept.iter().any(said_before) || items.iter().any(|i| i.said == f.said) {
             continue;
@@ -167,6 +187,7 @@ pub fn examine(
         missing,
         state,
         notes_shown: false,
+        unspoken,
     })
 }
 
@@ -181,6 +202,21 @@ pub fn list(parts: &[String]) -> String {
 
 /// The sentence about one detail.
 pub fn question(item: &CheckItem) -> String {
+    match item.kind {
+        FactKind::When => {
+            return format!(
+                "This draft says \u{201c}{}\u{201d}, and you did not name a day.",
+                item.said
+            )
+        }
+        FactKind::Promise => {
+            return format!(
+                "This draft makes a promise you did not mention: \u{201c}{}\u{201d}",
+                item.said
+            )
+        }
+        _ => {}
+    }
     match &item.yours {
         Some(yours) => format!(
             "The draft says {}. You wrote {yours}. Which is right?",
@@ -262,6 +298,7 @@ pub async fn post(
     draft: &str,
     shown_notes: Option<&str>,
     sources: &[&str],
+    unspoken: Option<Unspoken>,
 ) -> Result<Option<CheckRecord>, MessageStoreError> {
     let history = message_store::list_messages(
         chat.user_id,
@@ -281,7 +318,7 @@ pub async fn post(
     if given.user.is_empty() {
         return Ok(None);
     }
-    let mut record = examine(output_id, draft, &given, &kept_values(&history));
+    let mut record = examine_also(output_id, draft, &given, &kept_values(&history), unspoken);
     if let Some(record) = &mut record {
         record.notes_shown = shown_notes.is_some();
     }

@@ -5303,6 +5303,21 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         (!step.truncated).then_some(step.content.as_str())
     }
 
+    /// items.id=1105: what a draft of a writing profile's pass is also read for.
+    /// None on every other pass, and for a story.
+    fn unspoken_scope(&self) -> Option<crate::conductor::fact_check::Unspoken> {
+        let profiled = self.focus_def.as_ref().is_some_and(|d| {
+            d.steps
+                .iter()
+                .filter_map(|s| s.requirement.as_ref())
+                .any(|r| r.local_model.is_some())
+        });
+        let document_type = self.launch.document_type.as_deref()?;
+        profiled
+            .then(|| crate::conductor::fact_check::Unspoken::for_document_type(document_type))
+            .flatten()
+    }
+
     /// items.id=908: compare the saved draft with what the user wrote and say in
     /// the chat what does not match (conductor::fact_check_chat). Best effort: the
     /// draft stands either way, and nothing of it is logged.
@@ -5356,6 +5371,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 draft,
                 notes.as_ref().map(|n| n.content.as_str()),
                 &library.texts().collect::<Vec<_>>(),
+                self.unspoken_scope(),
             )
             .await
             .map_err(|e| e.to_string())

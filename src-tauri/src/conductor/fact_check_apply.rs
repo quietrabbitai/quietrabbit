@@ -183,7 +183,9 @@ where
     let mut rewrites: Vec<Option<String>> = Vec::new();
     for (i, removal) in steps.removals.iter().enumerate() {
         let sentence = steps.sentence_to_reword(&draft.content, i);
-        let reworded = match &draft.local_model {
+        // items.id=1105: a sentence that is itself what has to go is deleted.
+        let whole = removal.said.iter().any(|s| s == removal.sentence.trim());
+        let reworded = match draft.local_model.as_ref().filter(|_| !whole) {
             Some(model) => rewrite(model.clone(), rewrite_prompt(&sentence, &removal.said)).await,
             None => None,
         };
@@ -324,6 +326,7 @@ async fn recheck(
         content,
         notes.as_ref().map(|n| n.content.as_str()),
         &library.texts().collect::<Vec<_>>(),
+        record.unspoken,
     )
     .await
     .map_err(store)?;

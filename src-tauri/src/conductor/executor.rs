@@ -1356,6 +1356,13 @@ impl StepExecutor {
             step.content =
                 crate::conductor::signoff::replace_label_lines(&step.content, &ctx.user_messages);
         }
+        // items.id=1105: British spelling on a writing profile's drafts, here for
+        // the same reason as the sign-off.
+        if ctx.step.requirement.as_ref().is_some_and(|r| {
+            r.local_model.is_some() && crate::conductor::signoff::writes_a_draft(&r.block_stable_id)
+        }) {
+            step.content = crate::conductor::british::for_user(&step.content, &ctx.user_messages);
+        }
         // items.id=592: the model and task type that produced this reply travel with
         // it, so the run's saved output can name them (outputs.extra_metadata).
         step.producer = Some(StepProducer {

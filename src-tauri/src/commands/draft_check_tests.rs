@@ -69,7 +69,10 @@ async fn a_typed_message_answers_only_when_it_is_an_answer() {
     )
     .await
     .unwrap();
-    post(&chat, "o1", DRAFT, None, &[]).await.unwrap().unwrap();
+    post(&chat, "o1", DRAFT, None, &[], None)
+        .await
+        .unwrap()
+        .unwrap();
     let before = said().await;
 
     assert!(!typed(&chat, &pool, "Make it shorter").await.unwrap());
@@ -129,7 +132,7 @@ async fn a_typed_answer_that_fails_is_not_left_in_the_chat() {
     .await
     .unwrap();
     // A check of a document that is not there: carrying an answer out fails.
-    post(&chat, "gone", DRAFT, None, &[])
+    post(&chat, "gone", DRAFT, None, &[], None)
         .await
         .unwrap()
         .unwrap();

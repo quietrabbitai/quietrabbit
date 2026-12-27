@@ -226,7 +226,16 @@ pub fn plan(draft: &str, record: &CheckRecord, answers: &[CheckAnswer]) -> Plan 
         if new.is_none() && answer.choice != Choice::Remove {
             continue;
         }
-        let found = places(draft, &item.said);
+        // items.id=1105: a day word and a promise are not facts the check reads,
+        // so they are found as written.
+        let found = if matches!(item.kind, FactKind::When | FactKind::Promise) {
+            draft
+                .match_indices(&item.said)
+                .map(|(i, m)| i..i + m.len())
+                .collect()
+        } else {
+            places(draft, &item.said)
+        };
         if found.is_empty() {
             continue;
         }
