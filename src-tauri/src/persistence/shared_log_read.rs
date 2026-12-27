@@ -220,6 +220,7 @@ pub async fn disclosure_aggregates(
     let marks = sql_list(&REVIEW_MARK_EVENTS);
     let approvals = sql_list(&["gate3_promotion_approved", "gate3_pf_no_spans"]);
     let took_out = took_out_predicate();
+    let unsaved = unsaved_export_predicate();
     // items.id=1086: the totals row carries no action_id, so the rows of the old
     // Library copy are grouped apart and flagged. substr, not LIKE: LIKE ignores
     // case and treats _ and % as wildcards.
@@ -232,6 +233,7 @@ pub async fn disclosure_aggregates(
              SELECT {ROW_COLUMNS}
              FROM disclosure_log
              WHERE (routing_tier > 1 OR {took_out})
+               AND NOT {unsaved}
                AND (?2 IS NULL OR created_at >= ?2))
          SELECT 'E' AS kind, day, focus_run_id, '' AS action_id, ev AS event_type, provider,
                 override_declined, {old_copy} AS old_copy, COUNT(*) AS n,
@@ -374,6 +376,7 @@ pub async fn disclosure_details(
         }
         let marks = vec!["?"; chunk.len()].join(",");
         let took_out = took_out_predicate();
+        let unsaved = unsaved_export_predicate();
         let sql = format!(
             "SELECT focus_run_id, action_id, date(created_at, ?) AS day, created_at,
                     CASE WHEN json_valid(extra_metadata)
@@ -392,6 +395,7 @@ pub async fn disclosure_details(
                     exported_file_name
              FROM disclosure_log
              WHERE (routing_tier > 1 OR {took_out})
+               AND NOT {unsaved}
                AND focus_run_id IN ({marks})
              ORDER BY created_at ASC, rowid ASC"
         );
@@ -432,6 +436,18 @@ fn took_out_predicate() -> String {
         crate::commands::shared_log_deck::sql_list(
             &crate::conductor::clipboard_copy::USER_TOOK_OUT_EVENTS
         )
+    )
+}
+
+/// items.id=908 (184-F2): the row of a file export whose file was never written,
+/// as a later row of the same run says (conductor::clipboard_copy). It stays in
+/// the log and is not listed.
+fn unsaved_export_predicate() -> String {
+    use crate::conductor::clipboard_copy::{EXPORT_ACTION_ID, EXPORT_FAILED_ACTION_ID};
+    format!(
+        "(action_id = '{EXPORT_ACTION_ID}' AND EXISTS (SELECT 1 FROM disclosure_log f
+              WHERE f.focus_run_id = disclosure_log.focus_run_id
+                AND f.action_id = '{EXPORT_FAILED_ACTION_ID}'))"
     )
 }
 

@@ -64,13 +64,14 @@ pub enum Classified {
 
 /// Written at tier 1, so the tier rule drops them. Kept as an explicit list so the
 /// every-event-has-a-sentence test can tell "excluded on purpose" from "forgotten".
-pub const EXCLUDED_BY_TIER: [&str; 1] = ["provenance_cross_persona_omitted"];
+pub const EXCLUDED_BY_TIER: [&str; 2] = ["provenance_cross_persona_omitted", "word_export_failed"];
 
 /// Every disclosure_log event_type a writer emits (read from the writers and pinned
 /// by a source scan: gate1, gate2, gate3, executor, output_scan, lifecycle).
-pub const DISCLOSURE_EVENTS: [&str; 30] = [
+pub const DISCLOSURE_EVENTS: [&str; 31] = [
     "clipboard_copy",
     "word_export",
+    "word_export_failed",
     "gate1_pass",
     "gate2_contamination_detected",
     "gate3_tier_ceiling_block",
