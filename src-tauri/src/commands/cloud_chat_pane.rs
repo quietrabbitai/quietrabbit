@@ -282,6 +282,16 @@ pub struct PaneFieldKindPayload {
     pub seq: u32,
 }
 
+/// items.id=1076: where a sensitive box is typed: into a hidden password box,
+/// or, where the input path cannot be told it is one (XIM), into no box at all,
+/// so that no input method gets the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "lowercase")]
+pub enum PasswordRoute {
+    Field,
+    Off,
+}
+
 /// items.id=234: `cloud-chat-popup-opened` event payload -- emitted the moment
 /// `pane_host.rs`'s `drain_popup_requests` resolves and inserts a new
 /// `PopupState` (immediately, not gated on the popup's first paint, so the
@@ -955,6 +965,10 @@ pub(crate) async fn open_cloud_chat_panes_unguarded(
                 "provider '{display_name}' has no launch_url -- cannot open a pane for it"
             ));
         };
+        // items.id=1076, debug builds only: a made-up page on this computer
+        // instead of the provider's, for the hand check (scripts/rig).
+        #[cfg(debug_assertions)]
+        let launch_url = crate::rig_hooks::pane_page().unwrap_or(launch_url);
 
         let login_hosts_json = read_login_hosts(&pool, &provider_id).await?;
         let login_hosts =
@@ -1688,6 +1702,40 @@ pub async fn pane_field_kind(
         kind: FieldKind::Sensitive,
         seq: 0,
     })
+}
+
+/// items.id=1076: how a sensitive box is typed on this computer. `Off` when it
+/// cannot be told.
+#[tauri::command]
+#[specta::specta]
+pub async fn pane_password_route(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    app_handle: tauri::AppHandle,
+) -> Result<PasswordRoute, String> {
+    // items.id=638: the session guard, before anything else.
+    crate::auth::session::require_session(&key_registry).await?;
+    #[cfg(target_os = "linux")]
+    {
+        let Some(window) = app_handle.get_webview_window("main") else {
+            return Ok(PasswordRoute::Off);
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        crate::webview_preedit::ask_if_passwords_are_marked(&window, move |marked| {
+            // A send error means this command is gone: nothing to tell.
+            let _ = tx.send(marked);
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(match rx.await {
+            Ok(true) => PasswordRoute::Field,
+            _ => PasswordRoute::Off,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Windows and macOS webviews mark a password box themselves (not run).
+        let _ = app_handle;
+        Ok(PasswordRoute::Field)
+    }
 }
 
 #[cfg(test)]

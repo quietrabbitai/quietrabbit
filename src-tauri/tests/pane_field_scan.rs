@@ -194,6 +194,8 @@ fn the_helper_and_both_browsers_are_wired() {
     );
     assert_eq!(count("field_kind::forget(key, false, generation);"), 1);
     assert_eq!(count("field_kind::forget(key, true, generation);"), 1);
+    // A browser just made says it is not known.
+    assert_eq!(count("surface.announce();"), 1);
     let flat: String = render.split_whitespace().collect();
     assert!(flat.contains("field_surface(&app_handle,&pane_key,false,render_handler.generation())"));
     assert!(flat.contains(

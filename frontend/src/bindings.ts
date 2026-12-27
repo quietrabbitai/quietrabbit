@@ -864,6 +864,11 @@ export const commands = {
 	 *  `cloud-chat-field-kind` event.
 	 */
 	paneFieldKind: (providerId: string, popup: boolean) => typedError<PaneFieldKindPayload, string>(__TAURI_INVOKE("pane_field_kind", { providerId, popup })),
+	/**
+	 *  items.id=1076: how a sensitive box is typed on this computer. `Off` when it
+	 *  cannot be told.
+	 */
+	panePasswordRoute: () => typedError<PasswordRoute, string>(__TAURI_INVOKE("pane_password_route")),
 	sendMessage: (request: SendMessageRequest) => typedError<MessageInfo[], string>(__TAURI_INVOKE("send_message", { request })),
 	listMessages: (personaId: string, contextKey: string) => typedError<MessageInfo[], string>(__TAURI_INVOKE("list_messages", { personaId, contextKey })),
 	/**  The buttons of one check message, all answered in one go. */
@@ -3055,6 +3060,13 @@ export type PaneRectFraction = {
  *  formats, never pre-formatted text.
  */
 export type ParamValue = boolean | number | string;
+
+/**
+ *  items.id=1076: where a sensitive box is typed: into a hidden password box,
+ *  or, where the input path cannot be told it is one (XIM), into no box at all,
+ *  so that no input method gets the keys.
+ */
+export type PasswordRoute = "field" | "off";
 
 /**
  *  IPC-safe projection of an entity_facts row pending cross-Persona

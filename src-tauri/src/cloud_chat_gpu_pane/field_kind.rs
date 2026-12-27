@@ -177,6 +177,14 @@ impl FieldSurface {
         self.tell(changed);
     }
 
+    /// Says what a browser just made is: not known. Without it a view still
+    /// holding the last browser's "ordinary" would hear nothing until a change,
+    /// and a first password box is no change.
+    pub fn announce(&self) {
+        let kind = lock_recover(&self.state).kind;
+        self.tell(Some(kind));
+    }
+
     fn tell(&self, changed: Option<FieldKind>) {
         let Some(kind) = changed else {
             return;
@@ -251,6 +259,20 @@ mod tests {
         assert_eq!(s.reset(), Some(Sensitive));
         assert_eq!(s.reset(), None);
         assert_eq!(s.report("main", page_field::LEFT, now), None);
+    }
+
+    #[test]
+    fn a_new_browser_says_it_is_not_known() {
+        let told: Arc<Mutex<Vec<FieldKind>>> = Arc::default();
+        let sink = told.clone();
+        let surface = FieldSurface::new(
+            "field-test-new".to_owned(),
+            false,
+            20,
+            Arc::new(move |p| lock_recover(&sink).push(p.kind)),
+        );
+        surface.announce();
+        assert_eq!(*lock_recover(&told), [Sensitive]);
     }
 
     #[test]

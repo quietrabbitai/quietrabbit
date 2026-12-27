@@ -304,4 +304,5 @@ the registry, mark the row applied. Which key group.db is under is found by open
 - Limits: an input method may ignore the mark; XIM carries none (the AppImage's input path is not checked);
   on a Wayland session without GTK_IM_MODULE, GTK 3 sends surrounding text for a password box too (read in
   source), marked sensitive. Windows, macOS, IBus and screen readers are not verified. Passwords typed in
-  Cloud Chat panes are NOT covered (their hidden textarea, PaneTextTarget).
+  Cloud Chat panes are covered on their own, by the kind of the focused box in the page (items.id=1076,
+  cloud-chat-pane-input.md "Which field has the keyboard").

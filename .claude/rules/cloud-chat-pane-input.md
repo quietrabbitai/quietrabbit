@@ -45,10 +45,10 @@ paths:
   `value` for the answer to a last F24 key-up. A new step there does the same.
 
 ### Composed text (items.id=1076)
-- Each pane and popup is typed into through a hidden textarea
-  (`PaneTextTarget`), so an input method has a real field. A pointer-down on
-  the hit layer focuses it; `onMouseDown` there is prevented, or the webview
-  takes the focus back. What its events send is `paneText.ts`.
+- Each pane and popup is typed into through hidden fields in QR's own webview (`PaneTextTarget`), so
+  an input method has a real field. A pointer-down on the hit layer focuses one; `onMouseDown` there
+  is prevented, or the webview takes the focus back. What their events send, and which has the
+  keyboard, is `paneText.ts` ("Which field" below).
 - wry switches preedit off on every webview. On X11 the composed text then
   stands only in the input method's window: no box or pane gets it and a click
   elsewhere loses it. `webview_preedit::restore_on_x11` switches it back on for
@@ -85,8 +85,8 @@ paths:
 ### Kind of the focused box (items.id=1076)
 - `cloud-chat-field-kind` (provider id, popup flag, `ordinary` or `sensitive`, `seq`) says what the
   focused box in the page is; `pane_field_kind` answers the same for a view mounted later. Of the two,
-  the higher `seq` wins. NOT YET USED by the frontend: sensitive boxes are still typed into the hidden
-  textarea until that is built.
+  the higher `seq` wins. A browser just made says `sensitive` at once: a view may still hold the last
+  browser's `ordinary`, and a first password box would be no change.
 - Sensitive: a password box, `autocomplete` current-password, new-password or one-time-code, a box
   that was a password box earlier in the page (the eye button), anything not editable, and unknown.
   A plain text or tel box that takes a code cannot be told apart.
@@ -96,6 +96,22 @@ paths:
   when a focused cross-site frame is removed. The main frame's "nothing focused" can arrive after a
   child frame's box. A click in the box that already has the focus says nothing.
 - The virtual-keyboard request cannot replace it: a password box and a text box both report DEFAULT.
+- ACCEPTED LIMIT (Jason, 2026-12-26): a text box a script turns into a password box while it has the
+  focus stays `ordinary` until the focus moves.
+
+### Which field has the keyboard (items.id=1076)
+- Ordinary: the textarea. Sensitive or unknown: a hidden `input type=password`. Where
+  `pane_password_route` answers `off`: a bare element no input method works on; keys still reach the
+  page, dead keys and Compose do not. Until both answers arrive it is the bare element.
+- `off` means the GTK input method is `xim` or cannot be told (webview_preedit.rs). XIM carries no
+  password mark: over it Fcitx composed Pinyin into a password box. The answer comes from a new
+  GtkIMMulticontext, which chooses as the webview's does (seen for xim, fcitx, fcitx5, simple).
+- Sensitive: no composing step goes to CEF, only the finished character. Fcitx reports a half-typed
+  accent in a password box as a dot.
+- A move is not a leave: held keys stay, a live composition is finished first, and only the field that
+  has the keyboard is heard (Fcitx commits into the old one as it loses focus). A move to the textarea
+  waits for a half-typed accent. A move takes the keyboard only if one of the three had it.
+- A click never changes the kind: one in the box that already has the focus reports nothing.
 
 ### Frame pacing and popups inside popups (items.id=1076)
 - A popup is paced by CEF (`render::configure_popup`), a pane by QR

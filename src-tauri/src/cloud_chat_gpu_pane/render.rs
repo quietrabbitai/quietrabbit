@@ -1846,7 +1846,7 @@ fn field_surface(
 ) -> FieldSurface {
     use tauri::Emitter;
     let app_handle = app_handle.clone();
-    FieldSurface::new(
+    let surface = FieldSurface::new(
         pane_key.clone(),
         popup,
         generation,
@@ -1857,7 +1857,9 @@ fn field_surface(
                 );
             }
         }),
-    )
+    );
+    surface.announce();
+    surface
 }
 
 /// items.id=1076: tells the frontend where the composed text ends.

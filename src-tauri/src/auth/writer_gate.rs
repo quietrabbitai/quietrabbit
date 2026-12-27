@@ -1526,6 +1526,10 @@ mod tests {
             "takes KeyRegistry only for the session guard: reads the pane host's popup rects, writes nothing",
         ),
         (
+            "cloud_chat_pane::pane_password_route",
+            "takes KeyRegistry only for the session guard: asks GTK which input method is in use, writes nothing",
+        ),
+        (
             "cloud_chat_pane::pane_field_kind",
             "takes KeyRegistry only for the session guard: reads the focused box's kind from memory, writes nothing",
         ),
