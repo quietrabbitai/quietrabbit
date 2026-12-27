@@ -8,10 +8,10 @@
 // webviews offer no saving (WebKitGTK and WKWebView have no save prompt of
 // their own in an app; WebView2's password saving is off unless switched on).
 
-import { useId, type ClipboardEvent, type DragEvent } from 'react'
+import { useId, type ClipboardEvent, type DragEvent, type KeyboardEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { TypedSecret } from './TypedSecret'
-import { pasteInto, typedView } from './typedSecretRules.ts'
+import { endWord, enterAction, pasteInto, typedView } from './typedSecretRules.ts'
 
 export interface RecoveryWordsFieldProps {
   id: string
@@ -28,15 +28,33 @@ export function RecoveryWordsField({ id, value, onValueChange, single = false, d
   const typedId = `${useId()}-typed`
   const view = typedView(value, single ? 'word' : 'words', disabled)
 
-  // Pasted and dropped text is put in by hand: left to the webview, a line break
-  // may be removed from a password box and join two words.
-  const insert = (input: HTMLInputElement, pasted: string) => {
-    const end = input.value.length
-    const next = pasteInto(input.value, input.selectionStart ?? end, input.selectionEnd ?? end, pasted)
+  const put = (input: HTMLInputElement, next: { value: string; caret: number }) => {
     input.value = next.value
     input.setSelectionRange(next.caret, next.caret)
     onValueChange(next.value)
   }
+  const selection = (input: HTMLInputElement) => {
+    const end = input.value.length
+    return [input.selectionStart ?? end, input.selectionEnd ?? end] as const
+  }
+
+  // In the phrase box Enter ends a word; only the button submits.
+  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    const { key, keyCode, ctrlKey, altKey, metaKey } = event
+    const action = enterAction(
+      { key, keyCode, ctrlKey, altKey, metaKey, isComposing: event.nativeEvent.isComposing },
+      single,
+    )
+    if (action === 'leave') return
+    event.preventDefault()
+    const input = event.currentTarget
+    if (action === 'endWord') put(input, endWord(input.value, ...selection(input)))
+  }
+
+  // Pasted and dropped text is put in by hand: left to the webview, a line break
+  // may be removed from a password box and join two words.
+  const insert = (input: HTMLInputElement, pasted: string) =>
+    put(input, pasteInto(input.value, ...selection(input), pasted))
   const handlePaste = (event: ClipboardEvent<HTMLInputElement>) => {
     event.preventDefault()
     const pasted = event.clipboardData.getData('text/plain')
@@ -55,6 +73,7 @@ export function RecoveryWordsField({ id, value, onValueChange, single = false, d
         type="password"
         value={value}
         onChange={(event) => onValueChange(event.target.value)}
+        onKeyDown={handleKeyDown}
         onPaste={handlePaste}
         onDrop={handleDrop}
         autoComplete="off"

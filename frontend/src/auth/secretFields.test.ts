@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
-import { joinPasted, pasteInto, typedView } from './typedSecretRules.ts'
+import { endWord, enterAction, joinPasted, pasteInto, typedView } from './typedSecretRules.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const src = path.join(here, '..')
@@ -39,6 +39,31 @@ for (const [value, start, end, pasted, want] of [
   assert.equal(pasteInto(value, start, end, pasted).value, want, `${value} ${start} ${end} ${pasted}`)
 }
 
+// -- Enter ends a word in the recovery box and never submits it ----------------
+for (const [value, start, end, want, caret] of [
+  ['zebra', 5, 5, 'zebra ', 6], // at the end
+  ['zebrawalnut', 5, 5, 'zebra walnut', 6], // in the middle
+  ['zebra xxx orbit', 6, 9, 'zebra orbit', 6], // over a selection
+  ['zebraxxxorbit', 5, 8, 'zebra orbit', 6],
+  ['zebra ', 6, 6, 'zebra ', 6], // a space before: no second one
+  ['zebra walnut', 5, 5, 'zebra walnut', 6], // a space after: step over it
+  ['', 0, 0, '', 0], // empty box
+  ['zebra', 0, 5, '', 0],
+  ['zebra', 0, 0, ' zebra', 1],
+] as const) {
+  assert.deepEqual(endWord(value, start, end), { value: want, caret }, `${value} ${start} ${end}`)
+}
+const enter = { key: 'Enter', keyCode: 13, isComposing: false, ctrlKey: false, altKey: false, metaKey: false }
+assert.equal(enterAction(enter, false), 'endWord')
+assert.equal(enterAction({ ...enter, metaKey: true }, false), 'endWord') // it submits, and was a line break
+assert.equal(enterAction({ ...enter, altKey: true }, false), 'block') // it submits, and was nothing
+assert.equal(enterAction({ ...enter, ctrlKey: true }, false), 'leave') // it does not submit
+assert.equal(enterAction({ ...enter, isComposing: true }, false), 'leave')
+assert.equal(enterAction({ ...enter, keyCode: 229 }, false), 'leave')
+assert.equal(enterAction({ ...enter, key: 'a' }, false), 'leave')
+// The word check keeps Enter as it is.
+for (const event of [enter, { ...enter, altKey: true }]) assert.equal(enterAction(event, true), 'leave')
+
 // -- what shows under a box ----------------------------------------------------
 assert.deepEqual(typedView('zebra  Walnut ', 'words', false), { kind: 'words', words: ['zebra', 'Walnut'] })
 // One word of the word check: no number, so none contradicts "Word 7".
@@ -62,6 +87,9 @@ for (const [name, text] of [['RecoveryWordsField', recovery], ['PasswordField', 
 assert.match(recovery, /autoComplete="off"/)
 assert.match(recovery, /onPaste=\{[\s\S]*onDrop=\{/)
 assert.match(recovery, /pasteInto\(/)
+// Enter: the field stops the submit before anything else.
+assert.match(recovery, /onKeyDown=\{handleKeyDown\}/)
+assert.match(recovery, /if \(action === 'leave'\) return\s+event\.preventDefault\(\)/)
 // The eye button: masked again on submit, and nothing shows while disabled.
 assert.match(password, /addEventListener\('submit', mask\)/)
 assert.match(password, /const revealed = shown && !disabled/)

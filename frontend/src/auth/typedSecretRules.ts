@@ -27,6 +27,39 @@ export function pasteInto(value: string, start: number, end: number, pasted: str
   return { value: value.slice(0, start) + text + value.slice(end), caret: start + text.length }
 }
 
+/** The keydown fields `enterAction` reads. */
+export interface KeyPress {
+  key: string
+  keyCode: number
+  isComposing: boolean
+  ctrlKey: boolean
+  altKey: boolean
+  metaKey: boolean
+}
+
+/** What a key press in the recovery box does. Enter must never submit there:
+ *  people press it between the words they copy. `endWord`: it did a line break
+ *  in the old text area. `block`: Alt+Enter did nothing there but submits a
+ *  password box. Ctrl+Enter does not submit (seen in WebKitGTK). A key of an
+ *  input method's composition, and the one-word box, are left alone. */
+export function enterAction(press: KeyPress, single: boolean): 'endWord' | 'block' | 'leave' {
+  if (single || press.key !== 'Enter' || press.isComposing || press.keyCode === 229 || press.ctrlKey) return 'leave'
+  return press.altKey ? 'block' : 'endWord'
+}
+
+/** The box after Enter over the selection, and the caret: the word before is
+ *  ended by one space. No second space beside one already there, and nothing in
+ *  an empty box. */
+export function endWord(value: string, start: number, end: number): { value: string; caret: number } {
+  const before = value.slice(0, start)
+  const after = value.slice(end)
+  if (before === '' && after === '') return { value: '', caret: 0 }
+  const spaceBefore = before !== '' && joinPasted(before.slice(-1)) === ' '
+  const spaceAfter = after !== '' && joinPasted(after[0]) === ' '
+  if (spaceBefore) return { value: before + (spaceAfter ? after.slice(1) : after), caret: start }
+  return { value: before + (spaceAfter ? after : ` ${after}`), caret: start + 1 }
+}
+
 /** `words`: the recovery phrase, numbered. `word`: one word of the word check,
  *  plain, so no number contradicts its "Word 7" label. `password`: as typed. */
 export type TypedKind = 'words' | 'word' | 'password'

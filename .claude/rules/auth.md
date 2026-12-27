@@ -292,6 +292,8 @@ the registry, mark the row applied. Which key group.db is under is found by open
   under it (TypedSecret.tsx). Never switch the type to show text.
 - Recovery words: RecoveryWordsField.tsx only (the 24-word boxes and the word check). Words show while typed,
   numbered; one word of the check has no number. PasswordField.tsx: the eye button shows the text under the box.
+- In the 24-word box Enter ends the word and never submits (people press it between words); the word check keeps
+  Enter.
 - Nothing shows under a disabled box. No live region and no `aria-describedby` on that text (`aria-details`),
   not selectable, it wraps.
 - Paste and drop into the recovery box are put in by the field (typedSecretRules.pasteInto): line breaks, tabs
