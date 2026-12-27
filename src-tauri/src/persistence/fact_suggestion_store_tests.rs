@@ -174,9 +174,16 @@ async fn a_newer_value_replaces_the_older_and_a_saved_fact_is_not_listed() {
     let rows = listed().await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].value.as_deref(), Some("midwife"));
-    notice_one(OTHER_CHAT, "m3", fact("job", "Midwife")).await;
+    let before = listed().await[0].id;
+    let again = notice_one(OTHER_CHAT, "m3", fact("job", "Midwife")).await;
+    assert_eq!(
+        (again.added, again.replaced, again.skipped),
+        (0, 0, 1),
+        "the same value again is not a new suggestion"
+    );
     let rows = listed().await;
     assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, before, "the same row moves");
     assert_eq!(
         (rows[0].chat_id.as_str(), rows[0].message_id.as_deref()),
         (OTHER_CHAT, Some("m3"))

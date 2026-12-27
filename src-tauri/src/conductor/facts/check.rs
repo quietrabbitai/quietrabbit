@@ -300,6 +300,19 @@ mod tests {
         assert_eq!(kept.facts[0].held, Some(Kind::CardNumber));
     }
 
+    /// A secret the label names, in words the patterns do not read in the quote
+    /// ("door code"), is still never offered: the label check alone catches it.
+    #[test]
+    fn a_secret_named_only_by_its_label_is_never_offered() {
+        let said = "The door code at work is 4417.";
+        let kept = screen(
+            said,
+            vec![raw("door code at work is 4417", "office door pin", "4417")],
+        );
+        assert!(kept.facts.is_empty());
+        assert_eq!(kept.not_saved, vec![Kind::Pin]);
+    }
+
     #[test]
     fn the_same_fact_twice_is_offered_once() {
         let kept = screen(
