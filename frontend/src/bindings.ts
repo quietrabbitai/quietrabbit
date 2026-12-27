@@ -1130,6 +1130,8 @@ export const commands = {
 	deleteLocalModel: (id: string) => typedError<null, string>(__TAURI_INVOKE("delete_local_model", { id })),
 	getProviderDisclosure: (providerId: string, modelId: string | null, sensitivePersona: boolean) => typedError<ProviderDisclosure, string>(__TAURI_INVOKE("get_provider_disclosure", { providerId, modelId, sensitivePersona })),
 	recordProviderConsent: (request: RecordConsentRequest) => typedError<ConsentResult, string>(__TAURI_INVOKE("record_provider_consent", { request })),
+	listModelUpdates: () => typedError<ModelUpdateView[], string>(__TAURI_INVOKE("list_model_updates")),
+	respondModelUpdate: (request: RespondModelUpdateRequest) => typedError<ModelUpdateAnswer, string>(__TAURI_INVOKE("respond_model_update", { request })),
 	setLimit: (request: SetLimitRequest) => typedError<{
 	id: string,
 	metric: LimitMetric,
@@ -2844,6 +2846,22 @@ export type ModeAlternativeView = {
 	reason: string,
 };
 
+export type ModelChangeView = {
+	/**
+	 *  privacy_training, privacy_retention, privacy_retention_days,
+	 *  privacy_request_options, price_input, price_output, price_tiers,
+	 *  context_window or output_limit.
+	 */
+	kind: string,
+	worse: boolean,
+	/**
+	 *  Plain values: true or false, a whole number (days, tokens, micro-USD per
+	 *  million tokens), unstated or none.
+	 */
+	old: string,
+	new: string,
+};
+
 export type ModelPriceDto = {
 	/**
 	 *  `price_state.known | unknown | stale`. `stale` is the "estimate may be
@@ -2861,6 +2879,37 @@ export type ModelPriceDto = {
 	is_free: boolean,
 	/**  The user's own price is in force. */
 	overridden: boolean,
+};
+
+export type ModelUpdateAnswer = {
+	/**  kept, updated or accepted. */
+	outcome: string,
+	/**  Stored selections moved to the new model (update). */
+	selections_moved: number,
+};
+
+export type ModelUpdateView = {
+	provider_id: string,
+	/**  new_version or own_change. */
+	kind: string,
+	from_model: string,
+	to_model: string,
+	/**  Worst first. */
+	changes: ModelChangeView[],
+	/**  Update or Accept needs privacy_ticked. */
+	privacy_worse: boolean,
+	price_higher: boolean,
+	from_retires_at: string | null,
+	/**  Runs that need the old model wait for the answer. */
+	blocked: boolean,
+	/**  What respond_model_update must be given back with update or accept. */
+	attributes_hash: string,
+	/**
+	 *  The answers this summary takes: keep and update for a new version
+	 *  (keep only while the vendor offers the old model), accept for an own
+	 *  change.
+	 */
+	answers: string[],
 };
 
 export type MySharingCode = {
@@ -3749,6 +3798,18 @@ export type ResolverAnswerView = {
 	est_cost_micros: string | null,
 	required_bar: string | null,
 	reason: string | null,
+};
+
+export type RespondModelUpdateRequest = {
+	provider_id: string,
+	from_model: string,
+	to_model: string,
+	/**  keep, update or accept. */
+	answer: string,
+	/**  The summary's attributes_hash (update and accept). */
+	attributes_hash: string | null,
+	/**  The user ticked the worse privacy line. */
+	privacy_ticked?: boolean,
 };
 
 export type ResumeRunRequest = {

@@ -254,6 +254,8 @@ fn command_builder() -> Builder<tauri::Wry> {
         // decisions.id=875, spec Part 8d-8e)
         commands::provider_spend::get_provider_disclosure,
         commands::provider_spend::record_provider_consent,
+        commands::model_updates::list_model_updates,
+        commands::model_updates::respond_model_update,
         commands::provider_spend::set_limit,
         commands::provider_spend::list_limits,
         commands::provider_spend::get_usage_summary,

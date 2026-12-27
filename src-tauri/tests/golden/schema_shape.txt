@@ -186,6 +186,13 @@ TABLE model_speed
   model TEXT notnull=1 pk=1 default=None
   samples_json TEXT notnull=1 pk=0 default=None
   updated_at TEXT notnull=1 pk=0 default=None
+TABLE model_update_choice
+  provider_id TEXT notnull=1 pk=1 default=None
+  from_model TEXT notnull=1 pk=2 default=None
+  to_model TEXT notnull=1 pk=0 default=None
+  answer TEXT notnull=1 pk=0 default=None
+  terms_hash TEXT notnull=1 pk=0 default=None
+  answered_at TEXT notnull=1 pk=0 default=None
 TABLE persona_import_aliases
   source_persona_id TEXT notnull=0 pk=1 default=None
   persona_id TEXT notnull=1 pk=0 default=None

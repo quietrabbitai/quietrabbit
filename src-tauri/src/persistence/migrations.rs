@@ -202,6 +202,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/keys_013.sql"),
     },
     SchemaFile {
+        prefix: "keys",
+        version: 14,
+        sql: include_str!("../../schema/keys_014.sql"),
+    },
+    SchemaFile {
         prefix: "messages",
         version: 1,
         sql: include_str!("../../schema/messages_001.sql"),
@@ -4798,8 +4803,9 @@ mod tests {
         // recovery phrases). items.id=1038: keys_010.sql added a tenth (sharing
         // identity, checked codes, share keys). items.id=731: keys_011.sql an
         // eleventh (consent per model). items.id=756: keys_012.sql a twelfth and
-        // keys_013.sql a thirteenth.
-        assert_eq!(result.expect("migration must apply cleanly"), 13);
+        // keys_013.sql a thirteenth. items.id=1085: keys_014.sql a fourteenth
+        // (the answers to a newer model version).
+        assert_eq!(result.expect("migration must apply cleanly"), 14);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -4828,6 +4834,7 @@ mod tests {
             "user_local_models",
             "model_speed",
             "recovery_confirmations",
+            "model_update_choice",
         ] {
             assert!(table_exists(&mut conn, table).await, "{table} must exist");
         }
@@ -8273,7 +8280,7 @@ mod tests {
             .iter()
             .map(|s| s.version)
             .collect();
-        assert_eq!(listed, (1..=13).collect::<Vec<u32>>());
+        assert_eq!(listed, (1..=14).collect::<Vec<u32>>());
         let tmp = tempfile::tempdir().unwrap();
         let mut conn = keys_v9_with_double_preferred(&tmp.path().join("integration_keys.db")).await;
         run_migrations_with_steps(
@@ -8288,13 +8295,14 @@ mod tests {
         let applied = run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
             .await
             .unwrap();
-        assert_eq!(applied, 2);
+        // 12 and 13 (items.id=756), and 14 (items.id=1085).
+        assert_eq!(applied, 3);
         let recorded: Vec<i64> =
             sqlx::query_scalar("SELECT version FROM schema_version ORDER BY version")
                 .fetch_all(&mut conn)
                 .await
                 .unwrap();
-        assert_eq!(recorded, (1..=13).collect::<Vec<i64>>());
+        assert_eq!(recorded, (1..=14).collect::<Vec<i64>>());
         conn.close().await.unwrap();
     }
 

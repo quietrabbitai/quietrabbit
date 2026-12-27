@@ -50,6 +50,8 @@ const TABLES: &[(&str, Carry)] = &[
     // Agrees to nothing (consent is still judged), and without it a moved
     // catalog default would move the person.
     ("model_followed", Carry::All),
+    // items.id=1085: an answer about a newer version. Agrees to nothing.
+    ("model_update_choice", Carry::All),
     (
         "provider_limits",
         Carry::Set(&[("approves_unattended", "0")]),

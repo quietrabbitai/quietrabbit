@@ -20,5 +20,6 @@ pub mod estimate;
 #[cfg(test)]
 pub(crate) mod fixtures;
 pub mod gate;
+pub mod model_updates;
 pub mod money;
 pub mod price;
