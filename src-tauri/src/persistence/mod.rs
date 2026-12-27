@@ -21,6 +21,7 @@ pub mod entity_store;
 pub mod export_event_store;
 pub mod fact_policy_store;
 pub mod fact_proposal;
+pub mod fact_suggestion_store;
 pub mod facts_stop_store;
 pub mod facts_view_store;
 pub mod focus_composition_store;
