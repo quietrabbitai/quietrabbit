@@ -698,6 +698,30 @@ async fn a_licence_follows_one_redirect_to_storage_and_names_the_host() {
     assert_eq!(storage.captured()[0].path, "/blobs/abc?X-Signature=fixture");
 }
 
+/// task 199 (review of items.id=1062): the storage hop carries nothing from the
+/// registry request. reqwest sets a Referer on a redirect by default, and the
+/// registry URL names the model, which only the registry may see (D7, ruling of
+/// 2026-12-26). No User-Agent, Authorization or Cookie either.
+#[tokio::test]
+async fn the_storage_hop_sends_no_referer_or_credentials() {
+    let text: &[u8] = b"Fixture licence, served from storage.\n";
+    let m = manifest_with(&[text]);
+    let storage = LoopbackServer::start(vec![Canned::bytes(200, text.to_vec())]);
+    let target = format!("{}/blobs/abc?X-Signature=fixture", storage.base());
+    let server = LoopbackServer::start(vec![
+        Canned::bytes(307, Vec::new()).with_header("Location", &target)
+    ]);
+    client_with_storage(&server, &storage)
+        .fetch_licences(&name("fixture-model:tag"), &m)
+        .await
+        .expect("one storage hop is followed");
+    let hop = &storage.captured()[0];
+    assert_eq!(hop.header("referer"), None, "no Referer naming the model");
+    assert_eq!(hop.header("user-agent"), None);
+    assert_eq!(hop.header("authorization"), None);
+    assert_eq!(hop.header("cookie"), None);
+}
+
 #[tokio::test]
 async fn same_host_hops_on_the_registry_then_the_storage_hop_are_followed() {
     let text: &[u8] = b"Fixture licence.";
@@ -936,6 +960,11 @@ fn the_production_client_is_https_only_on_the_fixed_host() {
         "both production clients are HTTPS only"
     );
     assert!(ctor.contains(".timeout(TOTAL_TIMEOUT)"));
+    assert_eq!(
+        ctor.matches(".referer(false)").count(),
+        2,
+        "neither production client sends a Referer on a redirect (task 199)"
+    );
     assert!(
         !ctor.contains("no_proxy"),
         "production honours proxy settings"

@@ -12,7 +12,9 @@
 // path can only hold what that parser accepted: a name of [a-z0-9._-], a tag of
 // [A-Za-z0-9._-], no '/', no '@', no host. The host is fixed. A redirect is
 // followed only to the same scheme, host and port (at most MAX_REDIRECTS hops);
-// anything else fails. No query string, no token, no User-Agent, no cookie.
+// anything else fails. No query string, no token, no User-Agent, no cookie,
+// and no Referer on any redirect, so the storage hop never learns the model
+// name from the registry URL (task 199).
 // The request shows the registry the model name and the user's address; the
 // preview has to say so (Jason's ruling D7, 2026-12-19).
 //
@@ -275,6 +277,7 @@ impl RegistryClient {
         let base = Url::parse(REGISTRY_BASE).expect("registry_manifest: base parses");
         let http = Client::builder()
             .https_only(true)
+            .referer(false)
             .redirect(same_origin_redirects(base.clone()))
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
@@ -283,6 +286,7 @@ impl RegistryClient {
             .expect("registry_manifest: reqwest client must build");
         let licence_http = Client::builder()
             .https_only(true)
+            .referer(false)
             .redirect(licence_redirects(base.clone(), StorageRule::Ollama))
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
@@ -321,6 +325,7 @@ impl RegistryClient {
         let build = |policy| {
             Client::builder()
                 .no_proxy()
+                .referer(false)
                 .redirect(policy)
                 .connect_timeout(Duration::from_secs(5))
                 .read_timeout(total)
