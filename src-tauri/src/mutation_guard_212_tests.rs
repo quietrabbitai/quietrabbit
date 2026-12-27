@@ -37,3 +37,237 @@ fn h19_an_unfinished_high_risk_check_blocks_the_review() {
         assert!(!arm.contains(open), "no way past the error: {open}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Behaviour tests (each proved against its mutation by the QR_MUT switch build
+// and passing on main).
+// ---------------------------------------------------------------------------
+
+use crate::conductor::privacy::high_risk::{self, Kind};
+
+fn kinds_in(text: &str) -> Vec<Kind> {
+    high_risk::locate_all(text)
+        .into_iter()
+        .map(|h| h.kind)
+        .collect()
+}
+
+/// H04 (high_risk.rs card_brand): a 19-digit Visa number is a card number.
+/// Written as one word, so no shorter prefix can be taken for it.
+#[test]
+fn h04_a_19_digit_visa_number_is_found() {
+    assert!(kinds_in("Charge it to 4539148803436460003 please").contains(&Kind::CardNumber));
+}
+
+/// H10 (high_risk.rs uk_ni_at): a UK National Insurance number may end in D.
+#[test]
+fn h10_a_national_insurance_number_ending_in_d_is_found() {
+    let text = "my NI is JM123456D, thanks";
+    let at = text.find("JM").unwrap();
+    assert!(
+        high_risk::locate_all(text)
+            .iter()
+            .any(|h| h.start == at && h.end == at + 9),
+        "{:?}",
+        high_risk::locate_all(text)
+    );
+}
+
+/// H12 (high_risk.rs secret_value_after): "my password was X" names a password.
+#[test]
+fn h12_a_password_after_was_is_found() {
+    assert!(
+        kinds_in("my old password was Rm4vexed2031 but I changed it").contains(&Kind::Password)
+    );
+}
+
+/// H13 (high_risk.rs pin_at): a PIN of 7 or 8 digits in one group is a PIN.
+#[test]
+fn h13_a_seven_and_an_eight_digit_pin_are_found() {
+    for text in ["my bank PIN is 4827193", "the door PIN is 48271936"] {
+        assert!(kinds_in(text).contains(&Kind::Pin), "{text}");
+    }
+}
+
+/// F05 (high_risk.rs check_fact): a value saved under "password" is a password
+/// whatever its length, so it is not saved.
+#[test]
+fn f05_a_short_password_is_still_a_password() {
+    assert_eq!(
+        high_risk::check_fact("password", "Qx7a").count(Kind::Password),
+        1
+    );
+}
+
+/// F08 (held_fact_store judge): the strictest treatment wins, so a value that
+/// holds a card number and a password is not saved at all.
+#[test]
+fn f08_a_value_with_a_card_and_a_password_is_not_saved() {
+    use crate::persistence::held_fact_store::{judge, Typed};
+    let value = "card 4716038315000007 and its password: Rm4vexed2031";
+    let found = high_risk::check_fact("note", value);
+    assert!(
+        found.count(Kind::CardNumber) > 0 && found.count(Kind::Password) > 0,
+        "{found:?}"
+    );
+    assert!(matches!(
+        judge("note", value, false),
+        Typed::NotSaved(Kind::Password)
+    ));
+}
+
+/// C12 (types.rs From<Gate3Result>): the copy review's result carries the
+/// silently resolved spans the screen must take out of the copied text.
+#[test]
+fn c12_the_copy_reviews_result_keeps_the_silently_resolved_spans() {
+    use crate::conductor::privacy::allowed_answers::AllowedAnswers;
+    use crate::conductor::privacy::types::{AutoResolvedSpan, Gate3Result, Gate3ReviewResult};
+    let span = AutoResolvedSpan {
+        start_byte: 6,
+        end_byte: 9,
+        decision: "keep_private".to_owned(),
+        suggestion_text: None,
+        user_modified_text: None,
+        allowed: AllowedAnswers::ALL,
+    };
+    let r: Gate3ReviewResult = Gate3Result {
+        approved: true,
+        auto_resolved: vec![span],
+        ..Gate3Result::default()
+    }
+    .into();
+    assert_eq!(r.auto_resolved.len(), 1);
+    assert_eq!(r.auto_resolved[0].decision, "keep_private");
+    assert_eq!(
+        (r.auto_resolved[0].start_byte, r.auto_resolved[0].end_byte),
+        (6, 9)
+    );
+}
+
+/// W03 (web_search/check.rs): a filter span that does not fit the text fails
+/// the check; it is never skipped so the search goes on unchecked.
+#[tokio::test]
+async fn w03_a_span_that_does_not_fit_fails_the_search_check() {
+    use crate::conductor::privacy::privacy_filter::PfEntityDecoded;
+    use crate::conductor::web_search::check::{check, CheckError, Classifier};
+    use std::future::Future;
+    use std::pin::Pin;
+    struct Bad(usize, usize);
+    impl Classifier for Bad {
+        fn classify<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<PfEntityDecoded>, CheckError>> + Send + 'a>>
+        {
+            let (start_byte, end_byte) = (self.0, self.1);
+            Box::pin(async move {
+                Ok(vec![PfEntityDecoded {
+                    start_byte,
+                    end_byte,
+                    score: 0.9,
+                    label: "private_person".to_owned(),
+                    span_text: String::new(),
+                }])
+            })
+        }
+    }
+    // End before start; and an end inside the two bytes of "é".
+    assert_eq!(
+        check("Anne Moreau weather", &[], &Bad(5, 2)).await,
+        Err(CheckError::Failed)
+    );
+    assert_eq!(
+        check("café near Anne", &[], &Bad(0, 4)).await,
+        Err(CheckError::Failed)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Source pins: these rules sit in Tauri command bodies or in code that runs only
+// with the Privacy Filter model or in a release build, which no unit test
+// reaches. Each was proved with the real hand edit of its mutation.
+// ---------------------------------------------------------------------------
+
+/// O16 (commands/api_chat.rs send): no Privacy Filter, no API Chat send; the
+/// check stops the send before the outbound review.
+#[test]
+fn o16_api_chat_stops_without_the_privacy_filter_before_the_review() {
+    let src = production(include_str!("commands/api_chat.rs"));
+    let check = "if !privacy_filter::is_available_off_executor().await {";
+    let at = src.find(check).expect("the filter check");
+    let after = src[at + check.len()..].trim_start();
+    assert!(
+        after.starts_with("return Err(stop(Code::ApiChatPrivacyFilterUnavailable));"),
+        "{}",
+        &after[..80.min(after.len())]
+    );
+    let review = src.find("let step = match review_key").expect("the review");
+    assert!(at < review, "the check comes before the review");
+}
+
+/// O20 (privacy_filter.rs): a release build fails closed when the filter is not
+/// there. Debug test builds cannot see the release value; a release-profile test
+/// lane would be the behaviour test.
+#[test]
+fn o20_release_builds_fail_closed_without_the_filter() {
+    let src = production(include_str!("conductor/privacy/privacy_filter.rs"));
+    assert!(
+        src.contains("fn fail_closed_when_unavailable() -> bool {\n    !cfg!(debug_assertions)\n}")
+    );
+}
+
+/// C04 (commands/consent.rs copy review): the copy review takes gate3's
+/// Privacy Filter path, which needs a severity above 0.
+#[test]
+fn c04_the_copy_review_passes_a_severity_above_zero() {
+    let src = production(include_str!("commands/consent.rs"));
+    let call = src
+        .split(".gate3(")
+        .nth(1)
+        .expect("the copy review's gate3 call");
+    let mark = call
+        .find("// content_sensitivity_severity")
+        .expect("the severity argument");
+    let value = call[..mark]
+        .trim_end()
+        .trim_end_matches(',')
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap();
+    assert!(value.parse::<u8>().expect(value) > 0, "severity {value}");
+}
+
+/// C11 (gate3.rs gate3_with_pf): a review that asks about some spans still
+/// returns the spans it resolved silently, so the copied or sent text removes them.
+#[test]
+fn c11_a_partly_asked_review_returns_the_silently_resolved_spans() {
+    let src = production(include_str!("conductor/privacy/gate3.rs"));
+    let body = src.split("async fn gate3_with_pf<").nth(1).unwrap();
+    let body = body.split("\nasync fn ").next().unwrap();
+    assert!(body.contains("let auto_resolved = partition.auto_resolved;"));
+    let pending = body.split("pending_consent: true,").last().unwrap();
+    assert!(pending
+        .split("..Gate3Result::default()")
+        .next()
+        .unwrap()
+        .contains("auto_resolved,"));
+}
+
+/// W02 (web_search/check.rs PrivacyFilterClassifier): a filter call that does
+/// not finish is a failed check, never zero spans.
+#[test]
+fn w02_a_filter_call_that_does_not_finish_fails_the_search_check() {
+    let src = production(include_str!("conductor/web_search/check.rs"));
+    let imp = src
+        .split("impl Classifier for PrivacyFilterClassifier")
+        .nth(1)
+        .unwrap();
+    let imp = imp.split("\n}\n").next().unwrap();
+    assert!(imp.contains("ChunkedOutcome::Entities(found) => Ok(found),"));
+    assert!(imp.contains("_ => Err(CheckError::Failed),"));
+    assert_eq!(
+        imp.matches("=> Ok(").count(),
+        1,
+        "only the finished call is Ok"
+    );
+}
