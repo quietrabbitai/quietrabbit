@@ -199,6 +199,15 @@ A Linux release that links the Privacy Filter also fails unless the ggml librari
 
 A Linux release build also stages a stripped CEF and fails if it cannot (binutils `strip` needed; no opt-out), so the local `cargo test --release` runs above pay for it once. Debug builds and the test jobs ship no CEF. Staging, package layout, AppImage build settings and the package check: the cef-packaging rule file (items.id=996).
 
+RELEASE PROFILE (items.id=650, Cargo.toml `[profile.release]`): thin LTO, codegen-units 1, strip = "symbols".
+panic stays "unwind", in every profile: the parser child (doc_parse.rs), the writer gate, the registry and
+web_search/open.rs rely on catch_unwind, which "abort" would turn into a dead process. tests/build_gate.rs
+pins both. The stripped binary keeps .dynsym (the release checks read that) and has no .symtab, so a backtrace
+or a crash report from it shows addresses only; where each release's unstripped binary is kept is not
+decided. The release job's `cargo test --release` steps use this profile too. tauri-cli 2.11.2 patches the
+bundle type into a stripped binary (tried with a local .deb). check_macos_linkage.py reads `nm`: before a
+macOS release exists, check what stripping leaves it to see (items.id=700).
+
 The Rust toolchain is pinned (rust-toolchain.toml at repo root, version
 matched in the CI workflow's Install Rust step) rather than left on
 `stable` -- an unpinned `dtolnay/rust-toolchain@stable` install can pick
