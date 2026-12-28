@@ -98,3 +98,16 @@ fn every_computer_condition_is_needed() {
         assert!(!computer_qualifies(p, &bad), "{bad:?}");
     }
 }
+
+#[test]
+fn only_a_load_failure_reads_as_one() {
+    for e in [
+        "model requires more system memory (9.1 GiB) than is available (4.0 GiB)",
+        "llama runner process has terminated: exit status 2",
+        "Unable to load model: /x",
+    ] {
+        assert!(could_not_load(e), "{e}");
+    }
+    assert!(!could_not_load("connection refused"));
+    assert!(!could_not_load("the request timed out"));
+}

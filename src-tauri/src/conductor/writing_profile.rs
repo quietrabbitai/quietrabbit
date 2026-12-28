@@ -8,6 +8,7 @@
 // Which model, and what computer it needs, is data
 // (block_data/writing_profiles.json). Every download screen reads it from here.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -101,10 +102,39 @@ fn hardware(
     Box::pin(crate::hardware_probe::get_or_detect(pool))
 }
 
+/// Set when the profile's model could not start, so that the next pass, which
+/// is the user's "Try again", runs today's way. Read once.
+static SKIP_NEXT: AtomicBool = AtomicBool::new(false);
+
+/// What the user reads when the profile's model cannot start.
+pub const COULD_NOT_START: &str = "The larger writing model could not start, probably because \
+     other programs are using the memory. Try again and I'll write with the smaller model.";
+
+/// Whether an error text is the local model failing to load.
+pub fn could_not_load(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    [
+        "requires more system memory",
+        "unable to load model",
+        "failed to load model",
+        "out of memory",
+        "llama runner process has terminated",
+    ]
+    .iter()
+    .any(|s| e.contains(s))
+}
+
+pub fn skip_next_pass() {
+    SKIP_NEXT.store(true, Ordering::SeqCst);
+}
+
 /// The profile of this pass, or None for today's behaviour: the Focus has none,
 /// its model is not downloaded or is turned off, or the computer cannot run it.
 pub async fn for_pass(pool: &sqlx::SqlitePool, focus_id: &str) -> Option<&'static WritingProfile> {
     let profile = profiles().iter().find(|p| p.focus_id == focus_id)?;
+    if SKIP_NEXT.swap(false, Ordering::SeqCst) {
+        return None;
+    }
     let row = crate::persistence::provider_store::list_providers_by_type(pool, "local_model")
         .await
         .map_err(|e| log::warn!("writing profile: local model rows unreadable: {e}"))

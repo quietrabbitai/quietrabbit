@@ -1091,6 +1091,16 @@ export const commands = {
 	 *  indexer when that account is next unlocked.
 	 */
 	removeChatSearchModel: () => typedError<null, string>(__TAURI_INVOKE("remove_chat_search_model")),
+	/**
+	 *  The optional models and where each stands. A screen about one Focus picks
+	 *  its own out of the list.
+	 */
+	listOptionalModels: () => typedError<OptionalModelStatus[], string>(__TAURI_INVOKE("list_optional_models")),
+	/**
+	 *  "Not now" on the chat card. It hides the card only: a downloads screen
+	 *  still lists the model.
+	 */
+	hideOptionalModelCard: (providerId: string) => typedError<null, string>(__TAURI_INVOKE("hide_optional_model_card", { providerId })),
 	listLocalModels: () => typedError<LocalModelSummary[], string>(__TAURI_INVOKE("list_local_models")),
 	/**
 	 *  Starts a background pull and returns a `task_id` immediately -- the
@@ -2932,6 +2942,29 @@ export type OfferView = {
  *  mean "treat as CPU" to the engine; Unknown is never an error.
  */
 export type OllamaUsability = "usable" | "unusable" | "unknown";
+
+/**
+ *  items.id=1105: where an optional model that a screen offers stands. Every
+ *  download screen reads this, so they agree (items.id=580).
+ */
+export type OptionalModelStatus = {
+	/**  The Focus that uses the model. */
+	focus_id: string,
+	provider_id: string,
+	model_name: string,
+	licence: string,
+	/**  Decimal bytes, small enough for a screen's numbers. */
+	download_megabytes: number,
+	/**  "installed" | "downloading" | "not_installed" | "turned_off" */
+	state: string,
+	task_id: string | null,
+	/**  This computer can run it. */
+	suits_computer: boolean,
+	/**  None when the free space could not be read. */
+	enough_space: boolean | null,
+	/**  The signed-in account said "Not now" to the chat card. */
+	card_hidden: boolean,
+};
 
 export type OutputInfo = {
 	id: string,

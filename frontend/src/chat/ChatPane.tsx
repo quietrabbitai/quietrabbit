@@ -41,6 +41,7 @@ import { FinalFailureNotice } from './FinalFailureNotice'
 import { findLastCopyableReply } from './copyLastResponse'
 import { DraftCheck } from './DraftCheck'
 import { DraftNote } from './DraftNote'
+import { WritingModelOffer } from './WritingModelOffer'
 import { awaitsTypedAnswer, checkRecord, versionNote } from './draftCheckRules'
 import { useCopyReview } from '../copyReview/useCopyReview'
 import { useCopyGestures } from '../copyReview/useCopyGestures'
@@ -1738,6 +1739,7 @@ export function ChatPane({
           contextKey={contextKey}
         />
       )}
+      {!collapsed && focusId === 'writing-assistant' && <WritingModelOffer focusId={focusId} />}
       <form
         className="chat-pane__input-row"
         onSubmit={(e) => {

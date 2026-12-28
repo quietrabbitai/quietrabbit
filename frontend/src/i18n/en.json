@@ -1366,5 +1366,20 @@
   },
   "draftNote": {
     "checkAboutYou": "This draft may add things about you, your reasons or your feelings. Check them before you use it."
+  },
+  "modelDownload": {
+    "facts": "{{name}}. A one-time download of {{size}} GB. Licence: {{licence}}.",
+    "download": "Download",
+    "downloading": "Downloading: {{percent}}%",
+    "cancel": "Cancel",
+    "failed": "The download did not finish.",
+    "tryAgain": "Try again",
+    "noSpace": "There is not enough free space for this download. It needs {{size}} GB."
+  },
+  "writingModelOffer": {
+    "offer": "I can write better drafts on this computer with a larger writing model. Everything still stays on your computer.",
+    "meanwhile": "Downloading the writing model. You can keep working, and drafts use the current model until it is ready.",
+    "ready": "The new writing model is ready. Your next draft will use it.",
+    "notNow": "Not now"
   }
 }

@@ -1283,18 +1283,30 @@ impl StepExecutor {
                 // items.id=831: the last retry failed too. The result becomes
                 // the final-failure message, which names the provider from its
                 // row and carries the ids the chat surface needs.
-                return Ok(Some(
-                    with_final_failure(
-                        handled,
-                        &e,
-                        retry_count,
-                        ctx,
-                        selected_model.provider_id.as_deref(),
-                        &selected_model.model_id,
-                        pool,
-                    )
-                    .await,
-                ));
+                let mut result = with_final_failure(
+                    handled,
+                    &e,
+                    retry_count,
+                    ctx,
+                    selected_model.provider_id.as_deref(),
+                    &selected_model.model_id,
+                    pool,
+                )
+                .await;
+                // items.id=1105: no silent switch. The user is told, and their
+                // "Try again" runs without the profile.
+                if ctx
+                    .step
+                    .requirement
+                    .as_ref()
+                    .is_some_and(|r| r.local_model.is_some())
+                    && crate::conductor::writing_profile::could_not_load(&e.to_string())
+                {
+                    crate::conductor::writing_profile::skip_next_pass();
+                    result.plain_language =
+                        crate::conductor::writing_profile::COULD_NOT_START.to_owned();
+                }
+                return Ok(Some(result));
             }
         };
 
