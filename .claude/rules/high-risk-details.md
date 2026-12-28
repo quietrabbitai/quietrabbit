@@ -99,8 +99,9 @@ Kind::may_be_denied, and import_sensitivity (J8).
   sync, view sync). A sync neither replaces nor retires a recipient's row marked 1. A NEW READER THAT
   SENDS A SAVED VALUE ANYWHERE MUST CALL held.
 - NEVER filter in the context load: fact matching in review must keep seeing held facts.
-- NOT BUILT: the copy review does not flag a saved fact held on this computer (items.id=1087 rider),
-  "keep on this computer" chosen by the user, saving a secret, Moving Day (971, 974), documents (263).
+- THE COPY REVIEW asks about held facts standing in copied text (held_copy.rs, items.id=1087;
+  copy-review.md). Not in the step review or API Chat.
+- NOT BUILT: "keep on this computer" chosen by the user, saving a secret, Moving Day (971, 974), documents (263).
 - NOT JUDGED: section names (a fact "Number" in a section "Passport" is judged by its value and label
   alone), device names at save time, voice profile and group facts.
 

@@ -43,6 +43,10 @@ import {
   writeErrorText,
   type T,
 } from './myFactsFormat'
+import { CopyReviewModal } from '../copyReview/CopyReviewModal'
+import { CopyReviewNotice } from '../copyReview/CopyReviewNotice'
+import { useCopyGestures } from '../copyReview/useCopyGestures'
+import { useCopyReview } from '../copyReview/useCopyReview'
 import { FactSharing } from './FactSharing'
 import { HeldNotice } from './HeldNotice'
 import { isPartlyShared, sharingBlock } from './factSharingBlock'
@@ -87,6 +91,13 @@ export function MyFactsView({ personaId, personaName }: MyFactsViewProps) {
   // Bumped after a write (and by retry) so everything is read again.
   const [reloadKey, setReloadKey] = useState(0)
   const [sharing, setSharing] = useState<SharingState>(INITIAL_SHARING)
+  // items.id=1087: saved text leaves only through the copy review.
+  const copyReview = useCopyReview(personaId, 'fail')
+  const contentRef = useRef<HTMLDivElement>(null)
+  const blockDrag = useCopyGestures(
+    () => contentRef.current,
+    (text) => copyReview.run(text, 'native'),
+  )
   const sharingController = useRef<SharingController | null>(null)
   useEffect(() => {
     const controller = createSharingController(
@@ -500,7 +511,9 @@ export function MyFactsView({ personaId, personaName }: MyFactsViewProps) {
   }
 
   return (
-    <div className="my-facts">
+    <>
+    <div className="my-facts" ref={contentRef} onDragStart={blockDrag}>
+      <CopyReviewNotice review={copyReview} />
       <header>
         <h2 className="my-facts__title">{t('navShell.facts.title', { persona: personaName })}</h2>
         <p className="my-facts__muted">
@@ -575,5 +588,10 @@ export function MyFactsView({ personaId, personaName }: MyFactsViewProps) {
         />
       )}
     </div>
+    <CopyReviewModal
+      review={copyReview}
+      labels={{ focusContext: t('copyReview.focusContextMyFacts') }}
+    />
+    </>
   )
 }

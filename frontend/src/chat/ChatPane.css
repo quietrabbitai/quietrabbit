@@ -267,6 +267,9 @@
 }
 
 .chat-pane__collapsed-snippet {
+  /* items.id=1087: saved text, not selectable (copyReview/savedTextScan.test.ts). */
+  -webkit-user-select: none;
+  user-select: none;
   flex: 1;
   min-width: 0;
   overflow: hidden;

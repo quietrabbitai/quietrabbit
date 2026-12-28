@@ -148,3 +148,5 @@ Focus and items.id=916 flips it; the hard purge ships before that.
   sweep, context_key on rehydrate and the resume pin, which CHECKPOINTS the pass-local published ids
   and re-verifies each on resume (an entity id against the running Focus's active owned entities); it
   built no entity purge.
+- COPYING from the device library goes through the copy review (items.id=1087, copy-review.md). The Edit and
+  Rename boxes are not reviewed (Jason).

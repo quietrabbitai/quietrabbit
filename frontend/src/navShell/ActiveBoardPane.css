@@ -59,6 +59,9 @@
 }
 
 .active-board-pane__card-title {
+  /* items.id=1087: saved text, not selectable (copyReview/savedTextScan.test.ts). */
+  -webkit-user-select: none;
+  user-select: none;
   font-size: 13px;
   font-weight: 500;
   color: var(--text);
