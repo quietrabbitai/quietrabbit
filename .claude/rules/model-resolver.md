@@ -128,3 +128,7 @@ is select_model_for_block in executor.rs.
   the capability data, and Part 8h's per-user hosted ranking (verification status,
   qr_recommendation_rank, key-configured) is NOT used by the resolver, which ranks by cost
   tier, anonymity at anonymous_preferred, model class, estimated cost and ids.
+- THE ONE BYPASS (items.id=1105): a requirement with local_model set (run start, writing profile
+  only, never from a Focus) runs on that model and the resolver is not asked. See
+  writing-assistant.md, "The writing profile".
+

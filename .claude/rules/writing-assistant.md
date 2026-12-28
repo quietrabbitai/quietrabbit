@@ -219,3 +219,27 @@ one-document raise are built, audited and read, but can send nothing out until 9
   (items.id=906), a refine step (nothing consumes voice guidance),
   sender details and writer background (B7a), the screens (items.id=902, 912), a full executor run
   with real models (by hand), Windows and macOS.
+
+## The writing profile (items.id=1105, decisions.id=1017)
+- conductor/writing_profile.rs. block_data/writing_profiles.json is the one place for the model's
+  facts (tag, licence, size, the computer it needs, context size). No model name in the resolver.
+- A pass has the profile when: the Focus is writing-assistant, a graphics card of its own with
+  8 GB or more that Ollama can use, 15000 MB or more of main memory, and the model installed and
+  not turned off. Otherwise today's wording and today's models, unchanged.
+- Wording and model are set together at run start (lifecycle::apply_launch_settings and
+  run_settings::reexpand, which puts ModelRequirement.local_model on every local model row). Never
+  set one without the other. Nothing is stored: a resumed run decides again.
+- block_data/document_types_card8.json is the TESTED file, byte for byte (a test pins its sha256).
+  Changing a character needs a new test round. document_types.json keeps today's wording.
+- The provider row (shared_062) has focus_eligible 0, so the resolver never considers the model.
+- Profile drafts only: British spelling by a closed word list (conductor/british.rs), and the draft
+  check also asks about a day word the user never gave (not in stories) and an unasked promise
+  (letters and notes) (fact_check::unspoken). Flags, never silent edits.
+- A load failure (writing_profile::could_not_load) tells the user and skips the profile for the
+  next pass, once.
+- NOT covered by any test run: the voice step with this model, and document settings shown by
+  get_document_settings, which still reads today's defaults.
+- Every draft, profile or not, has the check-this line (messages.is_draft, chat/DraftNote.tsx). The
+  line is never part of the message text and cannot be selected.
+- Download: modelDownload/ is the shared part (no Focus wording in it), chat/WritingModelOffer.tsx
+  the card. "Not now" hides the card only.
