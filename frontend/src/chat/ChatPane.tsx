@@ -1030,18 +1030,9 @@ export function ChatPane({
   const messageListRef = useRef<HTMLUListElement>(null)
   const blockTranscriptDrag = useCopyGestures(
     () => messageListRef.current,
-    (text, range, list) => {
-      const touchesMessage = Array.from(
-        list.querySelectorAll<HTMLLIElement>('li[data-message-id]'),
-      ).some((li) => range.intersectsNode(li))
-      if (!touchesMessage) {
-        // Selection touched no message content (pure chrome/whitespace) --
-        // nothing Gate3-relevant to review.
-        void navigator.clipboard.writeText(text)
-        return
-      }
-      runCopyReview(text, 'native')
-    },
+    // The selection may reach past the list (Ctrl+A, the device panel), so there is
+    // no way around the review from here.
+    (text) => runCopyReview(text, 'native'),
   )
 
   // items.id=391 (Jason, 2026-09-02): the transcript never auto-scrolled

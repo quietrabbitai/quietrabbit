@@ -874,13 +874,23 @@ pub async fn request_chat_copy_gate3_review(
 
     // items.id=1089: the Persona's saved details are asked about wherever they
     // occur, whether or not the filter finds them. Unreadable facts refuse the copy.
-    let saved = saved_detail_spans(
+    let mut saved = saved_detail_spans(
         &request.user_id,
         &request.persona_id,
         &key_hex_str,
         &request.content_text,
     )
     .await?;
+    // items.id=1087: and every saved fact kept on this computer.
+    saved.extend(
+        held_fact_spans(
+            &request.user_id,
+            &request.persona_id,
+            &key_hex_str,
+            &request.content_text,
+        )
+        .await?,
+    );
 
     let result = gateway
         .gate3(
@@ -1009,6 +1019,25 @@ async fn saved_detail_spans(
         .map_err(|e| e.to_string())?;
     let hits = crate::conductor::carry_scan::saved_detail_hits(&facts)?;
     Ok(crate::conductor::carry_scan::apply(content, &hits).1)
+}
+
+/// items.id=1087: the spans for this Persona's held facts that stand in `content`,
+/// device facts and earlier and removed values included. Off the async threads.
+async fn held_fact_spans(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    content: &str,
+) -> Result<Vec<crate::conductor::privacy::gate3::SourceSpan>, String> {
+    let rows = personal_store::list_fact_marks(user_id, persona_id, key_hex)
+        .await
+        .map_err(|e| e.to_string())?;
+    let content = content.to_owned();
+    tokio::task::spawn_blocking(move || {
+        crate::conductor::privacy::held_copy::held_spans(&rows, &content)
+    })
+    .await
+    .map_err(|e| format!("held facts check did not finish: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2262,6 +2291,79 @@ mod tests {
         assert!(saved_detail_spans(USER_ID, PERSONA_ID, "", "Leeds")
             .await
             .is_err());
+    }
+
+    /// items.id=1087: device, ended and released rows as the store holds them; the
+    /// other Persona's file is not opened.
+    #[tokio::test]
+    async fn the_copy_review_reads_the_held_facts_of_this_persona_only() {
+        const OTHER: &str = "3e5a7c9e-1a3c-4e7a-9c1e-3a5c7e9a1c3e";
+        let _env = setup().await;
+        let insert = "INSERT INTO entity_facts
+             (id, entity_id, field_name, field_value, sensitivity, source_persona_id,
+              created_at, valid_until, restricted)
+             VALUES (?, ?, 'note', ?, 'personal', 'p', ?, ?, ?)";
+        let mut other = personal_store::open_personal_db(USER_ID, OTHER, &key_hex_str())
+            .await
+            .unwrap();
+        sqlx::query(insert)
+            .bind("o")
+            .bind(None::<&str>)
+            .bind("other persona words")
+            .bind("t")
+            .bind(None::<&str>)
+            .bind(1)
+            .execute(&mut other)
+            .await
+            .unwrap();
+        let mut conn = personal_store::open_personal_db(USER_ID, PERSONA_ID, &key_hex_str())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO entities (id, entity_type, display_name, owner_focus, created_at)
+             VALUES ('dev', 'device', 'Router', 'tech-support', 't')",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        for (id, entity, value, end, mark) in [
+            ("d", Some("dev"), "device words", None, 1),
+            ("e", None, "earlier words", Some("u"), 1),
+            ("r", None, "released words", Some("u"), 1),
+            ("r2", None, "released words", None, 0),
+        ] {
+            sqlx::query(insert)
+                .bind(id)
+                .bind(entity)
+                .bind(value)
+                .bind("t")
+                .bind(end)
+                .bind(mark)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        let text = "device words, earlier words, released words, other persona words";
+        let spans = held_fact_spans(USER_ID, PERSONA_ID, &key_hex_str(), text)
+            .await
+            .unwrap();
+        let found: Vec<&str> = spans.iter().map(|s| s.entity.span_text.as_str()).collect();
+        assert_eq!(found, ["device words", "earlier words"]);
+        assert!(held_fact_spans(USER_ID, PERSONA_ID, "", text)
+            .await
+            .is_err());
+        // The command hands them to gate3 (it takes an AppHandle, so: the source).
+        let command = include_str!("consent.rs")
+            .split("pub async fn request_chat_copy_gate3_review")
+            .nth(1)
+            .and_then(|s| {
+                s.split("pub async fn submit_chat_copy_consent_decision")
+                    .next()
+            })
+            .unwrap();
+        let command: String = command.split_whitespace().collect();
+        assert!(command.contains("saved.extend(held_fact_spans("));
+        assert!(command.contains("&saved,"));
     }
 
     /// Already answered: a later answer for the same span wins in the reader.

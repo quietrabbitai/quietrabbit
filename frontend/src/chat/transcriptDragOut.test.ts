@@ -26,35 +26,9 @@ assert.match(hook, /watchTranscriptSelection\(\s*document,/, 'PRIMARY is given u
 assert.match(hook, /releasePrimarySelection\(\)/, 'PRIMARY is given up')
 assert.match(hook, /document\.addEventListener\('copy', handleCopy\)/, 'copy is intercepted')
 assert.match(hook, /e\.preventDefault\(\) \/\/ synchronous/, 'the native copy is stopped')
+assert.match(hook, /if \(e\.defaultPrevented\) return/, 'one copy, one review')
 
-// --- the elements that show saved text ---
-const callers = [
-  {
-    file: './ChatPane.tsx',
-    element: /<ul className="chat-pane__message-list"[^>]*>/,
-    ref: /ref=\{messageListRef\}/,
-    drag: /onDragStart=\{blockTranscriptDrag\}/,
-    wired: /const blockTranscriptDrag = useCopyGestures\(\s*\(\) => messageListRef\.current,/,
-    reviews: /runCopyReview\(text, 'native'\)/,
-  },
-  {
-    file: '../library/LibraryPane.tsx',
-    element: /<pre\s+className="library-pane__content"[^>]*>/,
-    ref: /ref=\{contentRef\}/,
-    drag: /onDragStart=\{blockContentDrag\}/,
-    wired: /const blockContentDrag = useCopyGestures\(\s*\(\) => contentRef\.current,/,
-    reviews: /\(text\) => runCopyReview\(text, 'native'\)/,
-  },
-]
-for (const caller of callers) {
-  const src = read(caller.file)
-  const element = src.match(caller.element)
-  assert.ok(element, `${caller.file}: the element is where the test expects it`)
-  assert.match(element[0], caller.ref, `${caller.file}: the guards watch this element`)
-  assert.match(element[0], caller.drag, `${caller.file}: the element cancels a drag`)
-  assert.match(src, caller.wired, `${caller.file}: the guards are wired to the element`)
-  assert.match(src, caller.reviews, `${caller.file}: a native copy is reviewed`)
-}
+// Which elements carry the guards, screen by screen: copyReview/savedTextScan.test.ts.
 
 // --- the Library never copies around the review ---
 const library = read('../library/LibraryPane.tsx')

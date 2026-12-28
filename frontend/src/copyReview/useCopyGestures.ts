@@ -44,6 +44,9 @@ export function useCopyGestures(
   // a poll, never navigator.clipboard.readText().
   useEffect(() => {
     const handleCopy = (e: ClipboardEvent) => {
+      // One review per copy: a selection over two guarded elements on one
+      // screen (items.id=1087) is taken by the first, whole.
+      if (e.defaultPrevented) return
       const element = getElementRef.current()
       if (!element) return
       const selection = window.getSelection()

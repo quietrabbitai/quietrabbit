@@ -211,6 +211,15 @@ const HIGH_RISK_PREFIX: &str = "qr_high_risk:";
 /// under before.
 const HIGH_RISK_EARLIER_LABELS: [&str; 2] = ["account_number", "secret"];
 
+/// items.id=1087: a saved fact kept on this computer, standing in copied text
+/// (held_copy). Asked every time, like a high-risk detail.
+pub const HELD_FACT_CATEGORY: &str = "qr_held_fact";
+
+/// A span that has no identity: nothing about it is remembered.
+fn asked_every_time(category: &str) -> bool {
+    category == HELD_FACT_CATEGORY || high_risk_kind(category).is_some()
+}
+
 fn high_risk_kind(category: &str) -> Option<Kind> {
     let id = category.strip_prefix(HIGH_RISK_PREFIX)?;
     Kind::ALL.into_iter().find(|k| k.id() == id)
@@ -320,9 +329,15 @@ fn merge_source_spans(
         }
         let covering = from_filter.iter().find(|e| whole(e));
         // items.id=1087: a span holding a high-risk detail is one of its kind.
+        // A pattern's kind names the span before a held fact does.
         let pattern = from_source
             .iter()
-            .find(|s| high_risk_kind(&s.entity.label).is_some());
+            .find(|s| high_risk_kind(&s.entity.label).is_some())
+            .or_else(|| {
+                from_source
+                    .iter()
+                    .find(|s| asked_every_time(&s.entity.label))
+            });
         let text = content_text
             .get(cluster.start..cluster.end)
             .unwrap_or_default()
@@ -1525,7 +1540,7 @@ async fn partition_with_rule<L: DisclosureLogger>(
         // items.id=1087: a span holding a high-risk detail has no identity, so no
         // saved or earlier answer is looked up for it and none can be filed. Only
         // an older keep-private still counts, through its members below.
-        let every_time = high_risk_kind(&entity.label).is_some();
+        let every_time = asked_every_time(&entity.label);
         // items.id=924: a source span that carries its own identity (a device value)
         // uses it; every other span takes the cascade.
         let (mut fact_key, key_origin) = match source_of(&entity, source_spans)
@@ -1834,6 +1849,9 @@ fn mark_same_details(spans: &mut [ConsentSpanItem]) {
     let keys: Vec<Option<(&str, String)>> = spans
         .iter()
         .map(|s| {
+            if s.category == HELD_FACT_CATEGORY {
+                return Some((HELD_FACT_CATEGORY, s.original_text.to_lowercase()));
+            }
             high_risk_kind(&s.category).map(|kind| {
                 (
                     kind.id(),
@@ -1957,6 +1975,8 @@ fn taxonomy_label(category: &str) -> String {
         // items.id=933: placeholder wording, Chat-BRAND's. items.id=952: "Saved"
         // tells it apart from what the user typed in this request.
         CARRIED_FIELD_CATEGORY => "Saved personal detail",
+        // items.id=1087: CHAT-BRAND REVIEW.
+        HELD_FACT_CATEGORY => "Kept on this computer",
         // items.id=924: placeholder wording, Chat-BRAND's.
         DEVICE_FIELD_CATEGORY => "Device detail",
         _ => "Sensitive information",
@@ -4613,6 +4633,151 @@ mod tests {
         assert_eq!((merged.len(), sources[0].members.len()), (1, 1));
 
         assert_eq!(merge_source_spans(text, vec![], &[]).0.len(), 0);
+    }
+
+    // items.id=1087: a held fact joined with a filter span has no identity: the
+    // filter's saved release does not settle it and nothing can be filed for it. A
+    // keep-private saved for the fact still does.
+    #[tokio::test]
+    async fn a_held_fact_is_asked_every_time_also_joined_with_a_filter_span() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = fresh_root();
+        f_seed_run().await;
+        p_answer(F_ACTION, "prov-a", "release_original", true).await;
+        let held = SourceSpan {
+            entity: PfEntityDecoded {
+                start_byte: 0,
+                end_byte: 3,
+                score: 1.0,
+                label: HELD_FACT_CATEGORY.to_owned(),
+                span_text: F_EMAIL[..3].to_owned(),
+            },
+            suggestion: Some("[private detail]".to_owned()),
+            allowed: AllowedAnswers::ALL,
+            fact_key: None,
+            members: vec![SourceMember {
+                label: HELD_FACT_CATEGORY.to_owned(),
+                text: F_EMAIL[..3].to_owned(),
+                fact_key: Some("entity_facts:held-one".to_owned()),
+            }],
+        };
+        for content in [vec![entity_with("private_email", F_EMAIL)], Vec::new()] {
+            let (entities, sources) =
+                merge_source_spans(F_EMAIL, content, std::slice::from_ref(&held));
+            assert_eq!(entities[0].label, HELD_FACT_CATEGORY);
+            assert_eq!(sources[0].fact_key, None);
+            let outcome = partition_with_rule(
+                &TestLogger::new(),
+                F_USER,
+                F_PERSONA,
+                TEST_KEY_HEX,
+                "chat-copy",
+                F_RUN,
+                1,
+                entities,
+                false,
+                KeptPrivate::RemovesSpans,
+                &sources,
+                None,
+            )
+            .await
+            .expect("partition");
+            assert!(outcome.auto_resolved.is_empty());
+            let spans = build_consent_spans(&outcome.needs_review, 1, 3, &sources);
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].fact_key, None);
+            assert_eq!(spans[0].user_label, "Kept on this computer");
+        }
+    }
+
+    // items.id=1087: as for a high-risk detail, a keep-private saved for the same
+    // text under the filter's "secret" keeps a held span private.
+    #[tokio::test]
+    async fn an_earlier_keep_private_under_the_filters_label_keeps_a_held_span() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = fresh_root();
+        let run = format!(
+            "{}held",
+            crate::persistence::output_store::COPY_REVIEW_RUN_ID_PREFIX
+        );
+        let text = "quiet harbour lane";
+        let canonical = fact_identity::canonicalize_fact("secret", text).expect("canonical");
+        let json = serde_json::json!([{
+            "span_id": "s",
+            "decision": "keep_private",
+            "suggestion_text": null,
+            "user_modified_text": null,
+            "category": "secret",
+            "fact_key": fact_identity::fact_hash("secret", &canonical),
+            "remember": "all",
+        }])
+        .to_string();
+        crate::persistence::output_store::write_chat_copy_consent_decisions(
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            &run,
+            &json,
+            None,
+        )
+        .await
+        .expect("answer");
+        let held = SourceSpan {
+            entity: PfEntityDecoded {
+                start_byte: 0,
+                end_byte: text.len(),
+                score: 1.0,
+                label: HELD_FACT_CATEGORY.to_owned(),
+                span_text: text.to_owned(),
+            },
+            suggestion: None,
+            allowed: AllowedAnswers::ALL,
+            fact_key: None,
+            members: Vec::new(),
+        };
+        let outcome = partition_with_rule(
+            &TestLogger::new(),
+            F_USER,
+            F_PERSONA,
+            TEST_KEY_HEX,
+            "chat-copy",
+            &run,
+            1,
+            vec![held.entity.clone()],
+            false,
+            KeptPrivate::RemovesSpans,
+            std::slice::from_ref(&held),
+            None,
+        )
+        .await
+        .expect("partition");
+        assert!(outcome.needs_review.is_empty());
+        assert_eq!(settled_as(&outcome), Some("keep_private"));
+    }
+
+    #[test]
+    fn a_pattern_kind_names_a_span_before_a_held_fact() {
+        let text = "4111 1111 1111 1111";
+        let span = |label: String| SourceSpan {
+            entity: PfEntityDecoded {
+                start_byte: 0,
+                end_byte: text.len(),
+                score: 1.0,
+                label,
+                span_text: text.to_owned(),
+            },
+            suggestion: None,
+            allowed: AllowedAnswers::ALL,
+            fact_key: None,
+            members: Vec::new(),
+        };
+        let card = format!("{HIGH_RISK_PREFIX}{}", Kind::ALL[0].id());
+        let (entities, _) = merge_source_spans(
+            text,
+            vec![],
+            &[span(HELD_FACT_CATEGORY.to_owned()), span(card.clone())],
+        );
+        assert_eq!(entities[0].label, card);
     }
 
     // items.id=1089: a joined span holding a detail the user keeps private is kept
