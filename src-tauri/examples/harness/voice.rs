@@ -129,6 +129,7 @@ pub fn expand_voice(t: &DocumentType, mode: Mode) -> ActionDefinition {
             external_allowed: false,
             document_type: None,
             envelope_override: None,
+            registry: None,
         },
     )
     .unwrap_or_else(|e| panic!("cb-13 for {} does not expand: {e}", t.id))

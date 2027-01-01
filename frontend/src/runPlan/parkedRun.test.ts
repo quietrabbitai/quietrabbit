@@ -40,6 +40,7 @@ function reply(runId: string, over: Partial<MessageInfo> = {}): MessageInfo {
     model_id: null,
     kind: 'text',
     check_json: null,
+    is_draft: false,
     ...over,
   }
 }

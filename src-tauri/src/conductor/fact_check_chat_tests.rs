@@ -1,4 +1,7 @@
 use super::*;
+use super::{examine_also, question};
+use crate::conductor::fact_check::Unspoken;
+use crate::conductor::fact_check_answer::{CheckAnswer, Choice};
 use crate::persistence::message_store::{ReplyStatus, KIND_FACT_CHECK, KIND_TEXT};
 
 const KEY: &str = "4455667788990011445566778899001144556677889900114455667788990011";
@@ -19,6 +22,7 @@ fn row(sender: &str, content: &str) -> MessageRecord {
         outbound_content: None,
         kind: KIND_TEXT.to_owned(),
         check_json: None,
+        is_draft: false,
     }
 }
 
@@ -157,12 +161,12 @@ async fn the_check_is_one_message_and_a_newer_draft_supersedes_it() {
     save("user", "My drill broke on 3 March.").await.unwrap();
     // A reply holding the invented value does not make it the user's.
     save("assistant", "Pay me $45.").await.unwrap();
-    let first = post(&chat, "o1", "Pay me $45 by Friday.", None, &[])
+    let first = post(&chat, "o1", "Pay me $45 by Friday.", None, &[], None)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(first.items.len(), 2);
-    let second = post(&chat, "o2", "Pay me $45.", None, &[])
+    let second = post(&chat, "o2", "Pay me $45.", None, &[], None)
         .await
         .unwrap()
         .unwrap();
@@ -185,7 +189,7 @@ async fn the_check_is_one_message_and_a_newer_draft_supersedes_it() {
     );
     assert_eq!(last.content, message_text(&second));
     // A clean draft adds no message, and overtakes the open check.
-    assert!(post(&chat, "o3", "Please repair it.", None, &[])
+    assert!(post(&chat, "o3", "Please repair it.", None, &[], None)
         .await
         .unwrap()
         .is_none_or(|r| r.items.is_empty()));
@@ -201,4 +205,92 @@ async fn the_check_is_one_message_and_a_newer_draft_supersedes_it() {
         Some(v) => std::env::set_var("QR_DATA_ROOT", v),
         None => std::env::remove_var("QR_DATA_ROOT"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1105: days and promises the user did not give.
+// ---------------------------------------------------------------------------
+
+fn asked(draft: &str, user: &str, scope: Unspoken) -> Vec<(FactKind, String)> {
+    let given = Given {
+        user: vec![user],
+        other: Vec::new(),
+    };
+    examine_also("o1", draft, &given, &[], Some(scope))
+        .map(|r| r.items.into_iter().map(|i| (i.kind, i.said)).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_day_and_a_promise_the_user_never_gave_are_asked_about() {
+    let draft = "I hope you are well today. I'll catch up with you as soon as I'm better.";
+    let both = vec![
+        (FactKind::When, "today".to_owned()),
+        (
+            FactKind::Promise,
+            "I'll catch up with you as soon as I'm better.".to_owned(),
+        ),
+    ];
+    assert_eq!(asked(draft, "tell Sam I am ill", Unspoken::Letter), both);
+    // An essay is read for days only.
+    assert_eq!(
+        asked(draft, "tell Sam I am ill", Unspoken::Essay),
+        both[..1]
+    );
+    // What the user said themselves is theirs.
+    assert!(asked(
+        draft,
+        "I will ring Sam, ill since yesterday",
+        Unspoken::Letter
+    )
+    .is_empty());
+    // A wish is no promise, and without the profile nothing of this is read.
+    assert!(asked(
+        "I will always be grateful. I would be glad to visit.",
+        "thank Sam",
+        Unspoken::Letter
+    )
+    .is_empty());
+    let given = Given {
+        user: vec!["tell Sam I am ill"],
+        other: Vec::new(),
+    };
+    assert!(examine("o1", draft, &given, &[]).is_none());
+}
+
+#[test]
+fn a_story_is_not_read_for_days() {
+    assert_eq!(Unspoken::for_document_type("creative_story"), None);
+    assert_eq!(
+        Unspoken::for_document_type("essay_section"),
+        Some(Unspoken::Essay)
+    );
+    assert_eq!(
+        Unspoken::for_document_type("personal_note"),
+        Some(Unspoken::Letter)
+    );
+}
+
+#[test]
+fn removing_a_flagged_promise_takes_its_sentence_out() {
+    let draft = "I am ill. I'll catch up with you soon. Take care.";
+    let given = Given {
+        user: vec!["tell Sam I am ill"],
+        other: Vec::new(),
+    };
+    let record = examine_also("o1", draft, &given, &[], Some(Unspoken::Letter)).unwrap();
+    assert_eq!(
+        question(&record.items[0]),
+        "This draft makes a promise you did not mention: \u{201c}I'll catch up with you soon.\u{201d}"
+    );
+    let plan = crate::conductor::fact_check_answer::plan(
+        draft,
+        &record,
+        &[CheckAnswer {
+            index: 0,
+            choice: Choice::Remove,
+            value: None,
+        }],
+    );
+    assert_eq!(plan.apply(draft, &[None]), "I am ill. Take care.");
 }

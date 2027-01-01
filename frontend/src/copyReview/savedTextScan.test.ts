@@ -60,6 +60,8 @@ const INSIDE: Record<string, string> = {
 
 // --- saved text that cannot be selected: file -> [stylesheet, classes] ---
 const UNSELECTABLE: Record<string, [string, string[]]> = {
+  // items.id=1105: the line under a draft, never part of the message's text.
+  'chat/DraftNote.tsx': ['chat/DraftNote.css', ['draft-note']],
   // A Library document's name is the first words of the request.
   'library/DocumentRow.tsx': ['library/DocumentRow.css', ['document-row__name']],
   'navShell/HistoryScreen.tsx': ['chat/ChatHistoryList.css', ['chat-history-list__item-title']],
@@ -112,6 +114,7 @@ const NO_SAVED_TEXT = [
   'chat/CrossPersonaConfirmModal.tsx', // field names, never values
   'chat/DeleteEverythingControl.tsx',
   'chat/FinalFailureNotice.tsx',
+  'chat/WritingModelOffer.tsx',
   'cloudChatAccess/CloudChatSelector.tsx',
   'cloudChatAccess/PaneHitLayer.tsx',
   'cloudChatAccess/PaneTextTarget.tsx',
@@ -122,6 +125,7 @@ const NO_SAVED_TEXT = [
   'library/BroughtIntoView.tsx',
   'library/ExportPanel.tsx',
   'middleZone/MiddleZone.tsx',
+  'modelDownload/ModelDownload.tsx',
   'navShell/ChatSearchDownload.tsx',
   'navShell/ClearConsentHistoryDialog.tsx',
   'navShell/CloudChatCollapsedStrip.tsx',

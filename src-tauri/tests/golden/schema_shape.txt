@@ -362,6 +362,7 @@ TABLE messages
   outbound_content TEXT notnull=0 pk=0 default=None
   kind TEXT notnull=1 pk=0 default=Some("'text'")
   check_json TEXT notnull=0 pk=0 default=None
+  is_draft INTEGER notnull=1 pk=0 default=Some("0")
 TABLE messages_fts
   content  notnull=0 pk=0 default=None
 TABLE messages_fts_config

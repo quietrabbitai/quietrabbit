@@ -194,6 +194,11 @@ pub struct ModelRequirement {
     /// cb-13 apply's input_var), or None. The executor gives such a row an output
     /// budget that grows with that document (executor::output_budget).
     pub rewrites: Option<String>,
+    /// items.id=1105: the local model this pass runs the step on, set at run
+    /// start with the wording (conductor::writing_profile). Never read from a
+    /// Focus: no row can name a model. None: the resolver chooses.
+    #[serde(skip)]
+    pub local_model: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

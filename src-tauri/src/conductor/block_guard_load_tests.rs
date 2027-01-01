@@ -320,13 +320,13 @@ async fn re_expansion_keeps_the_merged_clauses() {
         seed(&p, "bg-e", vec![r, tail()]).await;
         let mut d = load(&p, "bg-e").await.unwrap();
         let before = step(&d, "draft").and_guards.clone();
-        reexpand(&mut d, &resolved("essay_section")).unwrap();
+        reexpand(&mut d, &resolved("essay_section"), None).unwrap();
         assert_eq!(step(&d, "draft").and_guards, before);
         assert_eq!(before[0], present("content_brief"));
         // A loaded row that somehow lost the block clause is refused at re-expansion.
         let slot = d.steps.iter_mut().find(|s| s.action_id == "draft").unwrap();
         slot.and_guards.remove(0);
-        let e = reexpand(&mut d, &resolved("essay_section")).unwrap_err();
+        let e = reexpand(&mut d, &resolved("essay_section"), None).unwrap_err();
         assert!(e.to_string().contains("required-input guard"), "{e}");
     })
     .await;
@@ -358,7 +358,7 @@ async fn a_draft_check_row_declares_its_sources_and_gets_the_run_settings() {
                 .get("run")
                 .is_none()
         );
-        reexpand(&mut d, &resolved("essay_section")).unwrap();
+        reexpand(&mut d, &resolved("essay_section"), None).unwrap();
         let run = &step(&d, "check").block_customization.as_ref().unwrap()["draft_check"]["run"];
         assert_eq!(run["document_type"], "essay_section");
         assert_eq!(run["latitude"], "strict");

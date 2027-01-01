@@ -26,7 +26,7 @@ import {
 import { CONTINUE_MESSAGE, continuableReplyId } from './continueReply'
 import { PLAIN_CHAT_FOCUS_ID } from './plainChat'
 import { openAtMessage, requestToServe } from './openAtMessage'
-import { awayNotice, composer, refused, takeForSend, shownAs, typed } from './heldSends'
+import { awayNotice, composer, refused, splitRefusal, takeForSend, shownAs, typed } from './heldSends'
 import { atEnd, canStop, replyNews, type ReplyNews } from './replyStream'
 import { useReplyStream } from './useReplyStream'
 import { cancelRetryWait } from './retryWait'
@@ -40,6 +40,8 @@ import { useFinalFailures } from './useFinalFailure'
 import { FinalFailureNotice } from './FinalFailureNotice'
 import { findLastCopyableReply } from './copyLastResponse'
 import { DraftCheck } from './DraftCheck'
+import { DraftNote } from './DraftNote'
+import { WritingModelOffer } from './WritingModelOffer'
 import { awaitsTypedAnswer, checkRecord, versionNote } from './draftCheckRules'
 import { useCopyReview } from '../copyReview/useCopyReview'
 import { useCopyGestures } from '../copyReview/useCopyGestures'
@@ -205,6 +207,9 @@ export function ChatPane({
   const draft = box.draft
   const [searchRound, setSearchRound] = useState(0)
   const [sendError, setSendError] = useState<string | null>(null)
+  /** items.id=1105: the crisis resources a refused send came back with. */
+  const [refusedCrisis, setRefusedCrisis] = useState<string | null>(null)
+  const crisisBlockRef = useRef<HTMLParagraphElement>(null)
   /** items.id=904 (PLAN_904 D3 A): the run plan chooser, open for a send that answered
    *  plan_required (the turn is re-sent once approved) or for a parked run's stop notice
    *  (the run is resumed once approved). */
@@ -358,6 +363,7 @@ export function ChatPane({
   // job, not MiddleZone's.
   useEffect(() => {
     setSendError(null)
+    setRefusedCrisis(null)
     setPlanRequest(null)
     setPlanApproved(null)
     setRunStop(null)
@@ -850,6 +856,7 @@ export function ChatPane({
     const chat = chatTokenRef.current ?? chatReads.begin()
 
     setSendError(null)
+    setRefusedCrisis(null)
     setCrossPersonaCheckError(null)
     followEndRef.current = true
     resolveCrossPersonaConfirmation()
@@ -905,6 +912,12 @@ export function ChatPane({
             confirmed_cross_persona_fact_ids: confirmedFactIds,
           })
           .catch(() => ({ status: 'error' as const, error: 'internal error' }))
+        if (result.status !== 'ok') {
+          // decisions.id=607: shown even when this chat has been left.
+          const { code, crisis } = splitRefusal(result.error)
+          setRefusedCrisis(crisis)
+          result.error = code
+        }
         if (chat.stale) {
           if (result.status !== 'ok') keep(true)
           return
@@ -1064,6 +1077,11 @@ export function ChatPane({
     if (!el) return
     if (followEndRef.current) el.scrollTop = el.scrollHeight
   }, [collapsed, messages, shownContent])
+  // items.id=1105: the crisis resources are brought into view as they appear,
+  // and again when the floor is opened.
+  useEffect(() => {
+    if (!collapsed) crisisBlockRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [collapsed, refusedCrisis])
 
   // items.id=1098: a search result opened this chat at one message. Declared
   // after the two follow effects above, so it has the last word on where the
@@ -1559,6 +1577,9 @@ export function ChatPane({
                                 : m.content}
                     </span>
                   )}
+                  {m.is_draft && !m.is_error && m.content !== '' && m.id !== liveMessageId && (
+                    <DraftNote />
+                  )}
                   {isIncompleteReply(m) && m.id !== liveMessageId && (
                     <span className="chat-pane__incomplete-note">
                       {m.reply_status === 'cancelled'
@@ -1668,6 +1689,15 @@ export function ChatPane({
               {t('navShell.chat.sendError', { message: sharedErrorText(t, sendError) })}
             </p>
           )}
+          {refusedCrisis && (
+            <p
+              ref={crisisBlockRef}
+              role="alert"
+              className="chat-pane__send-error chat-pane__crisis-block"
+            >
+              {refusedCrisis}
+            </p>
+          )}
           {crossPersonaCheckError && (
             <p role="alert" className="chat-pane__send-error">
               {t('navShell.chat.crossPersonaConfirmCheckError', {
@@ -1725,6 +1755,7 @@ export function ChatPane({
           contextKey={contextKey}
         />
       )}
+      {!collapsed && focusId === 'writing-assistant' && <WritingModelOffer focusId={focusId} refused={sendError === 'writing_model_needed'} />}
       <form
         className="chat-pane__input-row"
         onSubmit={(e) => {

@@ -53,7 +53,7 @@ pub(crate) fn expand(
     let BlockSpec::Revise(spec) = &parsed.spec else {
         return Err("cb-14: expand called on another block's row".to_owned());
     };
-    let reg = registry()?;
+    let reg = input.types()?;
     let (t, s) = resolve_type(&spec.document_type, input, reg)?;
     let p = &reg.phrases.revise;
     let length = *t.length_words.get(&s.length).ok_or_else(|| {
@@ -138,6 +138,7 @@ mod tests {
                 external_allowed: false,
                 document_type: None,
                 envelope_override: None,
+                registry: None,
             },
         )
     }

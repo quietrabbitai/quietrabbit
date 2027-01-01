@@ -1286,6 +1286,7 @@ mod tests {
                 },
                 class_preference: None,
                 rewrites: None,
+                local_model: None,
             });
         }
         assert!(expanded.is_external_for_lint());

@@ -4,6 +4,7 @@
 mod authorize_tests;
 pub mod block_dispatch;
 pub mod bound_spec;
+pub mod british;
 pub mod carry_scan;
 pub mod check_block;
 pub mod checkin;
@@ -96,3 +97,4 @@ pub mod visibility;
 pub mod web_search;
 #[cfg(test)]
 mod writing_assistant_tests;
+pub mod writing_profile;

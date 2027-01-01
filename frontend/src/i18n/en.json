@@ -1359,11 +1359,32 @@
   },
   "errors": {
     "personaLookupUnavailable": "Couldn't check this Persona just now. Try again.",
+    "writingModelNeeded": "I need the larger writing model before I can write here. Try again once it is ready.",
     "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it."
   },
   "screenErrors": {
     "fileDamaged": "This file is damaged and can't be opened.",
     "somethingWentWrong": "Something went wrong on this computer. Try again.",
     "hiddenWhileDamaged": "Nothing can be shown here while this file is damaged."
+  },
+  "draftNote": {
+    "checkAboutYou": "This draft may add things about you, your reasons or your feelings. Check them before you use it."
+  },
+  "modelDownload": {
+    "facts": "{{name}}. A one-time download of {{size}} GB. Licence: {{licence}}.",
+    "download": "Download",
+    "downloading": "Downloading: {{percent}}%",
+    "cancel": "Cancel",
+    "failed": "The download did not finish.",
+    "tryAgain": "Try again",
+    "noSpace": "There is not enough free space for this download. It needs {{size}} GB."
+  },
+  "writingModelOffer": {
+    "needed": "I need a larger writing model before I can write here. It runs on your computer and everything stays there.",
+    "meanwhile": "Downloading the writing model. I can write here once it is ready. The rest of Quiet Rabbit works as usual.",
+    "ready": "The writing model is ready. You can send your message now.",
+    "turnedOff": "The writing model is turned off. Turn it on and I can write here.",
+    "turnOn": "Turn on",
+    "notTurnedOn": "I couldn't turn it on. Try again."
   }
 }

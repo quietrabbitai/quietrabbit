@@ -298,6 +298,7 @@ mod tests {
             outbound_content: None,
             kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
             check_json: None,
+            is_draft: false,
         };
         assert!(marker_allows_skip(
             &marker,

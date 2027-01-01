@@ -214,6 +214,7 @@ fn expand_draft(t: &DocumentType) -> ActionDefinition {
             external_allowed: false,
             document_type: None,
             envelope_override: None,
+            registry: None,
         },
     )
     .unwrap_or_else(|e| panic!("cb-12 for {} does not expand: {e}", t.id))

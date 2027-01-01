@@ -242,6 +242,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/messages_011.sql"),
     },
     SchemaFile {
+        prefix: "messages",
+        version: 12,
+        sql: include_str!("../../schema/messages_012.sql"),
+    },
+    SchemaFile {
         prefix: "outputs",
         version: 1,
         sql: include_str!("../../schema/outputs_001.sql"),
@@ -760,6 +765,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         prefix: "shared",
         version: 60,
         sql: include_str!("../../schema/shared_060.sql"),
+    },
+    SchemaFile {
+        prefix: "shared",
+        version: 62,
+        sql: include_str!("../../schema/shared_062.sql"),
     },
     SchemaFile {
         prefix: "tier3_cookies",
@@ -3114,15 +3124,15 @@ mod tests {
             .await
             .expect("shared migration chain must apply cleanly on a fresh db");
         assert_eq!(
-            applied, 59,
-            "expected all fifty-nine shared schema versions to apply"
+            applied, 60,
+            "expected all sixty shared schema versions to apply"
         );
 
         let version: (i64,) = sqlx::query_as("SELECT MAX(version) FROM schema_version")
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(version.0, 60);
+        assert_eq!(version.0, 62);
     }
 
     /// items.id=708 / items.id=703 / items.id=724: shared_026.sql and
@@ -3718,8 +3728,8 @@ mod tests {
             .expect("drift-healing run must succeed");
 
         assert_eq!(
-            applied, 58,
-            "shared v2 through v60 should count as newly applied from a stale v1 database"
+            applied, 59,
+            "shared v2 through v62 should count as newly applied from a stale v1 database"
         );
 
         // items.id=427: shared_013.sql drops tier3_providers (generalized
@@ -5134,7 +5144,7 @@ mod tests {
                 .await
                 .unwrap();
         let versions: Vec<i64> = versions.into_iter().map(|v| v.0).collect();
-        assert_eq!(versions, (1..=58).chain([60]).collect::<Vec<i64>>());
+        assert_eq!(versions, (1..=58).chain([60, 62]).collect::<Vec<i64>>());
         let description: String =
             sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 8")
                 .fetch_one(&mut conn)

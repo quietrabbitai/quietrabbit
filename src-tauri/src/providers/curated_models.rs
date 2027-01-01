@@ -25,7 +25,8 @@
 // for evaluation.
 
 /// Tags QR may pull. Exact match only; see the module comment.
-pub const CURATED_LOCAL_MODEL_TAGS: &[&str] = &["llama3.2:3b", "llama3.1:8b", "qwen2.5:7b"];
+pub const CURATED_LOCAL_MODEL_TAGS: &[&str] =
+    &["llama3.2:3b", "llama3.1:8b", "qwen2.5:7b", "gemma4:12b"];
 
 /// The vision-OCR model ingestion runs (commands/ingest.rs). Not a curated
 /// chat model: no providers row, never routed to, never offered as one. It can
@@ -46,6 +47,9 @@ pub const SEARCH_MODEL_TAG: &str = "embeddinggemma:latest";
 /// different digest. QR checks it after a pull and before every generate or
 /// chat call, and refuses on any difference (fail closed).
 ///
+/// gemma4:12b (items.id=1105): the manifest digest of the round 1 pull, equal to
+/// what a second Ollama store listed for the tag on 2026-12-27.
+///
 /// Values: sha256 of the manifest body served by registry.ollama.ai on
 /// 2026-12-14 (handoff 7 records). qwen2.5:7b was read from the registry
 /// only. Changing a model means changing its line here, reviewed like a code
@@ -62,6 +66,10 @@ pub const PINNED_MODEL_DIGESTS: &[(&str, &str)] = &[
     (
         "qwen2.5:7b",
         "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e",
+    ),
+    (
+        "gemma4:12b",
+        "6114515d63c17436a7c0417d82820ac65ad643e2806c5a3c89cb62846436ed0b",
     ),
     (
         SEARCH_MODEL_TAG,

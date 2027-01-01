@@ -95,6 +95,9 @@ pub struct MessageInfo {
     pub kind: String,
     /// items.id=908: a check message's state (CheckRecord as JSON).
     pub check_json: Option<String>,
+    /// items.id=1105: a Writing Assistant draft. The screen stands the
+    /// check-this line under it.
+    pub is_draft: bool,
 }
 
 /// Push event payload for "message-content-ready" (items.id=320). Emitted
@@ -140,6 +143,7 @@ fn to_message_info(r: message_store::MessageRecord) -> MessageInfo {
         model_id: r.model_id,
         kind: r.kind,
         check_json: r.check_json,
+        is_draft: r.is_draft,
     }
 }
 
@@ -733,6 +737,16 @@ pub async fn send_message(
         }
     }
 
+    // 0.4. R1 crisis-handling floor (decisions.id=607, items.id=265): local,
+    // deterministic check on the raw fresh turn (`content`), NOT the blended
+    // history window built in step 2 below -- detecting on the blended
+    // window would re-fire the resource block on every following turn for
+    // up to HISTORY_WINDOW messages after the actual disclosure, which is
+    // exactly the "repeated check-in" behavior decisions.id=607 point 2
+    // rules out. items.id=1105: before the preflight, which can refuse the
+    // turn; the refusal then carries the resource block.
+    let crisis_detected = crate::conductor::crisis::detect(&content);
+
     // 0.5. items.id=901 (the run plan): the plan preflight, BEFORE the turn is saved. A
     // Focus whose plan needs an approval this chat does not have is refused with
     // `plan_required` here, so the turn is not saved and the call-again (after
@@ -748,7 +762,8 @@ pub async fn send_message(
         focus_id.clone(),
         context_key.clone(),
     )
-    .await?;
+    .await
+    .map_err(|e| refusal_with_crisis_block(e, crisis_detected))?;
 
     // 1. Persist the user's turn. items.id=587 (decisions.id=844): the
     // owning chat row is no longer created/bumped here -- that now happens
@@ -769,15 +784,6 @@ pub async fn send_message(
         &content,
     )
     .await?;
-
-    // 1.5. R1 crisis-handling floor (decisions.id=607, items.id=265): local,
-    // deterministic check on the raw fresh turn (`content`), NOT the blended
-    // history window built in step 2 below -- detecting on the blended
-    // window would re-fire the resource block on every following turn for
-    // up to HISTORY_WINDOW messages after the actual disclosure, which is
-    // exactly the "repeated check-in" behavior decisions.id=607 point 2
-    // rules out.
-    let crisis_detected = crate::conductor::crisis::detect(&content);
 
     // 2. Build the bounded conversation-history prefix (includes the turn
     // just saved above as the last entry).
@@ -828,7 +834,8 @@ pub async fn send_message(
         Some(external_input),
         request,
     )
-    .await?
+    .await
+    .map_err(|e| refusal_with_crisis_block(e, crisis_detected))?
     {
         execution::LoadOutcome::Ready(run) => *run,
         // The preflight above said this plan was approved; it no longer is (an approval
@@ -874,6 +881,18 @@ pub async fn send_message(
         detection,
     )
     .await
+}
+
+/// What a refused start tells the screen (items.id=1105, decisions.id=607). The
+/// writing-model refusal of a turn the crisis detector fired on carries the
+/// resource block after its code and a newline; every other error is unchanged.
+/// Nothing about the detection is logged or stored.
+pub(crate) fn refusal_with_crisis_block(error: String, crisis_detected: bool) -> String {
+    if crisis_detected && error == crate::conductor::writing_profile::NEEDED_CODE {
+        format!("{error}\n{}", crate::conductor::crisis::resource_block())
+    } else {
+        error
+    }
 }
 
 /// The user's newest turns, oldest first, as detection reads them (items.id=939):
@@ -1125,6 +1144,7 @@ mod tests {
             outbound_content: None,
             kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
             check_json: None,
+            is_draft: false,
         }
     }
 
@@ -2305,6 +2325,7 @@ mod tests {
             outbound_content: None,
             kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
             check_json: None,
+            is_draft: false,
         };
         let info = to_message_info(record);
         assert!(info.personal_flagged);
@@ -2338,6 +2359,7 @@ mod check_message_history_tests {
             outbound_content: None,
             kind: kind.to_owned(),
             check_json: None,
+            is_draft: false,
         };
         let mut history = vec![row("user", "first", message_store::KIND_TEXT)];
         history.extend(

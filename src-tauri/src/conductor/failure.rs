@@ -59,6 +59,12 @@ pub enum ConductorError {
     OllamaGeneration { plain_language: String },
     #[error("{plain_language}")]
     OllamaInvalidRequest { plain_language: String },
+    /// items.id=1105: the server's own words said the model could not load
+    /// (providers::ollama_client reads them and drops them). Handled as a
+    /// generation failure; a step with its own model words it differently
+    /// (FailureHandler::handle_own_model).
+    #[error("{plain_language}")]
+    OllamaLoadFailed { plain_language: String },
     /// items.id=587: the sidecar is trusted/reachable, but the requested
     /// model itself isn't pulled yet (Ollama's own HTTP 404 "model ...
     /// not found" on /api/generate and /api/chat) -- distinct from
@@ -181,6 +187,7 @@ impl ConductorError {
             Self::OllamaUnavailable { plain_language }
             | Self::OllamaTimeout { plain_language }
             | Self::OllamaGeneration { plain_language }
+            | Self::OllamaLoadFailed { plain_language }
             | Self::OllamaInvalidRequest { plain_language }
             | Self::OllamaModelMissing { plain_language }
             | Self::QualityBelowFloor { plain_language }
@@ -355,7 +362,7 @@ impl FailureHandler {
             ConductorError::OllamaTimeout { .. } => self.escalate_stall(msg, sid, fid),
 
             // F1 — Generation failure: retry up to MAX_RETRIES
-            ConductorError::OllamaGeneration { .. } => {
+            ConductorError::OllamaGeneration { .. } | ConductorError::OllamaLoadFailed { .. } => {
                 if retry_count >= MAX_RETRIES {
                     return self.escalate_failed_retry("F1", sid, fid, false);
                 }
@@ -639,6 +646,46 @@ impl FailureHandler {
         // F_UNEXPECTED is produced via handle_unexpected() for non-ConductorError errors.
     }
 
+    /// items.id=1105 (decisions.id=1017): the outcome of a failed step that
+    /// runs on one local model and no other. No external service is offered
+    /// or named, in the text or as an action. The retries are those of
+    /// [`Self::handle`]; a model that still cannot load parks the run with
+    /// what to do.
+    pub fn handle_own_model(
+        &self,
+        error: &ConductorError,
+        action_id: Option<&str>,
+        focus_id: Option<&str>,
+        retry_count: u32,
+    ) -> FailureResult {
+        let mut result = Self::with_escalation(self.external_access, false).handle(
+            error,
+            action_id,
+            focus_id,
+            retry_count,
+        );
+        match error {
+            ConductorError::OllamaLoadFailed { .. } if result.action != FailureAction::Retry => {
+                result.plain_language =
+                    crate::conductor::writing_profile::COULD_NOT_START.to_owned();
+            }
+            ConductorError::OllamaUnavailable { .. } => {
+                result.action = FailureAction::AwaitUser;
+                result.is_recoverable = true;
+                result.severity = FailureSeverity::Require;
+                result.plain_language =
+                    "The local AI isn't responding. Please try again.".to_owned();
+            }
+            ConductorError::ContextWindowExceeded { .. } => {
+                result.plain_language = "This is too long to write on this computer. \
+                     Shorten the document and try again."
+                    .to_owned();
+            }
+            _ => {}
+        }
+        result
+    }
+
     /// Produce an F_UNEXPECTED result for errors that cannot be classified
     /// as a known ConductorError variant. Called by StepExecutor for
     /// non-ConductorError panics / unknown errors.
@@ -897,6 +944,54 @@ mod tests {
 
     fn err(variant: ConductorError) -> ConductorError {
         variant
+    }
+
+    /// items.id=1105: whatever fails on a step's own model, at every attempt
+    /// and under every ceiling, nothing external is offered or named.
+    #[test]
+    fn a_step_on_its_own_model_never_offers_or_names_an_external_service() {
+        let plain_language = || "The local AI isn't responding. Or use an external service.";
+        let errors = [
+            ConductorError::OllamaUnavailable {
+                plain_language: plain_language().to_owned(),
+            },
+            ConductorError::OllamaTimeout {
+                plain_language: "The local AI stopped responding. Please try again.".to_owned(),
+            },
+            ConductorError::OllamaGeneration {
+                plain_language: "x".to_owned(),
+            },
+            ConductorError::OllamaLoadFailed {
+                plain_language: "x".to_owned(),
+            },
+            ConductorError::ContextWindowExceeded {
+                plain_language: plain_language().to_owned(),
+            },
+            ConductorError::QualityBelowFloor {
+                plain_language: "x".to_owned(),
+            },
+        ];
+        for tier in [1, 2, 3] {
+            for error in &errors {
+                for attempt in 0..=MAX_RETRIES {
+                    let r = handler(tier).handle_own_model(error, None, None, attempt);
+                    let text = r.plain_language.to_lowercase();
+                    assert_ne!(r.action, FailureAction::OfferTier2, "{error:?}");
+                    for word in ["external", "hosted", "provider", "cloud"] {
+                        assert!(!text.contains(word), "{error:?} {attempt}: {text}");
+                    }
+                }
+            }
+            let load = &errors[3];
+            let first = handler(tier).handle_own_model(load, None, None, 0);
+            assert_eq!(first.action, FailureAction::Retry);
+            let last = handler(tier).handle_own_model(load, None, None, MAX_RETRIES);
+            assert_eq!(last.action, FailureAction::AwaitUser);
+            assert_eq!(
+                last.plain_language,
+                crate::conductor::writing_profile::COULD_NOT_START
+            );
+        }
     }
 
     // -- F_SYSTEM ------------------------------------------------------------

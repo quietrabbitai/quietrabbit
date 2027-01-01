@@ -304,7 +304,10 @@ A timeout is never retried, and once a reply has started no failure is retried.
 One NDJSON line is capped at 2 MiB and the reply text at 8 MiB (review R34-3); past either the call
 ends as OllamaInvalidRequest, which keeps its message and is neither retried nor offered to an external
 service. chat() sends num_predict like generate().
-Before the first line, an error other than a timeout keeps its retryable class.
+Before the first line, an error other than a timeout keeps its retryable class. A load failure there
+(LOAD_FAILURE_WORDS, read from 0.40.19's source, not seen from a running Ollama; re-read at a pin
+bump) is OllamaLoadFailed, with the same sentence as a generation failure; the server's text is
+read from a failed status's body (64 KiB at most) and never logged, stored or shown (items.id=1105).
 A plain local chat reply is passed on as it arrives (`generate_streamed`, items.id=1080, see the
 local-reply-stream rule); every other local call is shown when it is whole. A
 run waiting for the one inference slot gives up after 60 s ("busy"), and ingest

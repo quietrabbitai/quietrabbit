@@ -142,6 +142,18 @@ pub struct ExpandInput<'a> {
     /// items.id=897: the mode profile of the run's launch answer. Applied through
     /// tighten() after the Focus-ceiling clamp, so it can only narrow. None at LOAD.
     pub envelope_override: Option<&'a EnvelopeOverride>,
+    /// items.id=1105: the wording of this pass. None: the shipped document types.
+    pub registry: Option<&'a document_type::Registry>,
+}
+
+impl ExpandInput<'_> {
+    /// The document types this expansion reads.
+    pub(crate) fn types(&self) -> Result<&document_type::Registry, String> {
+        match self.registry {
+            Some(r) => Ok(r),
+            None => document_type::registry(),
+        }
+    }
 }
 
 /// items.id=897: what a run-start re-expansion needs from LOAD, kept on the
@@ -420,6 +432,7 @@ pub(crate) fn finish(
             range,
             class_preference: common.class_preference,
             rewrites: built.rewrites,
+            local_model: None,
         }),
     })
 }

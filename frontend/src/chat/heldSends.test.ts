@@ -2,7 +2,7 @@
 //   node --experimental-strip-types src/chat/heldSends.test.ts
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { awayNotice, composer, refused, takeForSend, shownAs, typed, type Composer } from './heldSends.ts'
+import { awayNotice, composer, refused, splitRefusal, takeForSend, shownAs, typed, type Composer } from './heldSends.ts'
 
 /** Typed and sent from A's box, which the send then clears. */
 const sent = (text: string): Composer => takeForSend(typed(composer('A'), text), text)
@@ -95,3 +95,24 @@ assert.ok(!/setDraft\(/.test(pane))
 assert.match(pane, /if \(answered\.status === 'error' \|\| !answered\.data\) keep\(true\)/)
 
 console.log('heldSends.test.ts: all assertions passed')
+
+// items.id=1105: the crisis resources that come with a writing-model refusal.
+{
+  const block = 'First line.\n\nUnited States: call 988.'
+  assert.deepEqual(splitRefusal(`writing_model_needed\n${block}`), {
+    code: 'writing_model_needed',
+    crisis: block,
+  })
+  assert.deepEqual(splitRefusal('writing_model_needed'), { code: 'writing_model_needed', crisis: null })
+  assert.deepEqual(splitRefusal('other\nerror'), { code: 'other\nerror', crisis: null })
+
+  // The screen side. Source checks: the repo has no DOM test runner.
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
+  const chat = read('./ChatPane.tsx')
+  assert.match(chat, /const \{ code, crisis \} = splitRefusal\(result\.error\)/)
+  // Set before a left chat returns early, so it is not lost with the chat.
+  assert.ok(chat.indexOf('setRefusedCrisis(crisis)') < chat.indexOf("if (result.status !== 'ok') keep(true)"))
+  assert.match(chat, /role="alert"\s+className="chat-pane__send-error chat-pane__crisis-block"/)
+  assert.match(chat, /crisisBlockRef\.current\?\.scrollIntoView/)
+  assert.match(read('./ChatPane.css'), /\.chat-pane__crisis-block \{[^}]*white-space: pre-wrap;/)
+}

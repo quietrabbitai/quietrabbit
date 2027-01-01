@@ -317,7 +317,13 @@ pub(crate) async fn plan_preflight(
         focus_id,
         Some(context_key),
     );
-    if run.load().await.is_err() || run.authorize_checks().await.is_err() {
+    match run.load().await {
+        Ok(()) => {}
+        // items.id=1105: refused here, before the turn is saved.
+        Err(e @ LifecycleError::WritingModelNeeded) => return Err(e.to_string()),
+        Err(_) => return Ok(()),
+    }
+    if run.authorize_checks().await.is_err() {
         return Ok(());
     }
     match run.plan_gate().await {
@@ -411,7 +417,8 @@ pub async fn submit_focus_run(
         None, // items.id=883: no history, so external_input defaults to the typed text
         request,
     )
-    .await?
+    .await
+    .map_err(|e| crate::commands::messages::refusal_with_crisis_block(e, crisis_detected))?
     {
         LoadOutcome::Ready(run) => *run,
         // items.id=901: nothing was written and no run was parked.

@@ -65,6 +65,8 @@ pub struct MessageRecord {
     pub kind: String,
     /// items.id=908: a check message's state as JSON, None on a text row.
     pub check_json: Option<String>,
+    /// items.id=1105 (messages_012.sql): a Writing Assistant draft.
+    pub is_draft: bool,
 }
 
 /// How an assistant reply ended (messages.reply_status). Stored as text with
@@ -227,7 +229,7 @@ pub(crate) async fn open_messages_db(
 /// The column list every message SELECT reads, so the row mapper and the
 /// queries cannot drift apart.
 const MESSAGE_COLUMNS: &str = "id, context_key, sender, content, focus_run_id, created_at, \
-     is_error, personal_flagged, provider_id, model_id, reply_status, outbound_content, kind, check_json";
+     is_error, personal_flagged, provider_id, model_id, reply_status, outbound_content, kind, check_json, is_draft";
 
 fn row_to_message_record(r: &sqlx::sqlite::SqliteRow) -> Result<MessageRecord, sqlx::Error> {
     let status: String = r.try_get("reply_status")?;
@@ -249,6 +251,7 @@ fn row_to_message_record(r: &sqlx::sqlite::SqliteRow) -> Result<MessageRecord, s
         outbound_content: r.try_get("outbound_content")?,
         kind: r.try_get("kind")?,
         check_json: r.try_get("check_json")?,
+        is_draft: r.try_get::<i64, _>("is_draft")? != 0,
     })
 }
 
@@ -349,6 +352,7 @@ pub async fn save_message_with_provenance(
         outbound_content: provenance.outbound_content.map(str::to_owned),
         kind: KIND_TEXT.to_owned(),
         check_json: None,
+        is_draft: false,
     })
 }
 
@@ -376,6 +380,20 @@ pub async fn save_check_message(
     Ok(id)
 }
 
+/// items.id=1105: marks the reply of a run as a Writing Assistant draft, so
+/// the screen can stand the check-this line under it. A run with no chat reply
+/// changes nothing.
+pub async fn mark_reply_as_draft(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<(), MessageStoreError> {
+    sqlx::query("UPDATE messages SET is_draft = 1 WHERE focus_run_id = ? AND sender = 'assistant'")
+        .bind(run_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// A changed version of a draft (items.id=908), shown as a reply of its own. No
 /// focus_run_id: the run that wrote the first version already has its reply row.
 pub async fn save_version_message(
@@ -386,8 +404,8 @@ pub async fn save_version_message(
 ) -> Result<String, MessageStoreError> {
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
-        "INSERT INTO messages (id, context_key, sender, content, created_at, check_json)
-         VALUES (?, ?, 'assistant', ?, ?, ?)",
+        "INSERT INTO messages (id, context_key, sender, content, created_at, check_json, is_draft)
+         VALUES (?, ?, 'assistant', ?, ?, ?, 1)",
     )
     .bind(&id)
     .bind(context_key)
@@ -726,6 +744,8 @@ mod tests {
     const MESSAGES_SCHEMA_V7: &str = include_str!("../../schema/messages_007.sql");
     // items.id=908: kind and check_json are read the same way.
     const MESSAGES_SCHEMA_V11: &str = include_str!("../../schema/messages_011.sql");
+    // items.id=1105: is_draft, read the same way.
+    const MESSAGES_SCHEMA_V12: &str = include_str!("../../schema/messages_012.sql");
 
     async fn test_db() -> SqliteConnection {
         let mut conn = SqliteConnectOptions::new()
@@ -742,6 +762,7 @@ mod tests {
             .chain(parse_statements(MESSAGES_SCHEMA_V6))
             .chain(parse_statements(MESSAGES_SCHEMA_V7))
             .chain(parse_statements(MESSAGES_SCHEMA_V11))
+            .chain(parse_statements(MESSAGES_SCHEMA_V12))
         {
             sqlx::query(&stmt)
                 .execute(&mut conn)
@@ -1083,6 +1104,42 @@ mod tests {
         drop(lock);
     }
 
+    /// items.id=1105: only the run's reply is marked, never the user's row, and
+    /// a changed version of a draft is a draft too.
+    #[tokio::test]
+    async fn a_draft_reply_is_marked_and_so_is_its_changed_version() {
+        let mut conn = test_db().await;
+        for (id, sender, run) in [
+            ("u", "user", "r1"),
+            ("a", "assistant", "r1"),
+            ("b", "assistant", "r2"),
+        ] {
+            sqlx::query(
+                "INSERT INTO messages (id, context_key, sender, content, focus_run_id, created_at)
+                 VALUES (?, 'chat-1', ?, 'x', ?, '2026-01-01T00:00:00Z')",
+            )
+            .bind(id)
+            .bind(sender)
+            .bind(run)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        mark_reply_as_draft(&mut conn, "r1").await.unwrap();
+        let version = save_version_message(&mut conn, "chat-1", "y", "{}")
+            .await
+            .unwrap();
+        let mut marked: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM messages WHERE is_draft = 1")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        marked.sort();
+        let mut expected = vec!["a".to_owned(), version];
+        expected.sort();
+        assert_eq!(marked, expected);
+    }
+
     /// Column names of the messages table, via pragma_table_info.
     async fn messages_columns(conn: &mut SqliteConnection) -> Vec<String> {
         sqlx::query_scalar::<_, String>("SELECT name FROM pragma_table_info('messages')")
@@ -1203,7 +1260,7 @@ mod tests {
         }
         assert_eq!(
             messages_applied_versions(&mut conn).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12]
         );
 
         // Every old row loads through the real read path, other columns intact.
@@ -1274,7 +1331,7 @@ mod tests {
         assert!(!cols.contains(&"reviewed_at_risk_rating".to_owned()));
         assert_eq!(
             messages_applied_versions(&mut conn).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12]
         );
         conn.close().await.expect("close must succeed");
 
@@ -1285,7 +1342,7 @@ mod tests {
             assert_eq!(messages_columns(&mut conn).await, cols);
             assert_eq!(
                 messages_applied_versions(&mut conn).await,
-                vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
+                vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12]
             );
             conn.close().await.expect("close must succeed");
         }

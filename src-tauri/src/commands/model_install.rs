@@ -35,6 +35,8 @@ pub struct PullCancellationRegistry {
     tokens: std::collections::HashMap<String, CancellationToken>,
     search_task: Option<String>,
     image_task: Option<String>,
+    /// items.id=1105: the running download of each local model, by provider id.
+    model_tasks: std::collections::HashMap<String, String>,
 }
 
 impl PullCancellationRegistry {
@@ -58,6 +60,30 @@ impl PullCancellationRegistry {
         self.image_task
             .clone()
             .filter(|id| self.tokens.contains_key(id))
+    }
+
+    /// The download of this local model that is running, if one is.
+    fn model_download(&self, provider_id: &str) -> Option<String> {
+        self.model_tasks
+            .get(provider_id)
+            .filter(|id| self.tokens.contains_key(*id))
+            .cloned()
+    }
+
+    /// The install guard (items.id=1105, a rider of items.id=580): one download
+    /// of a model at a time. Err is the task already running.
+    fn begin_model(
+        &mut self,
+        provider_id: &str,
+        token: CancellationToken,
+    ) -> Result<String, String> {
+        if let Some(running) = self.model_download(provider_id) {
+            return Err(running);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.insert(id.clone(), token);
+        self.model_tasks.insert(provider_id.to_owned(), id.clone());
+        Ok(id)
     }
 
     fn cancel(&mut self, task_id: &str) -> bool {
@@ -188,12 +214,12 @@ pub async fn install_local_model(
         .ok_or_else(|| format!("provider '{id}' has no local_model_tag"))?;
     ensure_curated_tag(&id, &local_model_tag)?;
 
-    let task_id = uuid::Uuid::new_v4().to_string();
     let cancel_token = CancellationToken::new();
-    registry
-        .lock()
-        .await
-        .insert(task_id.clone(), cancel_token.clone());
+    // items.id=1105: a second request joins the download already running.
+    let task_id = match registry.lock().await.begin_model(&id, cancel_token.clone()) {
+        Ok(task_id) => task_id,
+        Err(running) => return Ok(running),
+    };
 
     let app_for_task = app.clone();
     let task_id_spawned = task_id.clone();
@@ -451,9 +477,95 @@ pub async fn download_image_reader_model(
     Ok(task_id)
 }
 
+/// items.id=1105: where an optional model that a screen offers stands. Every
+/// download screen reads this, so they agree (items.id=580).
+#[derive(Debug, Clone, Serialize, Type, PartialEq, Eq)]
+pub struct OptionalModelStatus {
+    /// The Focus that uses the model.
+    pub focus_id: String,
+    pub provider_id: String,
+    pub model_name: String,
+    pub licence: String,
+    /// Decimal bytes, small enough for a screen's numbers.
+    pub download_megabytes: u32,
+    /// "installed" | "downloading" | "not_installed" | "turned_off"
+    pub state: String,
+    pub task_id: Option<String>,
+    /// This computer can run it.
+    pub suits_computer: bool,
+    /// None when the free space could not be read.
+    pub enough_space: Option<bool>,
+}
+
+/// Room left over after a download.
+const SPARE_BYTES: u64 = 1_000_000_000;
+
+/// The optional models and where each stands. A screen about one Focus picks
+/// its own out of the list.
+#[tauri::command]
+#[specta::specta]
+pub async fn list_optional_models(
+    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
+    registry: tauri::State<'_, Mutex<PullCancellationRegistry>>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
+) -> Result<Vec<OptionalModelStatus>, String> {
+    crate::auth::session::require_session(&key_registry).await?;
+    let hardware = crate::hardware_probe::get_or_detect(&pool).await;
+    let free = tokio::task::spawn_blocking(|| {
+        crate::auth::key_rotation_io::available_space(&crate::providers::utils::get_data_root())
+    })
+    .await
+    .ok()
+    .flatten();
+    let mut out = Vec::new();
+    for profile in crate::conductor::writing_profile::profiles() {
+        let row = require_local_model(&pool, &profile.provider_id).await?;
+        let task_id = registry.lock().await.model_download(&profile.provider_id);
+        let state = if task_id.is_some() {
+            "downloading"
+        } else if !row.installed {
+            "not_installed"
+        } else if row.qr_disabled_by_user {
+            "turned_off"
+        } else {
+            "installed"
+        };
+        out.push(OptionalModelStatus {
+            focus_id: profile.focus_id.clone(),
+            provider_id: profile.provider_id.clone(),
+            model_name: profile.model_name.clone(),
+            licence: profile.licence.clone(),
+            download_megabytes: u32::try_from(profile.download_bytes / 1_000_000)
+                .unwrap_or(u32::MAX),
+            state: state.to_owned(),
+            task_id,
+            suits_computer: crate::conductor::writing_profile::computer_qualifies(
+                profile, &hardware,
+            ),
+            enough_space: free.map(|f| f >= profile.download_bytes + SPARE_BYTES),
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// items.id=1105: a model is downloaded once at a time, and again after.
+    #[test]
+    fn a_second_download_of_a_model_joins_the_first() {
+        let mut r = PullCancellationRegistry::default();
+        let first = r.begin_model("a", CancellationToken::new()).unwrap();
+        assert_eq!(
+            r.begin_model("a", CancellationToken::new()),
+            Err(first.clone())
+        );
+        assert!(r.begin_model("b", CancellationToken::new()).is_ok());
+        r.remove(&first);
+        assert_eq!(r.model_download("a"), None);
+        assert!(r.begin_model("a", CancellationToken::new()).is_ok());
+    }
 
     #[test]
     fn seeded_curated_tags_pass_the_early_check() {

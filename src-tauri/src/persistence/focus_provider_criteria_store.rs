@@ -644,11 +644,13 @@ mod tests {
             assert_eq!(
                 ids,
                 vec![
+                    // items.id=1105 (shared_062.sql): the writing model.
+                    "ollama:gemma4:12b",
                     "ollama:llama3.1:8b",
                     "ollama:llama3.2:3b",
                     "ollama:qwen2.5:7b"
                 ],
-                "local_only must match exactly the 3 curated is_local=1 Ollama rows"
+                "local_only must match exactly the 4 curated is_local=1 Ollama rows"
             );
             Ok::<(), FocusProviderCriteriaStoreError>(())
         }

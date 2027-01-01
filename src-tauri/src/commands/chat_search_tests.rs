@@ -238,6 +238,7 @@ async fn messages_written_before_the_index_are_indexed_by_its_migration() {
         // items.id=908: messages_011.sql, applied again with the two above.
         "ALTER TABLE messages DROP COLUMN kind",
         "ALTER TABLE messages DROP COLUMN check_json",
+        "ALTER TABLE messages DROP COLUMN is_draft",
         "DELETE FROM schema_version WHERE version > 7",
     ] {
         run(MINE, sql).await;

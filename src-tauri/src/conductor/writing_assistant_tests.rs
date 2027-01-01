@@ -79,7 +79,7 @@ async fn wa_for(
     .into_iter()
     .collect();
     let resolved = resolve(config.as_ref(), &stored, None, reg).unwrap();
-    reexpand(&mut def, &resolved).unwrap();
+    reexpand(&mut def, &resolved, None).unwrap();
     (def, resolved.resolution)
 }
 
@@ -1318,6 +1318,337 @@ async fn a_cover_letter_is_asked_who_it_is_for_only_when_no_place_is_named_and_o
         for _ in 0..2 {
             let (word, _) = put("chat-other", "rma_letter", blank, &[named]).await;
             assert_eq!(word, "need_recipient");
+        }
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1105: the writing profile.
+// ---------------------------------------------------------------------------
+
+async fn wa_with_profile(pool: &sqlx::SqlitePool, mode: &str, doc: &str) -> FocusDefinition {
+    use crate::conductor::writing_profile::{profiles, registry_for};
+    let profile = profiles().first();
+    let mut def = load_focus_definition_from_db(pool, FOCUS)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = read_validated(pool, FOCUS, registry().unwrap())
+        .await
+        .unwrap();
+    let stored: StoredAnswers = [
+        ("launch_mode".to_owned(), mode.to_owned()),
+        ("document_type".to_owned(), doc.to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let types = registry_for(profile).unwrap();
+    let resolved = resolve(config.as_ref(), &stored, None, types).unwrap();
+    reexpand(&mut def, &resolved, profile).unwrap();
+    def
+}
+
+/// The draft prompt the app builds is the one that was tested: its fixed text
+/// stands, in order, in the prompt saved from the round 2 run of that type.
+#[tokio::test]
+async fn the_profile_builds_the_tested_draft_prompts() {
+    let saved: HashMap<String, String> = serde_json::from_str(include_str!(
+        "../../tests/fixtures/item1105_round2_draft_prompts.json"
+    ))
+    .unwrap();
+    assert_eq!(saved.len(), 6);
+    sandbox(async {
+        let p = pool().await;
+        let slot = regex::Regex::new(r"\{[a-z0-9_]+\}").unwrap();
+        for (doc, prompt) in &saved {
+            let def = wa_with_profile(&p, "medium", doc).await;
+            let step = def.steps.iter().find(|s| s.action_id == "draft").unwrap();
+            let mut at = 0;
+            for (i, fixed) in slot.split(&step.prompt_template).enumerate() {
+                let found = prompt[at..]
+                    .find(fixed)
+                    .unwrap_or_else(|| panic!("{doc}: not in the tested prompt: {fixed:?}"));
+                assert!(i > 0 || found == 0, "{doc}: the prompt starts differently");
+                at += found + fixed.len();
+            }
+        }
+    })
+    .await;
+}
+
+/// Every mode and type loads with the profile, every model row runs on its
+/// model, and without a profile no row names one.
+#[tokio::test]
+async fn the_profile_puts_every_model_row_on_its_model() {
+    sandbox(async {
+        let p = pool().await;
+        for mode in ["quick", "medium", "high"] {
+            for t in &registry().unwrap().types {
+                let with = wa_with_profile(&p, mode, &t.id).await;
+                let models = |d: &FocusDefinition| {
+                    d.steps
+                        .iter()
+                        .filter_map(|s| s.requirement.as_ref())
+                        .map(|r| r.local_model.clone())
+                        .collect::<Vec<_>>()
+                };
+                assert!(!models(&with).is_empty());
+                assert!(models(&with)
+                    .iter()
+                    .all(|m| m.as_deref() == Some("gemma4:12b")));
+                let (without, _) = wa_for(&p, mode, &t.id).await;
+                assert!(models(&without).iter().all(Option::is_none));
+            }
+        }
+    })
+    .await;
+}
+
+const MODEL_ROW: &str = "ollama:gemma4:12b";
+
+async fn put_computer(p: &sqlx::SqlitePool, vram: u32) {
+    let v = serde_json::to_string(&crate::conductor::writing_profile::tests::computer(
+        vram, 32000,
+    ))
+    .unwrap();
+    sqlx::query(
+        "INSERT OR REPLACE INTO instance_config (key, value) \
+         VALUES ('hardware_profile_json', ?)",
+    )
+    .bind(v)
+    .execute(p)
+    .await
+    .unwrap();
+}
+
+async fn set_model(p: &sqlx::SqlitePool, column: &str, value: bool) {
+    sqlx::query(&format!("UPDATE providers SET {column} = ? WHERE id = ?"))
+        .bind(value)
+        .bind(MODEL_ROW)
+        .execute(p)
+        .await
+        .unwrap();
+}
+
+/// A capable computer drafts on the writing model or not at all; a smaller one
+/// and other Focuses are as before.
+#[tokio::test]
+async fn each_computer_has_one_writing_model() {
+    use crate::conductor::writing_profile::{for_pass, PassModel};
+    sandbox(async {
+        let p = pool().await;
+        put_computer(&p, 8589).await;
+        assert_eq!(for_pass(&p, FOCUS).await, PassModel::Missing);
+        set_model(&p, "installed", true).await;
+        assert!(matches!(for_pass(&p, FOCUS).await, PassModel::Profile(_)));
+        assert_eq!(for_pass(&p, "tech-support").await, PassModel::Today);
+        set_model(&p, "qr_disabled_by_user", true).await;
+        assert_eq!(for_pass(&p, FOCUS).await, PassModel::Missing);
+        put_computer(&p, 6000).await;
+        assert_eq!(for_pass(&p, FOCUS).await, PassModel::Today, "smaller card");
+    })
+    .await;
+}
+
+/// The refusal comes from load() and from the preflight of a send, which runs
+/// before the typed turn is saved. No plan is built and no model is called.
+#[tokio::test]
+async fn without_its_writing_model_a_capable_computer_does_not_draft() {
+    use crate::commands::execution::{plan_preflight, plan_probe_run};
+    use crate::conductor::concurrency::ConductorScheduler;
+    use crate::conductor::lifecycle::LifecycleError;
+    use crate::conductor::plan_memory::PlanMemory;
+    use std::sync::Arc;
+    sandbox(async {
+        let p = pool().await;
+        put_computer(&p, 8589).await;
+        let scheduler = Arc::new(ConductorScheduler::new());
+        let mut run = plan_probe_run(
+            Arc::clone(&scheduler),
+            p.clone(),
+            PlanMemory::default(),
+            KEY.to_owned(),
+            USER.to_owned(),
+            PERSONA.to_owned(),
+            FOCUS.to_owned(),
+            None,
+        );
+        assert!(matches!(
+            run.load().await,
+            Err(LifecycleError::WritingModelNeeded)
+        ));
+        let preflight = plan_preflight(
+            scheduler,
+            p.clone(),
+            PlanMemory::default(),
+            KEY.to_owned(),
+            USER.to_owned(),
+            PERSONA.to_owned(),
+            FOCUS.to_owned(),
+            "chat-needs-model".to_owned(),
+        )
+        .await;
+        assert_eq!(preflight, Err("writing_model_needed".to_owned()));
+    })
+    .await;
+}
+
+/// decisions.id=607: the refusal of a turn the detector fires on carries the
+/// crisis resources; any other turn is refused as before. Nothing is saved.
+#[tokio::test]
+async fn the_writing_model_refusal_keeps_the_crisis_resources() {
+    use crate::commands::execution::plan_preflight;
+    use crate::commands::messages::refusal_with_crisis_block;
+    use crate::conductor::concurrency::ConductorScheduler;
+    use crate::conductor::crisis;
+    use crate::conductor::plan_memory::PlanMemory;
+    use std::sync::Arc;
+    sandbox(async {
+        let p = pool().await;
+        put_computer(&p, 8589).await;
+        let chat = "chat-crisis-refusal";
+        for (turn, block) in [
+            (
+                "I have a plan to kill myself.",
+                Some(crisis::resource_block()),
+            ),
+            ("Please draft a note to my neighbour.", None),
+        ] {
+            let refused = plan_preflight(
+                Arc::new(ConductorScheduler::new()),
+                p.clone(),
+                PlanMemory::default(),
+                KEY.to_owned(),
+                USER.to_owned(),
+                PERSONA.to_owned(),
+                FOCUS.to_owned(),
+                chat.to_owned(),
+            )
+            .await
+            .map_err(|e| refusal_with_crisis_block(e, crisis::detect(turn)));
+            let expected = match block {
+                Some(block) => format!("writing_model_needed\n{block}"),
+                None => "writing_model_needed".to_owned(),
+            };
+            assert_eq!(refused, Err(expected), "{turn}");
+        }
+        let saved = crate::persistence::message_store::list_messages(USER, PERSONA, KEY, chat)
+            .await
+            .unwrap();
+        assert!(saved.is_empty());
+    })
+    .await;
+    // Only this refusal: the older plan refusal is unchanged.
+    assert_eq!(
+        refusal_with_crisis_block("plan_required".to_owned(), true),
+        "plan_required"
+    );
+    // send_message and submit_focus_run take no test harness (AppHandle): the
+    // detector runs before the refusal can happen, and each refusal is passed
+    // through the function above.
+    for (source, function, refusals) in [
+        (
+            include_str!("../commands/messages.rs"),
+            "pub async fn send_message(",
+            2,
+        ),
+        (
+            include_str!("../commands/execution.rs"),
+            "pub async fn submit_focus_run(",
+            1,
+        ),
+    ] {
+        let body = &source[source.find(function).expect(function)..];
+        let body = &body[..body.find("\n}\n").expect("end")];
+        let detect = body.find("crisis::detect(").expect("detect");
+        let first_start = ["execution::plan_preflight(", "load_and_authorize_run("]
+            .iter()
+            .filter_map(|c| body.find(c))
+            .min()
+            .expect("a start");
+        assert!(detect < first_start, "{function}");
+        assert_eq!(
+            body.matches("refusal_with_crisis_block(e, crisis_detected)")
+                .count(),
+            refusals,
+            "{function}"
+        );
+    }
+}
+
+/// With only the writing model, every mode and type plans on it with nothing to
+/// ask and nothing else offered.
+#[tokio::test]
+async fn every_mode_and_type_plans_on_the_writing_model() {
+    use crate::conductor::run_plan::{build, BuildInput, ResolverAnswer, StrategyKind};
+    use crate::conductor::tokens::ExternalAccess;
+    sandbox(async {
+        let p = pool().await;
+        put_computer(&p, 8589).await;
+        set_model(&p, "installed", true).await;
+        let profile = crate::conductor::writing_profile::profiles().first();
+        let types = crate::conductor::writing_profile::registry_for(profile).unwrap();
+        let config = read_validated(&p, FOCUS, types).await.unwrap();
+        let modes: Vec<String> = config
+            .as_ref()
+            .and_then(|c| c.mode_question())
+            .expect("the Writing Assistant asks a mode")
+            .options
+            .iter()
+            .map(|o| o.id.clone())
+            .collect();
+        for mode in &modes {
+            for doc in types.types.iter().map(|t| t.id.as_str()) {
+                let mut def = load_focus_definition_from_db(&p, FOCUS)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let stored: StoredAnswers = [
+                    ("launch_mode".to_owned(), mode.clone()),
+                    ("document_type".to_owned(), doc.to_owned()),
+                ]
+                .into_iter()
+                .collect();
+                let resolved = resolve(config.as_ref(), &stored, None, types).unwrap();
+                reexpand(&mut def, &resolved, profile).unwrap();
+                let plan = build(&BuildInput {
+                    pool: &p,
+                    user_id: USER,
+                    key_hex: KEY,
+                    def: &def,
+                    launch: &resolved.resolution,
+                    focus_ceiling: ExternalAccess::LocalOnly,
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                let at = format!("{mode} {doc}");
+                assert!(!plan.needs_approval, "{at}");
+                assert!(!plan.steps.is_empty(), "{at}");
+                for step in &plan.steps {
+                    assert!(
+                        matches!(&step.answer, ResolverAnswer::Selected { model_id, .. }
+                            if model_id == "gemma4:12b"),
+                        "{at} {}: {:?}",
+                        step.action_id,
+                        step.answer
+                    );
+                    assert!(step.offers.is_empty(), "{at}");
+                }
+                assert!(
+                    plan.strategies
+                        .iter()
+                        .any(|s| s.kind == StrategyKind::Local && s.listed),
+                    "{at}"
+                );
+                assert!(
+                    plan.alternatives
+                        .iter()
+                        .all(|a| a.kind != Some(StrategyKind::PaidApi)),
+                    "{at}"
+                );
+            }
         }
     })
     .await;

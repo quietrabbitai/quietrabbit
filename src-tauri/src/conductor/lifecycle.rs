@@ -226,6 +226,11 @@ pub enum LifecycleError {
     /// replaces a stored answer.
     #[error("Launch answers: {0}")]
     LaunchAnswers(String),
+    /// items.id=1105 (decisions.id=1017): this computer's writing model is not
+    /// downloaded or is turned off, so the Focus does not draft. Said before any
+    /// model is called and before a plan is built.
+    #[error("{}", crate::conductor::writing_profile::NEEDED_CODE)]
+    WritingModelNeeded,
     /// items.id=897 (decisions.id=948 point 5): a RESUMED run of a Focus that asks a
     /// launch question whose row has no chat. The run has no context_key (a row from before outputs_019, or a run
     /// with no chat), so it cannot read the chat's answers, and the Focus defaults
@@ -1051,6 +1056,7 @@ pub(crate) async fn load_focus_definition_from_db(
                                     crate::conductor::model_block::EXTERNAL_MODEL_BLOCKS_ALLOWED,
                                 document_type: None,
                                 envelope_override: None,
+                                registry: None,
                             },
                         )
                         .map_err(fail)?;
@@ -2408,7 +2414,15 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         use crate::conductor::run_settings::{
             reexpand, resolve, saved_settings_patch, LaunchResolution, SavedSettingsContext,
         };
+        use crate::conductor::writing_profile::PassModel;
         let fail = |m: String| LifecycleError::LaunchAnswers(m);
+        // items.id=1105: the wording and the model of this pass, decided together.
+        let profile =
+            match crate::conductor::writing_profile::for_pass(&self.pool, &self.focus_id).await {
+                PassModel::Today => None,
+                PassModel::Profile(p) => Some(p),
+                PassModel::Missing => return Err(LifecycleError::WritingModelNeeded),
+            };
         let registry = crate::conductor::model_block::document_type::registry()
             .map_err(LifecycleError::LaunchAnswers)?;
         let config =
@@ -2471,10 +2485,11 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .map_err(LifecycleError::LaunchAnswers)?,
             None => None,
         };
-        let resolved = resolve(config.as_ref(), &stored, saved.as_ref(), registry)
+        let types = crate::conductor::writing_profile::registry_for(profile).map_err(fail)?;
+        let resolved = resolve(config.as_ref(), &stored, saved.as_ref(), types)
             .map_err(|e| fail(e.to_string()))?;
         let def = self.focus_def.as_mut().expect("load() just set focus_def");
-        reexpand(def, &resolved).map_err(|e| fail(e.to_string()))?;
+        reexpand(def, &resolved, profile).map_err(|e| fail(e.to_string()))?;
         self.launch = resolved.resolution;
         Ok(())
     }
@@ -5236,6 +5251,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }
         }
 
+        self.mark_the_draft().await;
         self.check_the_draft(&output_id).await;
 
         self._output_id = Some(output_id.clone());
@@ -5254,15 +5270,63 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         })
     }
 
-    /// The reply of this pass, when it is a Writing Assistant draft that was
-    /// written whole: the last step on the track is one of the voice rows, which
-    /// close every drafting path, handed on unchanged or not.
-    fn written_draft(&self) -> Option<&str> {
+    /// Whether the reply of this pass is a Writing Assistant draft, cut off or
+    /// not: the last step on the track is one of the voice rows, which close
+    /// every drafting path, handed on unchanged or not.
+    fn drafted(&self) -> Option<&crate::conductor::types::TaskStep> {
         if self.focus_id != "writing-assistant" || self.crisis_floor_triggered {
             return None;
         }
         let step = self.task_track.as_ref()?.steps().last()?;
-        (step.action_id.ends_with("_voice") && !step.truncated).then_some(step.content.as_str())
+        step.action_id.ends_with("_voice").then_some(step)
+    }
+
+    /// items.id=1105: the check-this line stands under every draft. Best effort:
+    /// the draft stands either way.
+    async fn mark_the_draft(&self) {
+        let (Some(_), Some(key_hex), Some(run_id)) = (
+            self.drafted(),
+            self.key_hex.as_deref(),
+            self.focus_run_id.as_deref(),
+        ) else {
+            return;
+        };
+        let marked = async {
+            let mut conn = crate::persistence::message_store::open_messages_db(
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+            )
+            .await?;
+            crate::persistence::message_store::mark_reply_as_draft(&mut conn, run_id).await
+        }
+        .await;
+        if let Err(e) = marked {
+            log::warn!("lifecycle: the reply was not marked as a draft: {e}");
+        }
+    }
+
+    /// The reply of this pass, when it is a Writing Assistant draft that was
+    /// written whole: the last step on the track is one of the voice rows, which
+    /// close every drafting path, handed on unchanged or not.
+    fn written_draft(&self) -> Option<&str> {
+        let step = self.drafted()?;
+        (!step.truncated).then_some(step.content.as_str())
+    }
+
+    /// items.id=1105: what a draft of a writing profile's pass is also read for.
+    /// None on every other pass, and for a story.
+    fn unspoken_scope(&self) -> Option<crate::conductor::fact_check::Unspoken> {
+        let profiled = self.focus_def.as_ref().is_some_and(|d| {
+            d.steps
+                .iter()
+                .filter_map(|s| s.requirement.as_ref())
+                .any(|r| r.local_model.is_some())
+        });
+        let document_type = self.launch.document_type.as_deref()?;
+        profiled
+            .then(|| crate::conductor::fact_check::Unspoken::for_document_type(document_type))
+            .flatten()
     }
 
     /// items.id=908: compare the saved draft with what the user wrote and say in
@@ -5318,6 +5382,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 draft,
                 notes.as_ref().map(|n| n.content.as_str()),
                 &library.texts().collect::<Vec<_>>(),
+                self.unspoken_scope(),
             )
             .await
             .map_err(|e| e.to_string())

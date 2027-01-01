@@ -12,7 +12,11 @@
 // resolves t() arguments statically.
 import type { TFunction } from 'i18next'
 
-export const SHARED_ERROR_CODES = ['persona_lookup_unavailable', 'friction_gate_nonce_invalid'] as const
+export const SHARED_ERROR_CODES = [
+  'persona_lookup_unavailable',
+  'friction_gate_nonce_invalid',
+  'writing_model_needed',
+] as const
 
 export function sharedErrorText(t: TFunction, message: string): string {
   switch (message) {
@@ -24,6 +28,8 @@ export function sharedErrorText(t: TFunction, message: string): string {
       return t('navShell.chat.draftCheck.failed')
     case 'draft_check_partly':
       return t('navShell.chat.draftCheck.partly')
+    case 'writing_model_needed':
+      return t('errors.writingModelNeeded')
     default:
       return message
   }

@@ -85,7 +85,7 @@ async fn drafted(store_working_draft: bool) -> (String, sqlx::SqlitePool) {
         .await
         .unwrap();
     }
-    post(&chat(), "o1", DRAFT, None, &[])
+    post(&chat(), "o1", DRAFT, None, &[], None)
         .await
         .unwrap()
         .unwrap();
@@ -218,7 +218,7 @@ async fn keeping_everything_changes_no_document() {
         assert_eq!(checks[0].1.state, CheckState::Answered);
         assert!(checks[0].1.items.iter().all(|i| i.state == ItemState::Kept));
         // Kept values are not asked again, and the check cannot be answered twice.
-        post(&chat(), "o1", DRAFT, None, &[]).await.unwrap();
+        post(&chat(), "o1", DRAFT, None, &[], None).await.unwrap();
         assert!(self::checks()
             .await
             .iter()
@@ -348,7 +348,7 @@ async fn a_late_answer_asks_first_and_then_changes_the_newest_draft() {
         )
         .await
         .unwrap();
-        post(&chat(), "o2", newer, None, &[]).await.unwrap();
+        post(&chat(), "o2", newer, None, &[], None).await.unwrap();
 
         let yes = [a(0, Choice::Yours)];
         let first = answer(&chat(), &pool, &check, &yes, false, no_model)
