@@ -610,3 +610,171 @@ async fn the_preview_needs_a_local_model_and_checks_its_input() {
         "invalid_settings"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Task 230: items.id=905 meets items.id=1105 (the writing model).
+// ---------------------------------------------------------------------------
+
+/// The stored hardware profile of a computer with `vram` MB of graphics memory and
+/// 32 GB of main memory; `installed`: whether the writing model is there.
+async fn computer(e: &Env, vram: u32, installed: bool) {
+    let v = serde_json::to_string(&crate::conductor::writing_profile::tests::computer(
+        vram, 32000,
+    ))
+    .unwrap();
+    sqlx::query(
+        "INSERT OR REPLACE INTO instance_config (key, value) \
+         VALUES ('hardware_profile_json', ?)",
+    )
+    .bind(v)
+    .execute(&e.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE providers SET installed = ? WHERE id = 'ollama:gemma4:12b'")
+        .bind(installed)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+}
+
+fn card8() -> &'static crate::conductor::model_block::document_type::Registry {
+    crate::conductor::writing_profile::registry_for(
+        crate::conductor::writing_profile::profiles().first(),
+    )
+    .unwrap()
+}
+
+type Asked = std::sync::Mutex<Vec<(String, crate::conductor::tokens::ActionDefinition)>>;
+
+/// A preview model that records what it was asked.
+struct Recording(Asked);
+
+impl crate::conductor::document_preview::PreviewModel for Recording {
+    fn write<'a>(
+        &'a self,
+        model_id: &'a str,
+        step: &'a crate::conductor::tokens::ActionDefinition,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
+    {
+        self.0
+            .lock()
+            .unwrap()
+            .push((model_id.to_owned(), step.clone()));
+        Box::pin(async { Ok("A preview.".to_owned()) })
+    }
+}
+
+/// Task 230 F1 (decisions.id=1017, one writing model per computer): on a computer
+/// that runs the writing model, the preview is written as a run would write it, on
+/// the writing model in the tested (card8) wording, a custom type with only the
+/// fields it keeps; without the model it refuses in the run's own words
+/// (writing_model_needed) and asks no model. Before, it drafted today's wording on
+/// whatever local model the resolver picked, or said no_local_model.
+#[tokio::test]
+async fn on_a_capable_computer_the_preview_follows_the_writing_model() {
+    use crate::persistence::custom_document_type_store::{create_custom_type, NewCustomType};
+    let e = env().await;
+    let reg = registry().unwrap();
+    let cover = reg.document_type("cover_letter").unwrap();
+    let mine = create_custom_type(
+        &e.user,
+        &e.persona,
+        &e.key,
+        reg,
+        &NewCustomType {
+            base_id: "cover_letter",
+            name: "Short cover letter",
+            settings: cover.settings.clone(),
+            context_fields: Vec::new(),
+            sender: vec![SenderField::Name],
+        },
+    )
+    .await
+    .unwrap();
+    let preview = |id: String, settings: Settings, model: &'static Recording| {
+        let (pool, user, key, persona) = (
+            e.pool.clone(),
+            e.user.clone(),
+            e.key.clone(),
+            e.persona.clone(),
+        );
+        async move {
+            preview_document_type_for_session(&pool, &user, &key, &persona, &id, &settings, model)
+                .await
+        }
+    };
+    let asked: &'static Recording = Box::leak(Box::new(Recording(Default::default())));
+
+    // Capable, no writing model: refused in the run's words, no model asked.
+    computer(&e, 8589, false).await;
+    for id in ["personal_note".to_owned(), mine.id.clone()] {
+        assert_eq!(
+            preview(id, cover.settings.clone(), asked)
+                .await
+                .unwrap_err(),
+            crate::conductor::writing_profile::NEEDED_CODE
+        );
+    }
+    assert!(asked.0.lock().unwrap().is_empty());
+
+    // With it: the writing model and the tested wording.
+    computer(&e, 8589, true).await;
+    let note = reg.document_type("personal_note").unwrap();
+    assert_eq!(
+        preview(note.id.clone(), note.settings.clone(), asked)
+            .await
+            .unwrap(),
+        "A preview."
+    );
+    assert_eq!(
+        preview(mine.id.clone(), cover.settings.clone(), asked)
+            .await
+            .unwrap(),
+        "A preview."
+    );
+    let got = asked.0.lock().unwrap().clone();
+    assert_eq!(got.len(), 2);
+    for ((model, step), id) in got.iter().zip(["personal_note", "cover_letter"]) {
+        assert_eq!(model, "gemma4:12b", "{id}");
+        let tested = card8().document_type(id).unwrap();
+        assert!(
+            step.prompt_template.contains(tested.format_note.as_str()),
+            "{id}: the tested wording"
+        );
+        assert!(
+            !step
+                .prompt_template
+                .contains(reg.document_type(id).unwrap().format_note.as_str()),
+            "{id}: not today's wording"
+        );
+        let temperature = step.options_override["temperature"].as_f64().unwrap();
+        assert!(
+            (temperature - f64::from(tested.params.draft.temperature)).abs() < 1e-6,
+            "{id}: the tested temperature, not {temperature}"
+        );
+    }
+    // The custom type keeps only the sender's name, in the tested wording too.
+    let custom_prompt = &got[1].1.prompt_template;
+    assert!(custom_prompt.contains("Alex Morgan"));
+    assert!(!custom_prompt.contains("12 Elm Row"));
+    assert!(!custom_prompt.contains("Corner Books"));
+}
+
+/// Task 230: the commands take no Focus and follow DOCUMENT_TYPE_FOCUS's pass, so it
+/// must ask for a document type and be the Focus of every writing profile; that it
+/// is the only Focus with launch questions at all is pinned in launch_config's
+/// only_the_writing_assistant_declares_questions. A second such Focus breaks one of
+/// them: the commands would then need a Focus argument.
+#[tokio::test]
+async fn the_document_type_focus_asks_for_a_document_type() {
+    use crate::conductor::launch_config::{read_validated, SLOT_DOCUMENT_TYPE};
+    let e = env().await;
+    let config = read_validated(&e.pool, DOCUMENT_TYPE_FOCUS, registry().unwrap())
+        .await
+        .unwrap()
+        .expect("the Focus has launch questions");
+    assert!(config.question_for_slot(SLOT_DOCUMENT_TYPE).is_some());
+    assert!(crate::conductor::writing_profile::profiles()
+        .iter()
+        .all(|p| p.focus_id == DOCUMENT_TYPE_FOCUS));
+}

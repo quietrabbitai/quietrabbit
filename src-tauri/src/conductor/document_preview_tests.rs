@@ -16,10 +16,33 @@ fn every_shipped_type_has_a_sample_and_renders() {
     let reg = registry().unwrap();
     assert_eq!(samples().unwrap().len(), reg.types.len());
     for t in &reg.types {
-        let step = render(&PreviewType::of(t, t), &t.settings).unwrap_or_else(|e| panic!("{e}"));
+        let step =
+            render(&PreviewType::of(t, t), &t.settings, None).unwrap_or_else(|e| panic!("{e}"));
         let brief = &samples().unwrap()[&t.id].brief;
         assert!(step.prompt_template.contains(brief.as_str()), "{}", t.id);
         assert_eq!(step.routing_tier, ExternalAccess::LocalOnly, "{}", t.id);
+    }
+}
+
+/// Task 230: every type also renders in the writing profile's wording, with that
+/// wording's format note and the sample's brief.
+#[test]
+fn every_type_renders_in_the_writing_profiles_wording() {
+    let card8 = crate::conductor::writing_profile::registry_for(
+        crate::conductor::writing_profile::profiles().first(),
+    )
+    .unwrap();
+    for t in &card8.types {
+        let step = render(&PreviewType::of(t, t), &t.settings, Some(card8))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            step.prompt_template.contains(t.format_note.as_str()),
+            "{}",
+            t.id
+        );
+        assert!(step
+            .prompt_template
+            .contains(samples().unwrap()[&t.id].brief.as_str()));
     }
 }
 
@@ -27,10 +50,10 @@ fn every_shipped_type_has_a_sample_and_renders() {
 #[test]
 fn a_moved_setting_changes_the_prompt() {
     let t = shipped("cover_letter");
-    let plain = render(&PreviewType::of(t, t), &t.settings).unwrap();
+    let plain = render(&PreviewType::of(t, t), &t.settings, None).unwrap();
     let mut moved = t.settings.clone();
     moved.length = "short".to_owned();
-    let short = render(&PreviewType::of(t, t), &moved).unwrap();
+    let short = render(&PreviewType::of(t, t), &moved, None).unwrap();
     assert_ne!(plain.prompt_template, short.prompt_template);
 }
 
@@ -38,7 +61,7 @@ fn a_moved_setting_changes_the_prompt() {
 #[test]
 fn a_custom_type_previews_only_the_fields_it_keeps() {
     let base = shipped("cover_letter");
-    let keep_all = render(&PreviewType::of(base, base), &base.settings).unwrap();
+    let keep_all = render(&PreviewType::of(base, base), &base.settings, None).unwrap();
     assert!(keep_all.prompt_template.contains("Corner Books"));
     assert!(keep_all.prompt_template.contains("12 Elm Row"));
     let mut mine = base.clone();
@@ -46,7 +69,7 @@ fn a_custom_type_previews_only_the_fields_it_keeps() {
     mine.based_on = Some(base.id.clone());
     mine.context_fields = vec!["job_title".to_owned()];
     mine.sender = vec![SenderField::Name];
-    let narrow = render(&PreviewType::of(&mine, base), &base.settings).unwrap();
+    let narrow = render(&PreviewType::of(&mine, base), &base.settings, None).unwrap();
     assert!(narrow.prompt_template.contains("Bookshop assistant"));
     assert!(
         !narrow.prompt_template.contains("Corner Books"),
@@ -78,7 +101,7 @@ impl PreviewModel for Slow {
 #[tokio::test]
 async fn a_newer_preview_cancels_the_older() {
     let t = shipped("personal_note");
-    let step = render(&PreviewType::of(t, t), &t.settings).unwrap();
+    let step = render(&PreviewType::of(t, t), &t.settings, None).unwrap();
     let model = Slow;
     let first = write_preview(&model, "m", &step);
     let second = async {

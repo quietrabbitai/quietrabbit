@@ -18,6 +18,12 @@
 // through PreviewModel, whose one implementation is the bundled Ollama client. A
 // hosted client is never named here (pinned).
 //
+// WITH A WRITING MODEL (items.id=1105, task 230): on a computer that runs the
+// writing model the preview is written as a run would write it, in the profile's
+// wording (render's `registry`) on the profile's model, and without the model it
+// is refused in the run's words; the command decides this (decisions.id=1017: one
+// writing model per computer).
+//
 // NOTHING IS STORED: no run, no output, no step row, no log line with text.
 //
 // ONE AT A TIME (decision D202-4, built on recommendation: per app, since a command
@@ -32,7 +38,7 @@ use serde::Deserialize;
 type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 use tokio_util::sync::CancellationToken;
 
-use crate::conductor::model_block::document_type::{DocumentType, SenderField, Settings};
+use crate::conductor::model_block::document_type::{DocumentType, Registry, SenderField, Settings};
 use crate::conductor::model_block::ExpandInput;
 use crate::conductor::tokens::{ActionDefinition, ExternalAccess};
 
@@ -99,8 +105,13 @@ fn sender_key(f: SenderField) -> &'static str {
 
 /// The draft step for the sample, with its prompt filled: the draft block's row for
 /// the type, expanded exactly as a run expands it (ExpandInput with the settings
-/// and the type), local only. Pure.
-pub fn render(t: &PreviewType<'_>, settings: &Settings) -> Result<ActionDefinition, String> {
+/// and the type), local only. `registry`: the wording of the pass (None: the
+/// shipped document types), as a run's re-expansion takes it. Pure.
+pub fn render(
+    t: &PreviewType<'_>,
+    settings: &Settings,
+    registry: Option<&Registry>,
+) -> Result<ActionDefinition, String> {
     let base = t.base;
     let sample = samples()?
         .get(&base.id)
@@ -140,10 +151,8 @@ pub fn render(t: &PreviewType<'_>, settings: &Settings) -> Result<ActionDefiniti
             external_allowed: false,
             document_type: Some(&base.id),
             envelope_override: None,
-            // items.id=1105 joined at handoff 29: the shipped wording, as before
-            // the join. Whether the preview must use the writing profile is
-            // task 230's question.
-            registry: None,
+            // items.id=1105 (task 230): the wording of the pass.
+            registry,
         },
     )?;
     // Only the fields the previewed type receives, in the base's order.

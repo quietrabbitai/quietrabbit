@@ -59,7 +59,14 @@ use crate::persistence::document_type_settings_store::{
     clear_adjustment, get_adjustment, put_adjustment, DocumentTypeSettingsError,
 };
 
-/// Every error string this module returns.
+/// items.id=905 with items.id=1105 (task 230): the Focus whose runs these commands
+/// show, copy and preview. They take no Focus, and only this one asks for a document
+/// type (pinned by test), so its pass decides the wording on this computer.
+pub(crate) const DOCUMENT_TYPE_FOCUS: &str = "writing-assistant";
+
+/// Every error string this module returns, but writing_model_needed: the preview
+/// refuses in the run's own words with that shared code (task 230), so the screen
+/// shows the same text (errors.writingModelNeeded).
 pub const ERROR_CODES: [&str; 13] = [
     "persona_not_found",
     "not_found",
@@ -593,7 +600,9 @@ pub async fn preview_document_type(
 /// items.id=905 series C (task 202): the preview of `document_type` (shipped, or the
 /// Persona's custom type) with `settings`. The custom type is read only for its
 /// base and the fields it keeps; nothing else of the Persona is read, and nothing
-/// is stored (conductor::document_preview).
+/// is stored (conductor::document_preview). On a computer that runs the writing
+/// model it is written in the profile's wording on that model, and without the
+/// model it is refused with writing_model_needed, as a run is (task 230 F1).
 pub(crate) async fn preview_document_type_for_session(
     pool: &sqlx::SqlitePool,
     user_id: &str,
@@ -606,9 +615,19 @@ pub(crate) async fn preview_document_type_for_session(
     use crate::conductor::document_preview::{
         pick_local_model, render, write_preview, PreviewError, PreviewType,
     };
+    use crate::conductor::writing_profile::{for_pass, registry_for, PassModel, NEEDED_CODE};
     require_persona(pool, user_id, persona_id).await?;
+    // Task 230 F1 (decisions.id=1017): the preview is written as a run would write
+    // it, on the writing model in its wording, and not at all without the model.
+    let profile = match for_pass(pool, DOCUMENT_TYPE_FOCUS).await {
+        PassModel::Today => None,
+        PassModel::Profile(p) => Some(p),
+        PassModel::Missing => return Err(NEEDED_CODE.to_owned()),
+    };
     let reg = registry().map_err(|e| unavailable("registry", e))?;
-    reg.scales
+    let types = registry_for(profile).map_err(|e| unavailable("wording", e))?;
+    types
+        .scales
         .check_settings(settings)
         .map_err(|_| "invalid_settings".to_owned())?;
     let custom = match reg.document_type(document_type) {
@@ -628,13 +647,17 @@ pub(crate) async fn preview_document_type_for_session(
     let t = custom
         .as_ref()
         .unwrap_or_else(|| reg.document_type(document_type).expect("shipped"));
-    let base = reg
+    let base = types
         .document_type(t.based_on.as_deref().unwrap_or(&t.id))
         .ok_or_else(|| "not_found".to_owned())?;
-    let step = render(&PreviewType::of(t, base), settings).map_err(|e| unavailable("render", e))?;
-    let model_id = pick_local_model(pool, user_id, key_hex, &step, &base.id)
-        .await
-        .map_err(|_| "no_local_model".to_owned())?;
+    let step = render(&PreviewType::of(t, base), settings, profile.map(|_| types))
+        .map_err(|e| unavailable("render", e))?;
+    let model_id = match profile {
+        Some(p) => p.model_tag.clone(),
+        None => pick_local_model(pool, user_id, key_hex, &step, &base.id)
+            .await
+            .map_err(|_| "no_local_model".to_owned())?,
+    };
     write_preview(model, &model_id, &step)
         .await
         .map_err(|e| match e {

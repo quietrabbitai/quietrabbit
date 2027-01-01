@@ -1055,6 +1055,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(n, 0);
+        // Task 230: so the document-type commands, which take no Focus, follow this one.
+        assert_eq!(
+            crate::commands::document_types::DOCUMENT_TYPE_FOCUS,
+            "writing-assistant"
+        );
         let wa: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM focus_launch_questions WHERE focus_id = 'writing-assistant'",
         )
