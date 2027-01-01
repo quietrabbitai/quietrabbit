@@ -376,13 +376,18 @@ pub(crate) async fn get_document_type_settings_for_session(
 ) -> Result<DocumentTypeSettingsView, String> {
     require_persona(pool, user_id, persona_id).await?;
     let reg = registry().map_err(|e| unavailable("registry", e))?;
-    let t = reg
+    // Task 230 F3: layer 1 as a run on this computer has it (the writing
+    // profile's wording on a computer that runs its model).
+    let types = crate::conductor::run_settings::types_for_focus(pool, DOCUMENT_TYPE_FOCUS)
+        .await
+        .map_err(|e| unavailable("wording", e))?;
+    let t = types
         .document_type(document_type)
         .ok_or_else(|| "not_found".to_owned())?;
     let saved = get_adjustment(user_id, persona_id, key_hex, reg, document_type)
         .await
         .map_err(store_error)?;
-    let resolved = resolve_settings(&t.settings, saved.as_ref(), None, &reg.scales)
+    let resolved = resolve_settings(&t.settings, saved.as_ref(), None, &types.scales)
         .map_err(|e| unavailable("resolve", e))?;
     Ok(DocumentTypeSettingsView {
         document_type: t.id.clone(),

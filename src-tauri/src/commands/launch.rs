@@ -375,11 +375,16 @@ pub(crate) async fn get_document_settings_for_session(
         ResolveError::StaleAnswer { .. } => "invalid_answer".to_owned(),
         other => unavailable("resolve the settings", other),
     };
+    // Task 230 F3: layer 1 as a run of the Focus on this computer has it (the
+    // writing profile's wording on a computer that runs its model).
+    let types = crate::conductor::run_settings::types_for_focus(pool, focus_id)
+        .await
+        .map_err(|e| unavailable("document types", e))?;
     let chosen = resolve_with_custom(
         config.as_ref(),
         &stored,
         saved.as_ref(),
-        reg,
+        types,
         custom.as_ref(),
     )
     .map_err(resolve_err)?
@@ -391,7 +396,7 @@ pub(crate) async fn get_document_settings_for_session(
         config.as_ref(),
         &without_change,
         saved.as_ref(),
-        reg,
+        types,
         custom.as_ref(),
     )
     .map_err(resolve_err)?
@@ -1133,6 +1138,230 @@ mod tests {
             run.load().await.is_err(),
             "a stale custom answer fails closed"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 230: items.id=905 meets items.id=1105 (the writing model).
+    // -----------------------------------------------------------------------
+
+    /// The stored hardware profile of a computer with `vram` MB of graphics memory
+    /// and 32 GB of main memory; `installed`: whether the writing model is there.
+    async fn computer(e: &Env, vram: u32, installed: bool) {
+        let v = serde_json::to_string(&crate::conductor::writing_profile::tests::computer(
+            vram, 32000,
+        ))
+        .unwrap();
+        sqlx::query(
+            "INSERT OR REPLACE INTO instance_config (key, value) \
+             VALUES ('hardware_profile_json', ?)",
+        )
+        .bind(v)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE providers SET installed = ? WHERE id = 'ollama:gemma4:12b'")
+            .bind(installed)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+    }
+
+    fn card8() -> &'static crate::conductor::model_block::document_type::Registry {
+        crate::conductor::writing_profile::registry_for(
+            crate::conductor::writing_profile::profiles().first(),
+        )
+        .unwrap()
+    }
+
+    fn wa_run(e: &Env, chat: &str) -> crate::conductor::lifecycle::FocusRun {
+        let mut run = crate::conductor::lifecycle::FocusRun::new(
+            e.user.clone(),
+            e.persona.clone(),
+            WA.to_owned(),
+            e.pool.clone(),
+            std::sync::Arc::new(crate::conductor::concurrency::ConductorScheduler::new()),
+            "Write it.".to_owned(),
+            false,
+            Some(e.key.clone()),
+            None,
+            std::collections::HashSet::new(),
+            None,
+        );
+        run.context_key = Some(chat.to_owned());
+        run
+    }
+
+    /// Task 230 (answers the brief's questions; passes on the joined head): on a
+    /// computer that runs the writing model, a chat that chose a custom type LOADS
+    /// as its base in the tested (card8) wording, every model row on the writing
+    /// model, with the custom type's own settings; the fields it kept ride on the
+    /// resolution and no row of the Writing Assistant reads a sender or context
+    /// field at all, so there is nothing a custom type could widen. A chat of a
+    /// shipped type gets the card8 default with the saved adjustment on top.
+    /// Without the model (Missing) both refuse with writing_model_needed; on a
+    /// smaller computer both are as before (today's wording, no writing model).
+    #[tokio::test]
+    async fn custom_types_and_saved_adjustments_on_each_kind_of_computer() {
+        use crate::conductor::lifecycle::LifecycleError;
+        use crate::conductor::model_block::document_type::{Latitude, SenderField};
+        use crate::persistence::custom_document_type_store::{create_custom_type, NewCustomType};
+        let e = env().await;
+        let reg = registry().unwrap();
+        let base = reg.document_type("cover_letter").unwrap();
+        let mut theirs = base.settings.clone();
+        theirs.tone = "firm".to_owned();
+        let mine = create_custom_type(
+            &e.user,
+            &e.persona,
+            &e.key,
+            reg,
+            &NewCustomType {
+                base_id: "cover_letter",
+                name: "Firm cover letter",
+                settings: theirs.clone(),
+                context_fields: vec!["job_title".to_owned()],
+                sender: vec![SenderField::Name],
+            },
+        )
+        .await
+        .unwrap();
+        let config = read_config(&e.pool, WA).await.unwrap().unwrap();
+        let q = config
+            .question_for_slot("document_type")
+            .unwrap()
+            .id
+            .clone();
+        submit_wa(&e, "chat-custom", &[a(&q, &mine.id)], None)
+            .await
+            .unwrap();
+        submit_wa(&e, "chat-rma", &[a(&q, "rma_letter")], None)
+            .await
+            .unwrap();
+        crate::commands::document_types::save_document_type_adjustment_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            "rma_letter",
+            &crate::conductor::model_block::document_type::SettingsPatch {
+                tone: Some("warm".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let draft_prompt = |run: &crate::conductor::lifecycle::FocusRun| {
+            run.focus_def
+                .as_ref()
+                .unwrap()
+                .steps
+                .iter()
+                .find(|s| s.action_id == "draft")
+                .unwrap()
+                .prompt_template
+                .clone()
+        };
+        let models = |run: &crate::conductor::lifecycle::FocusRun| {
+            run.focus_def
+                .as_ref()
+                .unwrap()
+                .steps
+                .iter()
+                .filter_map(|s| s.requirement.as_ref())
+                .map(|r| r.local_model.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // A capable computer with the writing model.
+        computer(&e, 8589, true).await;
+        let mut run = wa_run(&e, "chat-custom");
+        run.load().await.unwrap();
+        assert_eq!(run.launch.document_type.as_deref(), Some("cover_letter"));
+        assert_eq!(run.launch.settings.as_ref(), Some(&theirs));
+        let kept = run.launch.custom.as_ref().unwrap();
+        assert_eq!(kept.context_fields, vec!["job_title".to_owned()]);
+        assert_eq!(kept.sender, vec![SenderField::Name]);
+        let prompt = draft_prompt(&run);
+        let tested = &card8().document_type("cover_letter").unwrap().format_note;
+        assert!(prompt.contains(tested.as_str()), "the tested wording");
+        assert!(!prompt.contains(base.format_note.as_str()));
+        assert!(!models(&run).is_empty());
+        assert!(models(&run)
+            .iter()
+            .all(|m| m.as_deref() == Some("gemma4:12b")));
+        for step in &run.focus_def.as_ref().unwrap().steps {
+            assert!(!step.prompt_template.contains("{sender_details}"));
+            assert!(!step.prompt_template.contains("{writer_context}"));
+        }
+        let mut run = wa_run(&e, "chat-rma");
+        run.load().await.unwrap();
+        let mut want = card8()
+            .document_type("rma_letter")
+            .unwrap()
+            .settings
+            .clone();
+        assert_eq!(want.latitude, Latitude::Framed, "card8 differs from today");
+        want.tone = "warm".to_owned();
+        assert_eq!(run.launch.settings.as_ref(), Some(&want));
+
+        // The same computer without it: no draft, in the base's words.
+        computer(&e, 8589, false).await;
+        for chat in ["chat-custom", "chat-rma"] {
+            assert!(matches!(
+                wa_run(&e, chat).load().await,
+                Err(LifecycleError::WritingModelNeeded)
+            ));
+        }
+
+        // A smaller computer: as before.
+        computer(&e, 6000, true).await;
+        let mut run = wa_run(&e, "chat-custom");
+        run.load().await.unwrap();
+        assert_eq!(run.launch.settings.as_ref(), Some(&theirs));
+        assert!(draft_prompt(&run).contains(base.format_note.as_str()));
+        assert!(models(&run).iter().all(Option::is_none));
+        let mut run = wa_run(&e, "chat-rma");
+        run.load().await.unwrap();
+        let mut want = reg.document_type("rma_letter").unwrap().settings.clone();
+        want.tone = "warm".to_owned();
+        assert_eq!(run.launch.settings.as_ref(), Some(&want));
+    }
+
+    /// Task 230 F3: the settings screen shows the layer a run of the chat uses. On a
+    /// computer that runs the writing model (downloaded or not) that is the card8
+    /// default of the type, which differs from today's (rma_letter: framed, not
+    /// strict); before, the screen showed today's default while the run drafted
+    /// with the other. On a smaller computer it is today's, as before.
+    #[tokio::test]
+    async fn the_settings_screen_shows_the_default_a_run_on_this_computer_uses() {
+        let e = env().await;
+        let reg = registry().unwrap();
+        let config = read_config(&e.pool, WA).await.unwrap().unwrap();
+        let q = config
+            .question_for_slot("document_type")
+            .unwrap()
+            .id
+            .clone();
+        submit_wa(&e, CHAT, &[a(&q, "rma_letter")], None)
+            .await
+            .unwrap();
+        let card8_rma = card8()
+            .document_type("rma_letter")
+            .unwrap()
+            .settings
+            .clone();
+        let today_rma = reg.document_type("rma_letter").unwrap().settings.clone();
+        assert_ne!(card8_rma, today_rma);
+        for (vram, installed, want) in [
+            (8589, true, &card8_rma),
+            (8589, false, &card8_rma),
+            (6000, true, &today_rma),
+        ] {
+            computer(&e, vram, installed).await;
+            let v = settings(&e, CHAT, WA).await.unwrap();
+            assert_eq!(v.usual.as_ref(), Some(want), "{vram} {installed}");
+            assert_eq!(v.chosen.as_ref(), Some(want), "{vram} {installed}");
+        }
     }
 
     #[tokio::test]

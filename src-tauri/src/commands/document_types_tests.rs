@@ -846,6 +846,52 @@ async fn a_custom_type_from_a_document_copies_the_default_its_run_used() {
     }
 }
 
+/// Task 230 F3: the document-type panel shows the default a run on this computer
+/// starts from (the card8 default on a computer that runs the writing model,
+/// downloaded or not), and a saved adjustment resolves on top of it; on a smaller
+/// computer, today's default.
+#[tokio::test]
+async fn the_panel_shows_the_default_a_run_on_this_computer_uses() {
+    let e = env().await;
+    let reg = registry().unwrap();
+    save_document_type_adjustment_for_session(
+        &e.pool,
+        &e.user,
+        &e.key,
+        &e.persona,
+        "rma_letter",
+        &warm(),
+    )
+    .await
+    .unwrap();
+    let card8_rma = card8()
+        .document_type("rma_letter")
+        .unwrap()
+        .settings
+        .clone();
+    let today_rma = reg.document_type("rma_letter").unwrap().settings.clone();
+    for (vram, installed, want) in [
+        (8589, true, &card8_rma),
+        (8589, false, &card8_rma),
+        (6000, true, &today_rma),
+    ] {
+        computer(&e, vram, installed).await;
+        let v = get_document_type_settings_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            "rma_letter",
+        )
+        .await
+        .unwrap();
+        assert_eq!(&v.default, want, "{vram} {installed}");
+        let mut resolved = want.clone();
+        resolved.tone = "warm".to_owned();
+        assert_eq!(v.resolved, resolved, "{vram} {installed}");
+    }
+}
+
 /// Task 230: the commands take no Focus and follow DOCUMENT_TYPE_FOCUS's pass, so it
 /// must ask for a document type and be the Focus of every writing profile; that it
 /// is the only Focus with launch questions at all is pinned in launch_config's
