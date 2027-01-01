@@ -134,6 +134,12 @@ pub async fn answer_typed_draft_check(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Option<DraftCheckReply>, String> {
+    // items.id=1105 (decisions.id=607): FIRST, before anything that can refuse.
+    // None sends the message on to send_message, which gives it the normal
+    // handling; nothing is saved here and the check stays open.
+    if crate::conductor::crisis::detect(&text) {
+        return Ok(None);
+    }
     let user_id = account(&key_registry).await?;
     crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let key = session_key(&key_registry).await?;

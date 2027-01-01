@@ -60,8 +60,9 @@ Tauri event listeners must be explicitly detached on SPA view unmount.
   ChatPane shows the block as its own alert outside the scrolling transcript (the open plan chooser
   can shrink that to nothing), cleared as the next send starts. The collapsed strip does not show it.
   submit_focus_run and send_api_chat_message have no frontend caller yet: one must split too.
-- NOT covered: answer_typed_draft_check (commands/draft_check.rs), which ChatPane calls with the
-  typed message before send_message while a draft check is open.
+- answer_typed_draft_check (commands/draft_check.rs), which ChatPane calls before send_message
+  while a draft check is open, runs the detector FIRST and answers Ok(None) when it fires: such a
+  message is never a typed answer, and send_message gives it the handling above.
 
 ### Crisis lines on a reply that ends without an answer (decisions.id=607 addendum 2)
 - ONE RULE, in finalize_chat_reply, just before the row is written (so every ending and every arm
