@@ -1,6 +1,7 @@
 ---
 paths:
   - "src-tauri/src/conductor/privacy/high_risk*.rs"
+  - "src-tauri/src/conductor/privacy/invisible.rs"
   - "src-tauri/src/conductor/privacy/gate3*.rs"
   - "src-tauri/src/conductor/privacy/outgoing_review_tests.rs"
   - "src-tauri/src/conductor/web_search/check.rs"
@@ -60,6 +61,11 @@ Kind::may_be_denied, and import_sensitivity (J8).
   BANK_WORDS_NEAR, the phrase label windows) count such a space as one place (back, ahead), so a wide
   space reaches no shorter; ASCII text is measured as before. A test runs the document pass marks with
   every space an NBSP, U+3000 or U+2009.
+- INVISIBLE CHARACTERS (items.id=1087 P2, decision D2 (a)): every entry point (check_document, locate,
+  locate_all, check_fact, same_detail_key) reads the text without its Default_Ignorable_Code_Points
+  (privacy/invisible.rs Folded; a test holds the list equal to regex's \p{Default_Ignorable_Code_Point}).
+  Each range maps back to the original and covers the invisible characters inside it, so Keep private
+  removes them too. What is visible and neither white space nor a dash still parts a number.
 - LINEAR TIME: every rule looks a bounded distance. Never walk to the end of the text from a match.
 
 ### Reviews of outgoing text (items.id=1087 part one, decisions.id=1012 addendum of 2026-12-26)

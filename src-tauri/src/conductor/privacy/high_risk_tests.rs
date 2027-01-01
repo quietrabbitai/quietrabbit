@@ -1308,10 +1308,105 @@ fn a_password_straight_after_its_word_is_taken_out_across_any_space() {
 }
 
 #[test]
-fn what_is_not_white_space_still_parts_a_number() {
-    for c in ['\u{180e}', '\u{200b}', '\u{2060}', '\u{feff}'] {
+fn what_is_neither_white_space_nor_invisible_still_parts_a_number() {
+    // items.id=1087 P2: an invisible character is read as nothing (see below).
+    for c in ['_', 'x', '\u{b7}', '\u{2022}', '\u{2219}', '\u{30fb}'] {
         let text = format!("card 4111{c}1111{c}1111{c}1111");
         assert!(locate(&text).is_empty(), "{text:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1087 P2: invisible characters are read as nothing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_invisible_character_anywhere_in_a_detail_is_read_as_nothing() {
+    use crate::conductor::privacy::invisible::SAMPLES;
+    let mut missed = Vec::new();
+    for c in SAMPLES {
+        for (kind, template, want) in GROUPED {
+            // Before each separator, and inside the first group of the value.
+            let mut text = spaced(&template.replace('_', &format!("{c}_")), &[' ']);
+            let value_at = text.find(|ch: char| ch.is_ascii_digit()).unwrap();
+            text.insert(value_at + 1, c);
+            missed.extend(wrong(kind, &text, want));
+        }
+        // Between groups with nothing else, where the groups still make the number.
+        let joined = format!("card 4111{c}1111{c}1111{c}1111 ok");
+        missed.extend(wrong(Kind::CardNumber, &joined, "card  ok"));
+        // Inside a naming word and inside a password.
+        let named = format!("pass{c}word: Rm4{c}vexed9 ok");
+        missed.extend(wrong(Kind::Password, &named, &format!("pass{c}word:  ok")));
+        let phrase = format!("my social{c} security number is 123{c}456789 ok");
+        missed.extend(wrong(
+            Kind::NationalIdentityNumber,
+            &phrase,
+            &format!("my social{c} security number is  ok"),
+        ));
+    }
+    assert!(missed.is_empty(), "{}: {missed:#?}", missed.len());
+}
+
+#[test]
+fn a_value_twice_one_with_invisible_characters_is_one_detail() {
+    use crate::conductor::privacy::invisible::SAMPLES;
+    for c in SAMPLES {
+        let text = format!("card 4111 1111 1111 1111, again 41{c}11 1111 1111 1111 end");
+        let hits = locate_all(&text);
+        let keys: Vec<String> = hits
+            .iter()
+            .map(|h| same_detail_key(h.kind, &text[h.start..h.end]))
+            .collect();
+        assert_eq!(hits.len(), 2, "{text:?}");
+        assert_eq!(keys[0], keys[1], "{text:?}");
+        assert!(hits.iter().any(|h| text[h.start..h.end].contains(c)));
+    }
+}
+
+#[test]
+fn a_saved_fact_with_invisible_characters_is_held() {
+    use crate::conductor::privacy::invisible::SAMPLES;
+    for c in SAMPLES {
+        let card = format!("4111{c}1111{c}1111{c}1111");
+        assert_eq!(
+            held("colour", &card, None).unwrap().kind,
+            Some(Kind::CardNumber),
+            "{card:?}"
+        );
+        let label = format!("pass{c}word");
+        assert_eq!(
+            held(&label, "tulip", None).and_then(|h| h.kind),
+            Some(Kind::Password),
+            "{label:?}"
+        );
+    }
+}
+
+#[test]
+fn invisible_characters_anywhere_cut_no_character() {
+    use crate::conductor::privacy::invisible::SAMPLES;
+    let mut rng = Rng(1088);
+    let bits = [
+        "4111", "1111", "123", "45", "6789", "GB82", "WEST", "PIN", "is", ":", "passport",
+        "number", "password", " ", "-", ".", "\"", "\u{e9}", "\u{20ac}", "\u{3000}",
+    ];
+    for _ in 0..20_000 {
+        let text: String = (0..2 + rng.next(30))
+            .map(|_| {
+                let c = SAMPLES[rng.next(SAMPLES.len() as u64) as usize];
+                let bit = rng.pick(&bits);
+                if rng.next(2) == 0 {
+                    format!("{bit}{c}")
+                } else {
+                    format!("{c}{bit}")
+                }
+            })
+            .collect();
+        assert_same_verdict(&text);
+        for h in locate_all(&text) {
+            assert!(text.get(h.start..h.end).is_some(), "{text:?}");
+        }
     }
 }
 

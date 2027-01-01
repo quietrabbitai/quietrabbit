@@ -27,6 +27,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::conductor::extract::classify_sensitivity;
+use crate::conductor::privacy::invisible::Folded;
 use crate::conductor::privacy::types::Sensitivity;
 
 // ---------------------------------------------------------------------------
@@ -1653,10 +1654,15 @@ fn label_end(lower: &str, at: usize, label: &str) -> Option<usize> {
     t.get(i).is_none_or(|&c| !is_word_byte(c)).then_some(i)
 }
 
+// INVISIBLE CHARACTERS (items.id=1087 P2, decisions D2 (a)): every entry point
+// reads the text without them (invisible::Folded), so a detail with one inside is
+// found; each range is mapped back to the original and covers what stood inside.
+
 /// What a whole document holds: the kinds and how often.
 pub fn check_document(text: &str) -> Findings {
+    let folded = Folded::new(text);
     let mut found = Findings::default();
-    scan(text, true, &mut found, None);
+    scan(folded.text(), true, &mut found, None);
     found
 }
 
@@ -1664,9 +1670,23 @@ pub fn check_document(text: &str) -> Findings {
 /// no set order; hits of different kinds may overlap. Outgoing text takes
 /// locate_all. Never store or log what this returns.
 pub fn locate(text: &str) -> Vec<Hit> {
+    let folded = Folded::new(text);
+    unfold(&folded, locate_folded(folded.text()))
+}
+
+/// locate on a text with no invisible character.
+fn locate_folded(text: &str) -> Vec<Hit> {
     let mut found = Findings::default();
     let mut hits = Vec::new();
     scan(text, true, &mut found, Some(&mut hits));
+    hits
+}
+
+/// `hits` of the folded text, as ranges of the original.
+fn unfold(folded: &Folded, mut hits: Vec<Hit>) -> Vec<Hit> {
+    for h in &mut hits {
+        (h.start, h.end) = folded.range(h.start, h.end);
+    }
     hits
 }
 
@@ -1734,8 +1754,11 @@ impl Even {
     }
 }
 
-/// `value` as two places of one detail compare: `kind`'s spacing rule applied.
+/// `value` as two places of one detail compare: `kind`'s spacing rule applied, with
+/// no invisible character.
 pub fn same_detail_key(kind: Kind, value: &str) -> String {
+    let folded = Folded::new(value);
+    let value = folded.text();
     if is_secret_text(kind) {
         Even::words(value).text
     } else {
@@ -1750,7 +1773,13 @@ pub fn same_detail_key(kind: Kind, value: &str) -> String {
 /// naming words: an answer about a detail must cover all of it. For outgoing text
 /// only; never store or log what this returns.
 pub fn locate_all(text: &str) -> Vec<Hit> {
-    let mut hits = locate(text);
+    let folded = Folded::new(text);
+    unfold(&folded, locate_all_folded(folded.text()))
+}
+
+/// locate_all on a text with no invisible character.
+fn locate_all_folded(text: &str) -> Vec<Hit> {
+    let mut hits = locate_folded(text);
     hits.sort_by_key(|h| (h.start, h.end));
     // How far the hits up to each one reach, to see an overlap at once.
     let reach: Vec<(usize, usize)> = hits
@@ -1817,8 +1846,11 @@ pub fn locate_all(text: &str) -> Vec<Hit> {
 /// What a saved fact holds: its value read as text, and what its label says it is.
 pub fn check_fact(label: &str, value: &str) -> Findings {
     let words = words();
+    let (label, value) = (Folded::new(label), Folded::new(value));
+    let value = value.text();
     // Any white space is a space (items.id=1087 P1).
     let label: String = label
+        .text()
         .to_lowercase()
         .replace('\u{2019}', "'")
         .chars()
