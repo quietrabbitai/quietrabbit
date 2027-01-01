@@ -536,11 +536,15 @@ pub(crate) async fn create_custom_type_from_output_for_session(
             return Err("settings_changed".to_owned());
         }
     }
+    // Task 230 F2: layer 1 as the Focus's runs on this computer have it.
+    let types = crate::conductor::run_settings::types_for_focus(pool, &output.focus_id)
+        .await
+        .map_err(|e| unavailable("wording", e))?;
     let resolved = resolve_with_custom(
         config.as_ref(),
         &stored,
         saved.as_ref(),
-        reg,
+        types,
         custom.as_ref(),
     )
     .map_err(|e| unavailable("resolve the settings", e))?

@@ -760,6 +760,92 @@ async fn on_a_capable_computer_the_preview_follows_the_writing_model() {
     assert!(!custom_prompt.contains("Corner Books"));
 }
 
+/// Task 230 F2: a custom type made from a finished document copies the settings
+/// its run used. On a computer that runs the writing model a run's layer 1 is the
+/// card8 default of the type (rma_letter: latitude framed), so that is what is
+/// copied; before, today's default (strict) was copied, settings the document was
+/// not written with. On a smaller computer, today's default, as before.
+#[tokio::test]
+async fn a_custom_type_from_a_document_copies_the_default_its_run_used() {
+    use crate::conductor::model_block::document_type::Latitude;
+    use crate::persistence::output_store;
+    let e = env().await;
+    let reg = registry().unwrap();
+    const WA: &str = "writing-assistant";
+    const CHAT: &str = "chat-from-output-card8";
+    let config = crate::conductor::launch_config::read_validated(&e.pool, WA, reg)
+        .await
+        .unwrap()
+        .unwrap();
+    let q = config
+        .question_for_slot("document_type")
+        .unwrap()
+        .id
+        .clone();
+    crate::commands::launch::submit_launch_answers_for_session(
+        &e.pool,
+        &e.user,
+        &e.key,
+        &e.persona,
+        CHAT,
+        WA,
+        &[crate::commands::launch::LaunchAnswerInput {
+            question_id: q,
+            value: "rma_letter".to_owned(),
+        }],
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    output_store::test_seed_focus_run(&e.user, &e.persona, &e.key, "run-card8", WA)
+        .await
+        .unwrap();
+    let mut conn = output_store::open_outputs_db(&e.user, &e.persona, &e.key)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE focus_runs SET context_key = ? WHERE id = 'run-card8'")
+        .bind(CHAT)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+    let doc = output_store::save_output(
+        &e.user,
+        &e.persona,
+        &e.key,
+        "run-card8",
+        "document",
+        "Dear shop,",
+        "general",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let card8_rma = card8()
+        .document_type("rma_letter")
+        .unwrap()
+        .settings
+        .clone();
+    let today_rma = reg.document_type("rma_letter").unwrap().settings.clone();
+    assert_eq!(card8_rma.latitude, Latitude::Framed);
+    assert_eq!(today_rma.latitude, Latitude::Strict);
+    for (vram, name, want) in [
+        (8589, "From the writing model", &card8_rma),
+        (6000, "From a smaller computer", &today_rma),
+    ] {
+        computer(&e, vram, true).await;
+        let made = create_custom_type_from_output_for_session(
+            &e.pool, &e.user, &e.key, &e.persona, &doc, name,
+        )
+        .await
+        .unwrap();
+        assert_eq!(made.based_on, "rma_letter");
+        assert_eq!(&made.settings, want, "{vram}");
+    }
+}
+
 /// Task 230: the commands take no Focus and follow DOCUMENT_TYPE_FOCUS's pass, so it
 /// must ask for a document type and be the Focus of every writing profile; that it
 /// is the only Focus with launch questions at all is pinned in launch_config's

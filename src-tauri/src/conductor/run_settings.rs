@@ -456,6 +456,26 @@ pub fn selected_document_type(
         })
 }
 
+/// items.id=905 with items.id=1105 (task 230): the shipped document types in the
+/// wording a run of `focus_id` uses on this computer, for a screen that shows or
+/// copies a run's settings (layer 1 differs between the two wordings). A computer
+/// that can run the Focus's writing model reads the profile's wording whether or
+/// not the model is there yet: a run there drafts with that wording or not at all
+/// (decisions.id=1017, one writing model per computer). Any other computer, or a
+/// Focus with no profile, reads the shipped types, as before.
+pub async fn types_for_focus(
+    pool: &sqlx::SqlitePool,
+    focus_id: &str,
+) -> Result<&'static Registry, String> {
+    use crate::conductor::writing_profile::{for_pass, profiles, registry_for, PassModel};
+    let profile = match for_pass(pool, focus_id).await {
+        PassModel::Today => None,
+        PassModel::Profile(p) => Some(p),
+        PassModel::Missing => profiles().iter().find(|p| p.focus_id == focus_id),
+    };
+    registry_for(profile)
+}
+
 /// Who the saved adjustments are for.
 pub struct SavedSettingsContext<'a> {
     pub user_id: &'a str,
