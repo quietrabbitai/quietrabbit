@@ -34,6 +34,8 @@ pub mod url_policy;
 #[cfg(test)]
 mod oauth_tests;
 #[cfg(test)]
+mod terms_check_tests;
+#[cfg(test)]
 mod tests;
 
 use serde_json::Value;

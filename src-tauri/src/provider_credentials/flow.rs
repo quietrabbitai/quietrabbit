@@ -2,9 +2,12 @@
 //
 // Check a candidate key with its provider, then store it (items.id=714).
 //
-// ORDER. Validate everything locally first (key text, variables), build the
-// call context (this also refuses a variable that would move the request to
-// another host), then check the key, and only then write. A key the provider
+// ORDER. Validate everything locally first (key text, variables), compare the
+// provider's terms with the user's newest agreement (items.id=1085 W1: a worse
+// or different provider term, a new address or header included, refuses before
+// the key goes anywhere; see spend::consent_check::provider_terms_changed),
+// build the call context (this also refuses a variable that would move the
+// request to another host), then check the key, and only then write. A key the provider
 // says is invalid is never stored. A check that could not be completed
 // (network, 5xx, rate limit) stores nothing unless the user confirmed saving
 // without one (`save_unverified`).
@@ -32,6 +35,8 @@ use crate::persistence::provider_store::{Provider, ProviderModel};
 use crate::providers::errors::ProviderError;
 use crate::providers::hosted_call::{is_valid_variable_value, CallContext, HostedRoute};
 use crate::providers::hosted_client::HostedClient;
+use crate::spend::codes::Code;
+use crate::spend::consent_check;
 
 pub type BuildFn = fn(&HostedRoute, &str, &Value) -> Result<CallContext, ProviderError>;
 
@@ -85,6 +90,31 @@ pub fn validate_variables(
     Ok(Some(Value::Object(object)))
 }
 
+/// items.id=1085 W1: the provider's terms are compared with the user's newest
+/// live agreement before the key is sent. A change that asks refuses with the
+/// code the send gate uses for the same reason (`spend_block.reconsent_required`),
+/// so one answer serves both; nothing is stored. A comparison that cannot be
+/// read refuses too. No agreement yet: nothing to compare, the save goes on.
+pub(crate) async fn refuse_changed_terms(
+    conn: &mut SqliteConnection,
+    provider: &Provider,
+) -> Result<(), String> {
+    match consent_check::provider_terms_changed(conn, provider).await {
+        Ok(None) => Ok(()),
+        Ok(Some(reason)) => {
+            log::info!(
+                "provider_credentials: key not sent, the provider's terms changed ({})",
+                reason.as_str()
+            );
+            Err(Code::BlockReconsentRequired.as_str().to_owned())
+        }
+        Err(e) => {
+            log::warn!("provider_credentials: consent check failed: {e}");
+            Err("consent_check_failed".to_owned())
+        }
+    }
+}
+
 fn build_error(e: &ProviderError) -> &'static str {
     match e {
         ProviderError::InvalidApiKey { .. } => "invalid_api_key",
@@ -106,6 +136,7 @@ pub async fn save_impl(
     }
     let key = normalise_key_text(params.key).ok_or("invalid_key_syntax")?;
     let metadata = validate_variables(provider, params.variables)?;
+    refuse_changed_terms(conn, provider).await?;
 
     // A route needs a model row to build from; every hosted provider has one.
     let route_model = params
