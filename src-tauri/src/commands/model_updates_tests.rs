@@ -603,3 +603,60 @@ async fn with_no_baseline_the_old_side_is_the_agreement_not_the_row() {
     })
     .await;
 }
+
+/// Task 229: a used model never agreed to nor used has no terms of its own to
+/// compare with. Its new version needs the privacy tick unless it is no worse
+/// than some model the person agreed to, as any new model (rule 7).
+#[tokio::test]
+async fn with_no_terms_of_its_own_the_new_version_is_judged_as_a_new_model() {
+    with_conn(|mut conn| async move {
+        let (mut cat, replaces) = catalog(PAID);
+        let mut other = model("other");
+        other.is_default = false;
+        cat.models.push(other);
+        cat.pricing_texts
+            .push(("other".to_owned(), Some(PAID.to_owned())));
+        using_old(&mut conn, &cat).await;
+        // The agreement is for "other"; "old" is only selected.
+        sqlx::query("DELETE FROM provider_consent")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM model_baseline")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let doc = cat.rows().document(&cat.models[2]);
+        store::insert_consent_conn(
+            &mut conn,
+            &cat.provider.id,
+            "other",
+            &doc.text(),
+            false,
+            at(),
+        )
+        .await
+        .unwrap();
+        cat.models[0].trains_on_data_override = Some(true);
+        cat.models[1].trains_on_data_override = Some(true);
+        let listed = provider_updates(&mut conn, USER, &cat, &replaces)
+            .await
+            .unwrap();
+        let (version, hash) = listed
+            .iter()
+            .find(|(u, _)| u.kind == UpdateKind::NewVersion)
+            .expect("the newer version is listed");
+        assert!(version.privacy_worse, "{version:?}");
+        let got = respond_impl(
+            &mut conn,
+            USER,
+            &cat,
+            &replaces,
+            &req(&cat, "update", Some(hash.clone()), false),
+            at(),
+        )
+        .await;
+        assert_eq!(got.unwrap_err(), "privacy_tick_required");
+    })
+    .await;
+}
