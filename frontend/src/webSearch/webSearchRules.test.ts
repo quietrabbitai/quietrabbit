@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { editKeptAfterRefusal, enterSends, inputRows, isThisChat, keepsEnd, offerSurvives, webSearchErrorText } from './webSearchRules.ts'
+import { editKeptAfterRefusal, editKeptWithCard, enterSends, inputRows, isThisChat, keepsEnd, offerSurvives, webSearchErrorText } from './webSearchRules.ts'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const read = (...p: string[]) => fs.readFileSync(path.join(HERE, ...p), 'utf8')
@@ -102,10 +102,44 @@ assert.ok(/<textarea[\s\S]{0,200}chat-pane-input-/.test(pane))
   assert.match(card, /setKept\(editKeptAfterRefusal\(code, edited\)\)/)
   // A new card clears it; the kept text is a read-only box with no button of its own.
   assert.match(card, /setCard\(result\.data\)\s*setDone\(null\)\s*setEdit\(null\)\s*setKept\(null\)/)
-  const shown = card.slice(card.indexOf('{card === null && kept !== null'))
+  const shown = card.slice(card.indexOf('{kept !== null && ('))
   const box = shown.slice(0, shown.indexOf('</>'))
   assert.match(box, /<textarea[\s\S]*readOnly[\s\S]*value=\{kept\}/)
   assert.ok(!/button\(|onClick|answer|check\(/.test(box), 'nothing can be sent from the kept text')
+}
+
+// items.id=696 follow-up (Jason 2027-01-01 21:12): the last edited search is kept
+// on the two paths where it was lost after the edit itself was accepted: the
+// edit answered with a card that offers nothing (the local-only notice, and the
+// two check notices, which end the offer the same way), and a refusal of the
+// Search press that follows an accepted edit (record failed, local only, no
+// longer waiting).
+{
+  const edited = 'flights to the coast in may'
+  for (const kind of ['local_only', 'check_not_ready', 'check_failed'] as const) {
+    assert.equal(editKeptWithCard(kind, edited), edited, kind)
+  }
+  for (const kind of ['plain', 'sensitive'] as const) {
+    assert.equal(editKeptWithCard(kind, edited), null, `${kind}: the edit is on the card`)
+  }
+  assert.equal(editKeptWithCard('local_only', '  '), null, 'an empty edit is not kept')
+  // Every code the Search press can answer with, after an accepted edit.
+  for (const code of ['web_search_record_failed', 'web_search_local_only', 'web_search_not_waiting']) {
+    assert.equal(editKeptAfterRefusal(code, edited), edited, code)
+  }
+  const card = read('SearchCard.tsx')
+  // The accepted edit is remembered; a notice card keeps it at once.
+  assert.match(card, /setLastEdit\(offersSearch\(result\.data\.kind\) \? text : null\)/)
+  assert.match(card, /setKept\(editKeptWithCard\(result\.data\.kind, text\)\)/)
+  // A refused Search press keeps the last accepted edit.
+  const answer = card.slice(card.indexOf('const answer = useCallback'), card.indexOf('const check = useCallback'))
+  assert.match(answer, /refused\(result\.error, lastEdit\)/)
+  assert.match(answer, /\[personaId, contextKey, refused, lastEdit\]/)
+  // A new card from the backend clears both.
+  assert.match(card, /setKept\(null\)\s*setLastEdit\(null\)/)
+  // The kept text shows beside a notice card too, never beside an offer.
+  assert.match(card, /\{kept !== null && \(/)
+  assert.ok(!card.includes('{card === null && kept !== null'))
 }
 
 console.log('webSearchRules.test.ts: all assertions passed')

@@ -14,7 +14,9 @@ import type { WebSearchCard, WebSearchChoice } from '../bindings'
 import { sharedErrorText } from '../i18n/sharedErrorText'
 import {
   editKeptAfterRefusal,
+  editKeptWithCard,
   isThisChat,
+  offersSearch,
   offerSurvives,
   webSearchErrorText,
   type CardEvent,
@@ -35,8 +37,12 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
   const [card, setCard] = useState<WebSearchCard | null>(null)
   const [done, setDone] = useState<Done | null>(null)
   const [edit, setEdit] = useState<string | null>(null)
-  // items.id=696: the person's edited search after a refusal ended the offer.
+  // items.id=696: the person's edited search after a refusal ended the offer,
+  // or after the edit's answer was a notice that offers nothing.
   const [kept, setKept] = useState<string | null>(null)
+  // The last edit the backend accepted as an offer: a refused Search press
+  // keeps it.
+  const [lastEdit, setLastEdit] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -51,6 +57,7 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
         setDone(null)
         setEdit(null)
         setKept(null)
+        setLastEdit(null)
         setError(null)
         setCopied(false)
       })
@@ -90,16 +97,17 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
         .answerWebSearch(personaId, contextKey, searchId, choice)
         .then((result) => {
           if (result.status !== 'ok') {
-            refused(result.error)
+            refused(result.error, lastEdit)
             return
           }
           setDone(result.data)
           setCard(null)
           setEdit(null)
+          setLastEdit(null)
         })
         .finally(() => setBusy(false))
     },
-    [personaId, contextKey, refused],
+    [personaId, contextKey, refused, lastEdit],
   )
 
   const check = useCallback(
@@ -115,6 +123,8 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
           }
           setCard(result.data)
           setEdit(null)
+          setLastEdit(offersSearch(result.data.kind) ? text : null)
+          setKept(editKeptWithCard(result.data.kind, text))
         })
         .finally(() => setBusy(false))
     },
@@ -242,7 +252,7 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
       )}
 
       {errorText !== null && <p role="alert">{errorText}</p>}
-      {card === null && kept !== null && (
+      {kept !== null && (
         <>
           <p>{t('navShell.webSearch.keptEdit')}</p>
           <textarea

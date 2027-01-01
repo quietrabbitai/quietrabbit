@@ -42,6 +42,20 @@ export function editKeptAfterRefusal(code: string, edited: string | null): strin
   return edited
 }
 
+/** Whether a card kind offers a search to send (the other kinds are notices). */
+export function offersSearch(kind: string): boolean {
+  return kind === 'plain' || kind === 'sensitive'
+}
+
+/** items.id=696 follow-up: what the card keeps of an accepted edit when the
+ *  edit's answer is a notice that offers nothing (local only, or the check
+ *  not ready or failed): the edited text, as after a refusal. An offer shows
+ *  the edited search itself, so nothing is kept beside it. */
+export function editKeptWithCard(kind: string, edited: string): string | null {
+  if (offersSearch(kind) || edited.trim() === '') return null
+  return edited
+}
+
 /** Enter sends, Shift+Enter is a new line. An Enter that only confirms an input
  *  method's composition does neither. */
 export function enterSends(e: { key: string; shiftKey: boolean; isComposing: boolean }): boolean {
