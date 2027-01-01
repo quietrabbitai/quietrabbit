@@ -1730,7 +1730,7 @@ export function ChatPane({
           contextKey={contextKey}
         />
       )}
-      {!collapsed && focusId === 'writing-assistant' && <WritingModelOffer focusId={focusId} />}
+      {!collapsed && focusId === 'writing-assistant' && <WritingModelOffer focusId={focusId} refused={sendError === 'writing_model_needed'} />}
       <form
         className="chat-pane__input-row"
         onSubmit={(e) => {

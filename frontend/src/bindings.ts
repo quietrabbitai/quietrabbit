@@ -1096,11 +1096,6 @@ export const commands = {
 	 *  its own out of the list.
 	 */
 	listOptionalModels: () => typedError<OptionalModelStatus[], string>(__TAURI_INVOKE("list_optional_models")),
-	/**
-	 *  "Not now" on the chat card. It hides the card only: a downloads screen
-	 *  still lists the model.
-	 */
-	hideOptionalModelCard: (providerId: string) => typedError<null, string>(__TAURI_INVOKE("hide_optional_model_card", { providerId })),
 	listLocalModels: () => typedError<LocalModelSummary[], string>(__TAURI_INVOKE("list_local_models")),
 	/**
 	 *  Starts a background pull and returns a `task_id` immediately -- the
@@ -2962,8 +2957,6 @@ export type OptionalModelStatus = {
 	suits_computer: boolean,
 	/**  None when the free space could not be read. */
 	enough_space: boolean | null,
-	/**  The signed-in account said "Not now" to the chat card. */
-	card_hidden: boolean,
 };
 
 export type OutputInfo = {

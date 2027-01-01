@@ -130,5 +130,6 @@ is select_model_for_block in executor.rs.
   tier, anonymity at anonymous_preferred, model class, estimated cost and ids.
 - THE ONE BYPASS (items.id=1105): a requirement with local_model set (run start, writing profile
   only, never from a Focus) runs on that model and the resolver is not asked. See
-  writing-assistant.md, "The writing profile".
+  writing-assistant.md, "The writing profile". run_plan plans the step on it (no offers, no
+  approval) and select_under_plan ignores a pin for it.
 

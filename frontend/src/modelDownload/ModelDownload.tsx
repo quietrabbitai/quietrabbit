@@ -1,25 +1,22 @@
-import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { OptionalModelStatus } from '../bindings'
 import { gigabytes, type ModelDownloadView } from './modelDownloadView'
 import './ModelDownload.css'
 
 /** items.id=1105: one optional model's size, licence, download, progress and
- *  errors. `extra` adds a caller's own button beside them. */
+ *  errors. */
 export function ModelDownload({
   view,
   model,
   percent,
   onStart,
   onCancel,
-  extra,
 }: {
   view: ModelDownloadView
   model: OptionalModelStatus
   percent: number
   onStart: () => void
   onCancel: () => void
-  extra?: ReactNode
 }) {
   const { t } = useTranslation()
   const size = gigabytes(model.download_megabytes)
@@ -50,7 +47,6 @@ export function ModelDownload({
             {t('modelDownload.cancel')}
           </button>
         )}
-        {extra}
       </div>
     </div>
   )

@@ -1293,18 +1293,17 @@ impl StepExecutor {
                     pool,
                 )
                 .await;
-                // items.id=1105: no silent switch. The user is told, and their
-                // "Try again" runs without the profile.
-                if ctx
+                // items.id=1105: no switch of model. The user is told what to
+                // do, and the next try uses the same model and wording.
+                let step_model = ctx
                     .step
                     .requirement
                     .as_ref()
-                    .is_some_and(|r| r.local_model.is_some())
-                    && crate::conductor::writing_profile::could_not_load(&e.to_string())
+                    .and_then(|r| r.local_model.as_deref());
+                if let Some(message) =
+                    crate::conductor::writing_profile::start_failure(step_model, &e.to_string())
                 {
-                    crate::conductor::writing_profile::skip_next_pass();
-                    result.plain_language =
-                        crate::conductor::writing_profile::COULD_NOT_START.to_owned();
+                    result.plain_language = message.to_owned();
                 }
                 return Ok(Some(result));
             }
@@ -2405,7 +2404,9 @@ async fn select_under_plan(
     ctx: &StepContext,
     req: &crate::conductor::model_block::config::ModelRequirement,
 ) -> Result<BlockSelection, ConductorError> {
-    match plan_pin(ctx) {
+    // items.id=1105: a step with a writing model takes no pin, so a stored
+    // approval of an earlier run never puts another model under its wording.
+    match plan_pin(ctx).filter(|_| req.local_model.is_none()) {
         Some(pin) => select_pinned_model(pool, ctx, req, pin).await,
         None => {
             let selection = select_model_for_block(pool, ctx, req).await?;
@@ -13099,6 +13100,35 @@ mod tests {
             .unwrap();
             let err = select_under_plan(&pool, &ctx, &req).await.err().unwrap();
             assert_eq!(block_code(&err), "plan.exceeded");
+        })
+        .await;
+    }
+
+    /// items.id=1105: a step with a writing model runs on it, whatever a stored
+    /// approval pins.
+    #[tokio::test]
+    async fn a_pin_never_replaces_the_writing_model() {
+        with_temp_shared_db(|pool| async move {
+            install_local_models(&pool).await;
+            let mut req = local_req();
+            req.local_model = Some("gemma4:12b".to_owned());
+            let mut ctx = resolved_ctx(
+                Some(req.clone()),
+                ExternalAccess::LocalOnly,
+                None,
+                "Write it.",
+            );
+            ctx.plan = approval_with(vec![pin_of(
+                OfferStrategy::LocalUnmeasured,
+                "",
+                "llama3.1:8b",
+            )]);
+            let sel = select_under_plan(&pool, &ctx, &req)
+                .await
+                .map_err(|e| format!("{e:?}"))
+                .unwrap();
+            assert_eq!(sel.selected.model_id, "gemma4:12b");
+            assert!(sel.fallbacks.is_empty());
         })
         .await;
     }

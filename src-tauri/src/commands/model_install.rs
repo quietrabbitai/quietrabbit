@@ -495,16 +495,10 @@ pub struct OptionalModelStatus {
     pub suits_computer: bool,
     /// None when the free space could not be read.
     pub enough_space: Option<bool>,
-    /// The signed-in account said "Not now" to the chat card.
-    pub card_hidden: bool,
 }
 
 /// Room left over after a download.
 const SPARE_BYTES: u64 = 1_000_000_000;
-
-fn card_hidden_key(user_id: &str, provider_id: &str) -> String {
-    format!("model_card_hidden:{user_id}:{provider_id}")
-}
 
 /// The optional models and where each stands. A screen about one Focus picks
 /// its own out of the list.
@@ -515,10 +509,7 @@ pub async fn list_optional_models(
     registry: tauri::State<'_, Mutex<PullCancellationRegistry>>,
     pool: tauri::State<'_, sqlx::SqlitePool>,
 ) -> Result<Vec<OptionalModelStatus>, String> {
-    let user_id = crate::auth::session::require_session(&key_registry)
-        .await?
-        .user_id()
-        .to_owned();
+    crate::auth::session::require_session(&key_registry).await?;
     let hardware = crate::hardware_probe::get_or_detect(&pool).await;
     let free = tokio::task::spawn_blocking(|| {
         crate::auth::key_rotation_io::available_space(&crate::providers::utils::get_data_root())
@@ -539,12 +530,6 @@ pub async fn list_optional_models(
         } else {
             "installed"
         };
-        let hidden: Option<String> =
-            sqlx::query_scalar("SELECT value FROM instance_config WHERE key = ?")
-                .bind(card_hidden_key(&user_id, &profile.provider_id))
-                .fetch_optional(pool.inner())
-                .await
-                .map_err(|e| e.to_string())?;
         out.push(OptionalModelStatus {
             focus_id: profile.focus_id.clone(),
             provider_id: profile.provider_id.clone(),
@@ -558,33 +543,9 @@ pub async fn list_optional_models(
                 profile, &hardware,
             ),
             enough_space: free.map(|f| f >= profile.download_bytes + SPARE_BYTES),
-            card_hidden: hidden.is_some(),
         });
     }
     Ok(out)
-}
-
-/// "Not now" on the chat card. It hides the card only: a downloads screen
-/// still lists the model.
-#[tauri::command]
-#[specta::specta]
-pub async fn hide_optional_model_card(
-    key_registry: tauri::State<'_, crate::auth::registry::KeyRegistry>,
-    pool: tauri::State<'_, sqlx::SqlitePool>,
-    provider_id: String,
-) -> Result<(), String> {
-    let user_id = crate::auth::session::require_session(&key_registry)
-        .await?
-        .user_id()
-        .to_owned();
-    let _lease = crate::auth::writer_gate::command(&key_registry).await?;
-    require_local_model(&pool, &provider_id).await?;
-    sqlx::query("INSERT OR REPLACE INTO instance_config (key, value) VALUES (?, '1')")
-        .bind(card_hidden_key(&user_id, &provider_id))
-        .execute(pool.inner())
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 #[cfg(test)]

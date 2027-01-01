@@ -46,6 +46,7 @@ assert.equal(
 assert.deepEqual([...SHARED_ERROR_CODES].sort(), [
   'friction_gate_nonce_invalid',
   'persona_lookup_unavailable',
+  'writing_model_needed',
 ])
 // Every listed code has copy, never the raw code.
 for (const code of SHARED_ERROR_CODES) {

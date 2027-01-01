@@ -221,25 +221,34 @@ one-document raise are built, audited and read, but can send nothing out until 9
   with real models (by hand), Windows and macOS.
 
 ## The writing profile (items.id=1105, decisions.id=1017)
-- conductor/writing_profile.rs. block_data/writing_profiles.json is the one place for the model's
-  facts (tag, licence, size, the computer it needs, context size). No model name in the resolver.
-- A pass has the profile when: the Focus is writing-assistant, a graphics card of its own with
-  8 GB or more that Ollama can use, 15000 MB or more of main memory, and the model installed and
-  not turned off. Otherwise today's wording and today's models, unchanged.
+- THE RULE: one writing model per computer and Writing Assistant uses only that one.
+  writing_profile::for_pass answers Today, Profile or Missing.
+- block_data/writing_profiles.json is the one place for the model's facts (tag, licence, size, the
+  computer it needs, context size). No model name in the resolver.
+- The computer meets the spec: a graphics card of its own with 8 GB or more that Ollama can use and
+  15000 MB or more of main memory. Then the model is REQUIRED: not installed, turned off or its row
+  unreadable is Missing, and load() ends with LifecycleError::WritingModelNeeded (code
+  writing_model_needed) before any model call or plan. plan_preflight returns it before the typed turn
+  is saved. No older model drafts meanwhile. Below the spec: today's wording and models.
 - Wording and model are set together at run start (lifecycle::apply_launch_settings and
   run_settings::reexpand, which puts ModelRequirement.local_model on every local model row). Never
-  set one without the other. Nothing is stored: a resumed run decides again.
+  set one without the other. Nothing is stored: a resumed or parked run decides again, and stays
+  parked when the model is missing.
+- A model that cannot load (writing_profile::could_not_load) says to close other programs and try
+  again. Never switch models.
+- The plan (run_plan) puts such a step on local_model: no other offers, no approval, and a stored
+  pin is ignored (executor::select_under_plan).
 - block_data/document_types_card8.json is the TESTED file, byte for byte (a test pins its sha256).
   Changing a character needs a new test round. document_types.json keeps today's wording.
 - The provider row (shared_062) has focus_eligible 0, so the resolver never considers the model.
 - Profile drafts only: British spelling by a closed word list (conductor/british.rs), and the draft
   check also asks about a day word the user never gave (not in stories) and an unasked promise
   (letters and notes) (fact_check::unspoken). Flags, never silent edits.
-- A load failure (writing_profile::could_not_load) tells the user and skips the profile for the
-  next pass, once.
+- Tests read only a stored hardware profile (writing_profile::hardware under cfg(test)), never the
+  machine's own card.
 - NOT covered by any test run: the voice step with this model, and document settings shown by
   get_document_settings, which still reads today's defaults.
 - Every draft, profile or not, has the check-this line (messages.is_draft, chat/DraftNote.tsx). The
   line is never part of the message text and cannot be selected.
 - Download: modelDownload/ is the shared part (no Focus wording in it), chat/WritingModelOffer.tsx
-  the card. "Not now" hides the card only.
+  the card. The card has no "Not now" and shows nothing below the spec.

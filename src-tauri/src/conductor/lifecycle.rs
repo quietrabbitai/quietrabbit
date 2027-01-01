@@ -226,6 +226,11 @@ pub enum LifecycleError {
     /// replaces a stored answer.
     #[error("Launch answers: {0}")]
     LaunchAnswers(String),
+    /// items.id=1105 (decisions.id=1017): this computer's writing model is not
+    /// downloaded or is turned off, so the Focus does not draft. Said before any
+    /// model is called and before a plan is built.
+    #[error("writing_model_needed")]
+    WritingModelNeeded,
     /// items.id=897 (decisions.id=948 point 5): a RESUMED run of a Focus that asks a
     /// launch question whose row has no chat. The run has no context_key (a row from before outputs_019, or a run
     /// with no chat), so it cannot read the chat's answers, and the Focus defaults
@@ -2409,7 +2414,15 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         use crate::conductor::run_settings::{
             reexpand, resolve, saved_settings_patch, LaunchResolution, SavedSettingsContext,
         };
+        use crate::conductor::writing_profile::PassModel;
         let fail = |m: String| LifecycleError::LaunchAnswers(m);
+        // items.id=1105: the wording and the model of this pass, decided together.
+        let profile =
+            match crate::conductor::writing_profile::for_pass(&self.pool, &self.focus_id).await {
+                PassModel::Today => None,
+                PassModel::Profile(p) => Some(p),
+                PassModel::Missing => return Err(LifecycleError::WritingModelNeeded),
+            };
         let registry = crate::conductor::model_block::document_type::registry()
             .map_err(LifecycleError::LaunchAnswers)?;
         let config =
@@ -2472,8 +2485,6 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .map_err(LifecycleError::LaunchAnswers)?,
             None => None,
         };
-        // items.id=1105: the wording and the model of this pass, decided together.
-        let profile = crate::conductor::writing_profile::for_pass(&self.pool, &self.focus_id).await;
         let types = crate::conductor::writing_profile::registry_for(profile).map_err(fail)?;
         let resolved = resolve(config.as_ref(), &stored, saved.as_ref(), types)
             .map_err(|e| fail(e.to_string()))?;

@@ -1359,6 +1359,7 @@
   },
   "errors": {
     "personaLookupUnavailable": "Couldn't check this Persona just now. Try again.",
+    "writingModelNeeded": "I need the larger writing model before I can write here. Try again once it is ready.",
     "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it."
   },
   "screenErrors": {
@@ -1379,9 +1380,11 @@
     "noSpace": "There is not enough free space for this download. It needs {{size}} GB."
   },
   "writingModelOffer": {
-    "offer": "I can write better drafts on this computer with a larger writing model. Everything still stays on your computer.",
-    "meanwhile": "Downloading the writing model. You can keep working, and drafts use the current model until it is ready.",
-    "ready": "The new writing model is ready. Your next draft will use it.",
-    "notNow": "Not now"
+    "needed": "I need a larger writing model before I can write here. It runs on your computer and everything stays there.",
+    "meanwhile": "Downloading the writing model. I can write here once it is ready. The rest of Quiet Rabbit works as usual.",
+    "ready": "The writing model is ready. You can send your message now.",
+    "turnedOff": "The writing model is turned off. Turn it on and I can write here.",
+    "turnOn": "Turn on",
+    "notTurnedOn": "I couldn't turn it on. Try again."
   }
 }

@@ -8,7 +8,6 @@
 // Which model, and what computer it needs, is data
 // (block_data/writing_profiles.json). Every download screen reads it from here.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -96,19 +95,42 @@ pub fn computer_qualifies(profile: &WritingProfile, hardware: &HardwareProfile) 
 
 /// The probe's future boxed behind `Send`: held inline in a run's future, the
 /// graphics library's types overflow the compiler's auto-trait check.
+#[cfg(not(test))]
 fn hardware(
     pool: &sqlx::SqlitePool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = HardwareProfile> + Send + '_>> {
     Box::pin(crate::hardware_probe::get_or_detect(pool))
 }
 
-/// Set when the profile's model could not start, so that the next pass, which
-/// is the user's "Try again", runs today's way. Read once.
-static SKIP_NEXT: AtomicBool = AtomicBool::new(false);
+/// Tests see only the stored profile, never this machine's graphics card: with
+/// none stored the computer does not qualify.
+#[cfg(test)]
+async fn hardware(pool: &sqlx::SqlitePool) -> HardwareProfile {
+    sqlx::query_scalar::<_, String>(
+        "SELECT value FROM instance_config WHERE key = 'hardware_profile_json'",
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|v| serde_json::from_str(&v).ok())
+    .unwrap_or_else(|| tests::computer(0, 0))
+}
 
-/// What the user reads when the profile's model cannot start.
-pub const COULD_NOT_START: &str = "The larger writing model could not start, probably because \
-     other programs are using the memory. Try again and I'll write with the smaller model.";
+/// What the user's screen is told when the writing model is not there. A code:
+/// the screen holds the words.
+pub const NEEDED_CODE: &str = "writing_model_needed";
+
+/// What the user reads when the writing model cannot start. No other model is
+/// used in its place.
+pub const COULD_NOT_START: &str = "The writing model could not start, probably because other \
+     programs are using the memory. Close other programs and try again.";
+
+/// What to tell the user when a step on a writing model failed because the
+/// model could not load, else None. The next try runs the same model.
+pub fn start_failure(step_model: Option<&str>, error: &str) -> Option<&'static str> {
+    (step_model.is_some() && could_not_load(error)).then_some(COULD_NOT_START)
+}
 
 /// Whether an error text is the local model failing to load.
 pub fn could_not_load(error: &str) -> bool {
@@ -124,28 +146,44 @@ pub fn could_not_load(error: &str) -> bool {
     .any(|s| e.contains(s))
 }
 
-pub fn skip_next_pass() {
-    SKIP_NEXT.store(true, Ordering::SeqCst);
+/// How a pass of a Focus is written (decisions.id=1017: one writing model per
+/// computer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassModel {
+    /// The Focus has no profile, or the computer cannot run it: today's wording
+    /// and models.
+    Today,
+    /// The profile's model and wording.
+    Profile(&'static WritingProfile),
+    /// The computer can run it and the model is not downloaded or is turned
+    /// off: the Focus does not draft.
+    Missing,
 }
 
-/// The profile of this pass, or None for today's behaviour: the Focus has none,
-/// its model is not downloaded or is turned off, or the computer cannot run it.
-pub async fn for_pass(pool: &sqlx::SqlitePool, focus_id: &str) -> Option<&'static WritingProfile> {
-    let profile = profiles().iter().find(|p| p.focus_id == focus_id)?;
-    if SKIP_NEXT.swap(false, Ordering::SeqCst) {
-        return None;
+pub async fn for_pass(pool: &sqlx::SqlitePool, focus_id: &str) -> PassModel {
+    let Some(profile) = profiles().iter().find(|p| p.focus_id == focus_id) else {
+        return PassModel::Today;
+    };
+    let hardware = hardware(pool).await;
+    if !computer_qualifies(profile, &hardware) {
+        return PassModel::Today;
     }
-    let row = crate::persistence::provider_store::list_providers_by_type(pool, "local_model")
+    // A row that cannot be read is not a reason to draft with another model.
+    let ready = crate::persistence::provider_store::list_providers_by_type(pool, "local_model")
         .await
         .map_err(|e| log::warn!("writing profile: local model rows unreadable: {e}"))
-        .ok()?
-        .into_iter()
-        .find(|p| p.local_model_tag.as_deref() == Some(profile.model_tag.as_str()))?;
-    if !row.installed || row.qr_disabled_by_user {
-        return None;
+        .is_ok_and(|rows| {
+            rows.iter().any(|p| {
+                p.local_model_tag.as_deref() == Some(profile.model_tag.as_str())
+                    && p.installed
+                    && !p.qr_disabled_by_user
+            })
+        });
+    if ready {
+        PassModel::Profile(profile)
+    } else {
+        PassModel::Missing
     }
-    let hardware = hardware(pool).await;
-    computer_qualifies(profile, &hardware).then_some(profile)
 }
 
 #[cfg(test)]

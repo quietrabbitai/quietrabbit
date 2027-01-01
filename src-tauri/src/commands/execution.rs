@@ -317,7 +317,13 @@ pub(crate) async fn plan_preflight(
         focus_id,
         Some(context_key),
     );
-    if run.load().await.is_err() || run.authorize_checks().await.is_err() {
+    match run.load().await {
+        Ok(()) => {}
+        // items.id=1105: refused here, before the turn is saved.
+        Err(e @ LifecycleError::WritingModelNeeded) => return Err(e.to_string()),
+        Err(_) => return Ok(()),
+    }
+    if run.authorize_checks().await.is_err() {
         return Ok(());
     }
     match run.plan_gate().await {

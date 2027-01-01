@@ -14,7 +14,6 @@ const base: OptionalModelStatus = {
   task_id: null,
   suits_computer: true,
   enough_space: true,
-  card_hidden: false,
 }
 const with_ = (change: Partial<OptionalModelStatus>) => ({ ...base, ...change })
 
@@ -23,14 +22,19 @@ assert.equal(cardView(base, true, false), 'failed')
 assert.equal(cardView(with_({ suits_computer: false }), false, false), 'none')
 assert.equal(cardView(with_({ enough_space: false }), false, false), 'no_space')
 assert.equal(cardView(with_({ enough_space: null }), false, false), 'offer')
-assert.equal(cardView(with_({ state: 'turned_off' }), false, true), 'none')
+assert.equal(cardView(with_({ state: 'turned_off' }), false, false), 'turned_off')
+assert.equal(cardView(with_({ state: 'turned_off', suits_computer: false }), false, false), 'none')
 // Installed or downloading, started anywhere: never a second offer.
 assert.equal(cardView(with_({ state: 'installed' }), false, false), 'none')
 assert.equal(cardView(with_({ state: 'installed' }), false, true), 'installed')
-assert.equal(cardView(with_({ state: 'downloading', card_hidden: true }), false, false), 'downloading')
-// "Not now" hides the card and nothing else.
-assert.equal(cardView(with_({ card_hidden: true }), false, false), 'none')
-assert.equal(modelDownloadView(with_({ card_hidden: true }), false), 'offer')
+assert.equal(cardView(with_({ state: 'downloading' }), false, false), 'downloading')
+// Below the spec there is no card, but a download another screen started
+// still shows its progress there.
+assert.equal(cardView(with_({ state: 'downloading', suits_computer: false }), false, false), 'none')
+assert.equal(
+  modelDownloadView(with_({ state: 'downloading', suits_computer: false }), false),
+  'downloading',
+)
 assert.equal(gigabytes(8020), '8')
 
 // The shared part holds no wording of the card's.

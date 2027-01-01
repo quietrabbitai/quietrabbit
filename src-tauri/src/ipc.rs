@@ -243,7 +243,6 @@ fn command_builder() -> Builder<tauri::Wry> {
         commands::model_install::remove_chat_search_model,
         // Group 24 -- Local model install/management (items.id=436)
         commands::model_install::list_optional_models,
-        commands::model_install::hide_optional_model_card,
         commands::model_install::list_local_models,
         commands::model_install::install_local_model,
         commands::model_install::cancel_local_model_install,

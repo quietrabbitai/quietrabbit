@@ -110,4 +110,11 @@ fn only_a_load_failure_reads_as_one() {
     }
     assert!(!could_not_load("connection refused"));
     assert!(!could_not_load("the request timed out"));
+    let load = "unable to load model";
+    assert_eq!(
+        start_failure(Some("gemma4:12b"), load),
+        Some(COULD_NOT_START)
+    );
+    assert_eq!(start_failure(None, load), None, "no writing model");
+    assert_eq!(start_failure(Some("gemma4:12b"), "timed out"), None);
 }

@@ -11,31 +11,34 @@ export type ModelDownloadView =
   | 'downloading'
   | 'failed'
   | 'installed'
+  | 'turned_off'
 
-/** A model this computer can run and does not have, or has on its way. */
+/** A model this computer can run and does not have ready. A running download
+ *  always shows, whoever started it. */
 export function modelDownloadView(
   status: OptionalModelStatus | null,
   failed: boolean,
 ): ModelDownloadView {
-  if (status === null || status.state === 'turned_off') return 'none'
+  if (status === null) return 'none'
   if (status.state === 'downloading') return 'downloading'
   if (status.state === 'installed') return 'installed'
   if (!status.suits_computer) return 'none'
+  if (status.state === 'turned_off') return 'turned_off'
   if (status.enough_space === false) return 'no_space'
   return failed ? 'failed' : 'offer'
 }
 
-/** The chat card: gone once "Not now" was said, unless a download started
- *  elsewhere is running. "Ready" only after a download it watched. */
+/** The chat card. Below the computer's spec there is none. "Ready" shows only
+ *  after the card saw the model on its way. */
 export function cardView(
   status: OptionalModelStatus | null,
   failed: boolean,
   watched: boolean,
 ): ModelDownloadView {
+  if (status === null || !status.suits_computer) return 'none'
   const view = modelDownloadView(status, failed)
-  if (view === 'installed') return watched ? 'installed' : 'none'
-  if (view === 'downloading') return view
-  return status?.card_hidden ? 'none' : view
+  if (view === 'installed') return watched ? view : 'none'
+  return view
 }
 
 /** "8 GB": the size as a person reads it. */
