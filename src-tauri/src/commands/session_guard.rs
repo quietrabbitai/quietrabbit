@@ -200,6 +200,7 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             let body = fn_text(production_text(&text), name)
                 .unwrap_or_else(|| panic!("registered command {module}::{name} not found"));
+            let body = &crate::test_support::with_wrapped_body(&text, name, body);
             let key = format!("{module}::{name}");
             let listed = SESSION_EXEMPT.iter().any(|e| e.command == key);
             match (checks_session(body), listed) {
@@ -410,6 +411,7 @@ mod tests {
             let path = src_dir().join("commands").join(format!("{m}.rs"));
             let text = std::fs::read_to_string(&path).unwrap();
             let body = fn_text(production_text(&text), &n).unwrap_or("");
+            let body = &crate::test_support::with_wrapped_body(&text, &n, body);
             let sig = &body[..body.find(") ->").unwrap_or(body.len())];
             let takes =
                 arg.is_match(sig) || with_persona.iter().any(|s| sig.contains(&format!(": {s}")));

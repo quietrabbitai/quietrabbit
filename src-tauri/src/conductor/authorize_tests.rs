@@ -280,9 +280,9 @@ fn squash(s: &str) -> String {
 /// submit_focus_run and load_and_authorize_run take a tauri::AppHandle<Wry>, which a test
 /// cannot build, so their behaviour cannot be called here. This pins their source shape
 /// instead (the same kind of check plan_gate_tests.rs uses): submit_focus_run answers
-/// "not logged in" from the key registry before it takes the lease, runs the crisis check or
-/// calls load_and_authorize_run; and load_and_authorize_run hands the crisis flag and the
-/// plain-chat flag to the run unchanged.
+/// "not logged in" from the key registry before it takes the lease or calls
+/// load_and_authorize_run (the crisis check runs before all of them); and
+/// load_and_authorize_run hands the crisis flag and the plain-chat flag to the run unchanged.
 #[test]
 fn item_670_submit_focus_run_refuses_with_no_key_first_and_the_wrapper_passes_its_flags_through() {
     let src = squash(include_str!("../commands/execution.rs"));
@@ -297,7 +297,8 @@ fn item_670_submit_focus_run_refuses_with_no_key_first_and_the_wrapper_passes_it
     };
     let refuse = at(".ok_or_else(|| \"not logged in\".to_owned())?;");
     assert!(refuse < at("lease_for_session("));
-    assert!(refuse < at("crisis::detect("));
+    // items.id=1105: the crisis check is first, so this refusal carries the block too.
+    assert!(at("crisis::detect(") < refuse);
     assert!(refuse < at("load_and_authorize_run("));
 
     let wrapper = src

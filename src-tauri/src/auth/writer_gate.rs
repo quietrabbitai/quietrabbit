@@ -1808,6 +1808,7 @@ mod tests {
             let text = production_text(&text);
             let body = fn_text(text, name)
                 .unwrap_or_else(|| panic!("registered command {module}::{name} not found"));
+            let body = &crate::test_support::with_wrapped_body(text, name, body);
             let sig_end = body.find(" -> ").unwrap_or(body.len());
             if !body[..sig_end].contains("KeyRegistry") {
                 sessionless += 1;

@@ -440,7 +440,40 @@ pub async fn send_api_chat_message(
     chat_registry: State<'_, ChatStreamRegistry>,
     review_registry: State<'_, ReviewRegistry>,
     plan_memory: State<'_, crate::conductor::plan_memory::PlanMemory>,
+    request: SendApiChatRequest,
+) -> Result<SendApiChatOutcome, String> {
+    // items.id=1105: nothing else goes here (crisis_refusal). The body may refuse.
+    // R1 crisis-handling floor (decisions.id=607): on the raw fresh turn, as
+    // send_message does.
+    let crisis_detected = crate::conductor::crisis::detect(&request.content);
+    crate::commands::crisis_refusal::with_crisis_block(
+        crisis_detected,
+        send_api_chat_message_body(
+            app_handle,
+            scheduler,
+            pool,
+            key_registry,
+            chat_registry,
+            review_registry,
+            plan_memory,
+            request,
+            crisis_detected,
+        ),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_api_chat_message_body(
+    app_handle: tauri::AppHandle,
+    scheduler: tauri::State<'_, Arc<ConductorScheduler>>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
+    key_registry: State<'_, KeyRegistry>,
+    chat_registry: State<'_, ChatStreamRegistry>,
+    review_registry: State<'_, ReviewRegistry>,
+    plan_memory: State<'_, crate::conductor::plan_memory::PlanMemory>,
     mut request: SendApiChatRequest,
+    crisis_detected: bool,
 ) -> Result<SendApiChatOutcome, String> {
     // items.id=638: the account comes from the session, never from the webview.
     request.user_id = crate::auth::session::require_session(&key_registry)
@@ -547,10 +580,6 @@ pub async fn send_api_chat_message(
         }
         ReviewStep::Stop(code) => return Err(stop(code)),
     };
-
-    // R1 crisis-handling floor (decisions.id=607): on the raw fresh turn, as
-    // send_message does.
-    let crisis_detected = crate::conductor::crisis::detect(&content);
 
     // 6. Save the turn (as typed, with what was sent beside it), then build the
     // history from this conversation's own messages.

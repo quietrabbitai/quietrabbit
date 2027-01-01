@@ -46,3 +46,19 @@ Tauri event listeners must be explicitly detached on SPA view unmount.
   (finish_login, install_session, accept_invitation).
 - Error text: codes many commands can return get copy in frontend/src/i18n/sharedErrorText.ts,
   and every error render outside the sign-in screens passes through it (its test).
+
+### Crisis lines on a refused send (items.id=1105, decisions.id=607 addendum of 2027-01-01)
+- When the detector fires on the fresh message and the send is refused, or cannot start, for any
+  reason, the person sees crisis::resource_block() with the refusal. send_message, submit_focus_run
+  and send_api_chat_message are each ONLY `crisis::detect` followed by
+  commands/crisis_refusal.rs with_crisis_block() around `<name>_body`. Put new work and new
+  refusals in the body. A test there pins the three commands exactly and that a body has no other
+  caller. A new command that takes a fresh message and starts a run or a reply is built the same way.
+- The error string is `error`, then CRISIS_BLOCK_MARK, then the block. An Ok answer (API Chat's
+  ReviewRequired too) is untouched. Nothing about a detection is logged, stored or evented.
+- The screen calls heldSends.splitRefusal BEFORE it compares or shows an error from these commands.
+  ChatPane shows the block as its own alert outside the scrolling transcript (the open plan chooser
+  can shrink that to nothing), cleared as the next send starts. The collapsed strip does not show it.
+  submit_focus_run and send_api_chat_message have no frontend caller yet: one must split too.
+- NOT covered: answer_typed_draft_check (commands/draft_check.rs), which ChatPane calls with the
+  typed message before send_message while a draft check is open.

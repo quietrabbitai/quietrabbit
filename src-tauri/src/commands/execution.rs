@@ -377,7 +377,36 @@ pub async fn submit_focus_run(
     pool: tauri::State<'_, sqlx::SqlitePool>,
     key_registry: State<'_, KeyRegistry>,
     plan_memory: State<'_, PlanMemory>,
+    request: SubmitFocusRunRequest,
+) -> Result<SubmitFocusRunResponse, String> {
+    // items.id=1105: nothing else goes here (crisis_refusal). The body may refuse.
+    // R1 crisis-handling floor (decisions.id=607, items.id=265): local,
+    // deterministic check on the actual fresh input for this run -- not
+    // blended with any history here, so this is already the "fresh turn".
+    let crisis_detected = crate::conductor::crisis::detect(&request.user_input);
+    crate::commands::crisis_refusal::with_crisis_block(
+        crisis_detected,
+        submit_focus_run_body(
+            app_handle,
+            scheduler,
+            pool,
+            key_registry,
+            plan_memory,
+            request,
+            crisis_detected,
+        ),
+    )
+    .await
+}
+
+async fn submit_focus_run_body(
+    app_handle: tauri::AppHandle,
+    scheduler: tauri::State<'_, Arc<ConductorScheduler>>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
+    key_registry: State<'_, KeyRegistry>,
+    plan_memory: State<'_, PlanMemory>,
     mut request: SubmitFocusRunRequest,
+    crisis_detected: bool,
 ) -> Result<SubmitFocusRunResponse, String> {
     // items.id=939: other local model work cancels a web search detection, so
     // that detection never delays it.
@@ -400,11 +429,6 @@ pub async fn submit_focus_run(
     )
     .await?;
 
-    // R1 crisis-handling floor (decisions.id=607, items.id=265): local,
-    // deterministic check on the actual fresh input for this run -- not
-    // blended with any history here, so this is already the "fresh turn".
-    let crisis_detected = crate::conductor::crisis::detect(&request.user_input);
-
     let mut run = match load_and_authorize_run(
         app_handle,
         scheduler,
@@ -417,8 +441,7 @@ pub async fn submit_focus_run(
         None, // items.id=883: no history, so external_input defaults to the typed text
         request,
     )
-    .await
-    .map_err(|e| crate::commands::messages::refusal_with_crisis_block(e, crisis_detected))?
+    .await?
     {
         LoadOutcome::Ready(run) => *run,
         // items.id=901: nothing was written and no run was parked.

@@ -209,7 +209,6 @@ export function ChatPane({
   const [sendError, setSendError] = useState<string | null>(null)
   /** items.id=1105: the crisis resources a refused send came back with. */
   const [refusedCrisis, setRefusedCrisis] = useState<string | null>(null)
-  const crisisBlockRef = useRef<HTMLParagraphElement>(null)
   /** items.id=904 (PLAN_904 D3 A): the run plan chooser, open for a send that answered
    *  plan_required (the turn is re-sent once approved) or for a parked run's stop notice
    *  (the run is resumed once approved). */
@@ -1077,11 +1076,6 @@ export function ChatPane({
     if (!el) return
     if (followEndRef.current) el.scrollTop = el.scrollHeight
   }, [collapsed, messages, shownContent])
-  // items.id=1105: the crisis resources are brought into view as they appear,
-  // and again when the floor is opened.
-  useEffect(() => {
-    if (!collapsed) crisisBlockRef.current?.scrollIntoView({ block: 'nearest' })
-  }, [collapsed, refusedCrisis])
 
   // items.id=1098: a search result opened this chat at one message. Declared
   // after the two follow effects above, so it has the last word on where the
@@ -1689,15 +1683,6 @@ export function ChatPane({
               {t('navShell.chat.sendError', { message: sharedErrorText(t, sendError) })}
             </p>
           )}
-          {refusedCrisis && (
-            <p
-              ref={crisisBlockRef}
-              role="alert"
-              className="chat-pane__send-error chat-pane__crisis-block"
-            >
-              {refusedCrisis}
-            </p>
-          )}
           {crossPersonaCheckError && (
             <p role="alert" className="chat-pane__send-error">
               {t('navShell.chat.crossPersonaConfirmCheckError', {
@@ -1716,6 +1701,13 @@ export function ChatPane({
             </p>
           )}
         </div>
+      )}
+      {/* items.id=1105 (decisions.id=607): outside the transcript, which an open
+          plan chooser can shrink to nothing. */}
+      {!collapsed && refusedCrisis && (
+        <p role="alert" className="chat-pane__send-error chat-pane__crisis-block">
+          {refusedCrisis}
+        </p>
       )}
       <CopyReviewModal review={copyReview} />
       <CrossPersonaConfirmModal

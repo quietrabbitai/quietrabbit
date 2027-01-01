@@ -96,23 +96,45 @@ assert.match(pane, /if \(answered\.status === 'error' \|\| !answered\.data\) kee
 
 console.log('heldSends.test.ts: all assertions passed')
 
-// items.id=1105: the crisis resources that come with a writing-model refusal.
+// items.id=1105: the crisis resources that come with a refused send.
 {
+  const mark = '\u001ecrisis\u001e'
   const block = 'First line.\n\nUnited States: call 988.'
-  assert.deepEqual(splitRefusal(`writing_model_needed\n${block}`), {
-    code: 'writing_model_needed',
-    crisis: block,
-  })
-  assert.deepEqual(splitRefusal('writing_model_needed'), { code: 'writing_model_needed', crisis: null })
-  assert.deepEqual(splitRefusal('other\nerror'), { code: 'other\nerror', crisis: null })
+  // Every code, a code this build does not know, and an error with newlines of its own.
+  for (const error of [
+    'plan_required',
+    'writing_model_needed',
+    'turn_saved_no_reply',
+    'persona_not_found',
+    'api_chat_review_blocked',
+    'not logged in',
+    'internal error',
+    'two lines:\nof an error\n',
+    '',
+  ]) {
+    assert.deepEqual(splitRefusal(`${error}${mark}${block}`), { code: error, crisis: block }, error)
+    assert.deepEqual(splitRefusal(error), { code: error, crisis: null }, error)
+  }
 
   // The screen side. Source checks: the repo has no DOM test runner.
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
   const chat = read('./ChatPane.tsx')
-  assert.match(chat, /const \{ code, crisis \} = splitRefusal\(result\.error\)/)
+  // Split once, before anything compares the error with a code, so plan_required
+  // still opens the chooser when the block came with it.
+  const split = chat.indexOf('const { code, crisis } = splitRefusal(result.error)')
+  assert.ok(split > 0)
+  assert.ok(chat.indexOf('result.error = code', split) > split)
+  assert.ok(chat.indexOf("if (result.error === 'plan_required')") > split)
   // Set before a left chat returns early, so it is not lost with the chat.
   assert.ok(chat.indexOf('setRefusedCrisis(crisis)') < chat.indexOf("if (result.status !== 'ok') keep(true)"))
-  assert.match(chat, /role="alert"\s+className="chat-pane__send-error chat-pane__crisis-block"/)
-  assert.match(chat, /crisisBlockRef\.current\?\.scrollIntoView/)
-  assert.match(read('./ChatPane.css'), /\.chat-pane__crisis-block \{[^}]*white-space: pre-wrap;/)
+  // Cleared as a send starts, before a plan's re-send can bring it again.
+  const send = chat.slice(chat.indexOf('const handleSend = useCallback('))
+  assert.ok(send.indexOf('setRefusedCrisis(null)') < send.indexOf('.sendMessage('))
+  // Its own alert, outside the transcript (which the open chooser can shrink), and
+  // not tied to the chooser being closed.
+  assert.match(
+    chat,
+    /<\/div>\s*\)\}\s*(\{\/\*[\s\S]*?\*\/\}\s*)?\{!collapsed && refusedCrisis && \(\s*<p role="alert" className="chat-pane__send-error chat-pane__crisis-block"/,
+  )
+  assert.match(read('./ChatPane.css'), /\.chat-pane__crisis-block \{[^}]*flex: 0 0 auto;[^}]*white-space: pre-wrap;/)
 }
