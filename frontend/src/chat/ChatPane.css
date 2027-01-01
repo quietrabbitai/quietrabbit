@@ -180,6 +180,12 @@
   background: var(--surface);
 }
 
+/* items.id=1105: the crisis resources: every line, in the text colour. */
+.chat-pane__crisis-block {
+  white-space: pre-wrap;
+  color: var(--text);
+}
+
 /* items.id=501 slice 2: "Copy last response" -- an outlined secondary
  * button on its own row under the input, existing tokens only. Sits inside
  * the compact floor's bordered card too (the card has no top divider for

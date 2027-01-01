@@ -1494,6 +1494,89 @@ async fn without_its_writing_model_a_capable_computer_does_not_draft() {
     .await;
 }
 
+/// decisions.id=607: the refusal of a turn the detector fires on carries the
+/// crisis resources; any other turn is refused as before. Nothing is saved.
+#[tokio::test]
+async fn the_writing_model_refusal_keeps_the_crisis_resources() {
+    use crate::commands::execution::plan_preflight;
+    use crate::commands::messages::refusal_with_crisis_block;
+    use crate::conductor::concurrency::ConductorScheduler;
+    use crate::conductor::crisis;
+    use crate::conductor::plan_memory::PlanMemory;
+    use std::sync::Arc;
+    sandbox(async {
+        let p = pool().await;
+        put_computer(&p, 8589).await;
+        let chat = "chat-crisis-refusal";
+        for (turn, block) in [
+            (
+                "I have a plan to kill myself.",
+                Some(crisis::resource_block()),
+            ),
+            ("Please draft a note to my neighbour.", None),
+        ] {
+            let refused = plan_preflight(
+                Arc::new(ConductorScheduler::new()),
+                p.clone(),
+                PlanMemory::default(),
+                KEY.to_owned(),
+                USER.to_owned(),
+                PERSONA.to_owned(),
+                FOCUS.to_owned(),
+                chat.to_owned(),
+            )
+            .await
+            .map_err(|e| refusal_with_crisis_block(e, crisis::detect(turn)));
+            let expected = match block {
+                Some(block) => format!("writing_model_needed\n{block}"),
+                None => "writing_model_needed".to_owned(),
+            };
+            assert_eq!(refused, Err(expected), "{turn}");
+        }
+        let saved = crate::persistence::message_store::list_messages(USER, PERSONA, KEY, chat)
+            .await
+            .unwrap();
+        assert!(saved.is_empty());
+    })
+    .await;
+    // Only this refusal: the older plan refusal is unchanged.
+    assert_eq!(
+        refusal_with_crisis_block("plan_required".to_owned(), true),
+        "plan_required"
+    );
+    // send_message and submit_focus_run take no test harness (AppHandle): the
+    // detector runs before the refusal can happen, and each refusal is passed
+    // through the function above.
+    for (source, function, refusals) in [
+        (
+            include_str!("../commands/messages.rs"),
+            "pub async fn send_message(",
+            2,
+        ),
+        (
+            include_str!("../commands/execution.rs"),
+            "pub async fn submit_focus_run(",
+            1,
+        ),
+    ] {
+        let body = &source[source.find(function).expect(function)..];
+        let body = &body[..body.find("\n}\n").expect("end")];
+        let detect = body.find("crisis::detect(").expect("detect");
+        let first_start = ["execution::plan_preflight(", "load_and_authorize_run("]
+            .iter()
+            .filter_map(|c| body.find(c))
+            .min()
+            .expect("a start");
+        assert!(detect < first_start, "{function}");
+        assert_eq!(
+            body.matches("refusal_with_crisis_block(e, crisis_detected)")
+                .count(),
+            refusals,
+            "{function}"
+        );
+    }
+}
+
 /// With only the writing model, every mode and type plans on it with nothing to
 /// ask and nothing else offered.
 #[tokio::test]

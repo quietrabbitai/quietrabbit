@@ -417,7 +417,8 @@ pub async fn submit_focus_run(
         None, // items.id=883: no history, so external_input defaults to the typed text
         request,
     )
-    .await?
+    .await
+    .map_err(|e| crate::commands::messages::refusal_with_crisis_block(e, crisis_detected))?
     {
         LoadOutcome::Ready(run) => *run,
         // items.id=901: nothing was written and no run was parked.

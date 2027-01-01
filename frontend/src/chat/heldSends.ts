@@ -83,3 +83,12 @@ export function takeForSend(c: Composer, text: string): Composer {
 export function awayNotice(c: Composer): boolean {
   return c.placed !== null && c.placed.away && startsWithBlock(c.draft, c.placed.text)
 }
+
+/** items.id=1105 (decisions.id=607): a refusal of the writing model can carry the
+ *  crisis resources after its code and a newline (commands/messages.rs). The
+ *  words are the backend's and are shown as they come. */
+export function splitRefusal(error: string): { code: string; crisis: string | null } {
+  const at = error.indexOf('\n')
+  if (at < 0 || error.slice(0, at) !== 'writing_model_needed') return { code: error, crisis: null }
+  return { code: error.slice(0, at), crisis: error.slice(at + 1) }
+}
