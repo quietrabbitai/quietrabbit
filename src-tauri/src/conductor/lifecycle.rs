@@ -229,7 +229,7 @@ pub enum LifecycleError {
     /// items.id=1105 (decisions.id=1017): this computer's writing model is not
     /// downloaded or is turned off, so the Focus does not draft. Said before any
     /// model is called and before a plan is built.
-    #[error("writing_model_needed")]
+    #[error("{}", crate::conductor::writing_profile::NEEDED_CODE)]
     WritingModelNeeded,
     /// items.id=897 (decisions.id=948 point 5): a RESUMED run of a Focus that asks a
     /// launch question whose row has no chat. The run has no context_key (a row from before outputs_019, or a run
