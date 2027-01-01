@@ -21,10 +21,19 @@
 // as loading the model; their median is the model's load time.
 //
 // samples_json, version 1 (the column is at most 4096 characters; WINDOW
-// samples of five numbers each capped at MAX_FIGURE stay under 1,600):
-//   {"v":1,"s":[[eval_count, eval_us, prompt_eval_count, prompt_eval_us, load_us], ...]}
+// samples of five numbers each capped at MAX_FIGURE stay under 1,600, the pin
+// adds 71):
+//   {"v":1,"p":"<pin>","s":[[eval_count, eval_us, prompt_eval_count, prompt_eval_us, load_us], ...]}
 // A value that is not this (another version, damaged) reads as no samples, and
 // the next sample starts the window again.
+//
+// ONE SET OF WEIGHTS (task 229). "p" is the digest pin the model had when the
+// samples were taken (providers::pin_set; absent for a name with no pin). When
+// the model's pin is another now (an app update pins new weights under the
+// same tag, or a compiled pin now covers a name the user had added), its
+// samples read as none and the next sample starts the window again. Until the
+// account's pins are read after sign-in, an added model has no pin here, so its
+// speed reads as not measured for that moment.
 //
 // PRIVACY. Numbers and the model name only. A user's model name is never
 // written to a log (pin_set::log_name).
@@ -145,7 +154,40 @@ impl SpeedSample {
 #[derive(Serialize, Deserialize)]
 struct Stored {
     v: u32,
+    /// The digest pin of the weights the samples were taken on (task 229).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    p: Option<String>,
     s: Vec<SpeedSample>,
+}
+
+/// The pin `model` must have now (compiled, else the account's), as the
+/// samples store it.
+fn current_pin(model: &str) -> Option<String> {
+    pin_set::pin_for(model).map(|p| p.digest().to_owned())
+}
+
+/// The samples of a stored value taken under `pin`, oldest first. Samples of
+/// other weights, or of none known, read as none: they never speak for the
+/// model as it is now.
+pub fn decode_for(samples_json: &str, pin: Option<&str>) -> Vec<SpeedSample> {
+    match serde_json::from_str::<Stored>(samples_json) {
+        Ok(stored) if stored.v == VERSION && stored.p.as_deref() == pin => {
+            let skip = stored.s.len().saturating_sub(WINDOW);
+            stored.s.into_iter().skip(skip).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// [`encode`] with the pin the samples were taken under.
+pub fn encode_for(samples: &[SpeedSample], pin: Option<&str>) -> String {
+    let skip = samples.len().saturating_sub(WINDOW);
+    serde_json::to_string(&Stored {
+        v: VERSION,
+        p: pin.map(str::to_owned),
+        s: samples[skip..].to_vec(),
+    })
+    .expect("numbers always serialize")
 }
 
 /// The samples of a stored value, oldest first. Anything unreadable is none.
@@ -160,12 +202,7 @@ pub fn decode(samples_json: &str) -> Vec<SpeedSample> {
 }
 
 pub fn encode(samples: &[SpeedSample]) -> String {
-    let skip = samples.len().saturating_sub(WINDOW);
-    serde_json::to_string(&Stored {
-        v: VERSION,
-        s: samples[skip..].to_vec(),
-    })
-    .expect("numbers always serialize")
+    encode_for(samples, None)
 }
 
 /// `samples` with `sample` added as the newest, the oldest dropped past WINDOW.
@@ -281,11 +318,21 @@ pub(crate) async fn add_sample_conn(
     name: &LibraryModelName,
     sample: SpeedSample,
 ) -> Result<(), BoxError> {
+    // Task 229: a window holds one set of weights. Samples taken under
+    // another pin are dropped, so the window starts again.
+    let pin = current_pin(name.as_str());
     let stored = user_local_model_store::speed_get_conn(conn, name).await?;
-    let samples = stored.map(|s| decode(&s.samples_json)).unwrap_or_default();
+    let samples = stored
+        .map(|s| decode_for(&s.samples_json, pin.as_deref()))
+        .unwrap_or_default();
     let samples = push(samples, sample);
-    user_local_model_store::speed_put_conn(conn, name, &encode(&samples), chrono::Utc::now())
-        .await?;
+    user_local_model_store::speed_put_conn(
+        conn,
+        name,
+        &encode_for(&samples, pin.as_deref()),
+        chrono::Utc::now(),
+    )
+    .await?;
     Ok(())
 }
 
@@ -304,7 +351,10 @@ pub async fn read_all_conn(conn: &mut sqlx::SqliteConnection) -> Vec<(String, Sp
             }
         };
     rows.into_iter()
-        .filter_map(|(model, json)| summarize(&decode(&json)).map(|s| (model, s)))
+        .filter_map(|(model, json)| {
+            let pin = current_pin(&model);
+            summarize(&decode_for(&json, pin.as_deref())).map(|s| (model, s))
+        })
         .collect()
 }
 

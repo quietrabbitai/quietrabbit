@@ -231,3 +231,32 @@ fn no_log_line_prints_a_model_name_as_given() {
         }
     }
 }
+
+/// Task 229: samples speak only for the weights they were measured on. When a
+/// model's pin is not the one its samples were taken under (an app update pins
+/// new weights under the same tag, or a compiled pin now covers a name the user
+/// had added), it has no speed until its own window starts again.
+#[tokio::test]
+async fn samples_of_other_weights_never_speak_for_the_model() {
+    let mut conn = keys_conn().await;
+    let a = LibraryModelName::parse("gemma4:12b").unwrap();
+    let other = "ab".repeat(32);
+    for stored in [
+        format!(r#"{{"v":1,"p":"{other}","s":[[100,5000000,100,200000,3000]]}}"#),
+        // Taken under no pin at all.
+        r#"{"v":1,"s":[[100,5000000,100,200000,3000]]}"#.to_owned(),
+    ] {
+        user_local_model_store::speed_put_conn(&mut conn, &a, &stored, chrono::Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            read_all_conn(&mut conn).await.is_empty(),
+            "other weights gave a speed: {stored}"
+        );
+        add_sample_conn(&mut conn, &a, sample(10)).await.unwrap();
+        let all = read_all_conn(&mut conn).await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].1.samples, 1, "the window starts again");
+        assert!((all[0].1.reply_median - 10.0).abs() < 1e-3);
+    }
+}
