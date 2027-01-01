@@ -1,4 +1,4 @@
--- shared_062.sql
+-- shared_061.sql
 --
 -- items.id=1105: the writing model of Writing Assistant on a computer that can
 -- run it. focus_eligible 0: the model resolver never considers this row, so no
@@ -6,7 +6,8 @@
 -- (block_data/writing_profiles.json) puts a pass on it. No hardware_requirement,
 -- so the recommendation engine does not offer it as a general model.
 --
--- shared_061 belongs to a series that has not landed (items.id=1085).
+-- Written as shared_062 while shared_061 belonged to an unlanded series
+-- (items.id=1085); renumbered to 061 when the series were joined (handoff 29).
 --
 -- SCHEMA AUTHORING RULE (migrations.rs): no semicolons inside string literals
 -- and no comment text on a line that ends with a semicolon.
@@ -23,4 +24,4 @@ INSERT OR IGNORE INTO providers (
      NULL, 'preferred', 'gemma4:12b', 0, 0);
 
 INSERT OR IGNORE INTO schema_version (version, applied_at, description)
-VALUES (62, datetime('now'), 'items.id=1105: the Writing Assistant profile model row');
+VALUES (61, datetime('now'), 'items.id=1105: the Writing Assistant profile model row');

@@ -644,7 +644,7 @@ mod tests {
             assert_eq!(
                 ids,
                 vec![
-                    // items.id=1105 (shared_062.sql): the writing model.
+                    // items.id=1105 (shared_061.sql): the writing model.
                     "ollama:gemma4:12b",
                     "ollama:llama3.1:8b",
                     "ollama:llama3.2:3b",

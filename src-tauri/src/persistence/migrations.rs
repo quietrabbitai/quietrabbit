@@ -768,8 +768,8 @@ static SCHEMA_FILES: &[SchemaFile] = &[
     },
     SchemaFile {
         prefix: "shared",
-        version: 62,
-        sql: include_str!("../../schema/shared_062.sql"),
+        version: 61,
+        sql: include_str!("../../schema/shared_061.sql"),
     },
     SchemaFile {
         prefix: "tier3_cookies",
@@ -3132,7 +3132,7 @@ mod tests {
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(version.0, 62);
+        assert_eq!(version.0, 61);
     }
 
     /// items.id=708 / items.id=703 / items.id=724: shared_026.sql and
@@ -3729,7 +3729,7 @@ mod tests {
 
         assert_eq!(
             applied, 59,
-            "shared v2 through v62 should count as newly applied from a stale v1 database"
+            "shared v2 through v61 should count as newly applied from a stale v1 database"
         );
 
         // items.id=427: shared_013.sql drops tier3_providers (generalized
@@ -5144,7 +5144,7 @@ mod tests {
                 .await
                 .unwrap();
         let versions: Vec<i64> = versions.into_iter().map(|v| v.0).collect();
-        assert_eq!(versions, (1..=58).chain([60, 62]).collect::<Vec<i64>>());
+        assert_eq!(versions, (1..=58).chain([60, 61]).collect::<Vec<i64>>());
         let description: String =
             sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 8")
                 .fetch_one(&mut conn)

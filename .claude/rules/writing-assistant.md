@@ -250,7 +250,7 @@ one-document raise are built, audited and read, but can send nothing out until 9
   pin is ignored (executor::select_under_plan).
 - block_data/document_types_card8.json is the TESTED file, byte for byte (a test pins its sha256).
   Changing a character needs a new test round. document_types.json keeps today's wording.
-- The provider row (shared_062) has focus_eligible 0, so the resolver never considers the model.
+- The provider row (shared_061) has focus_eligible 0, so the resolver never considers the model.
 - Profile drafts only: British spelling by a closed word list (conductor/british.rs), and the draft
   check also asks about a day word the user never gave (not in stories) and an unasked promise
   (letters and notes) (fact_check::unspoken). Flags, never silent edits.
