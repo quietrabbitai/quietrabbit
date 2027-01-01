@@ -153,7 +153,8 @@ pub enum Outcome {
 
 /// The model the engine may run for a chat whose LOCAL model is `local_chat_model`
 /// (for a hosted or cloud chat, the Persona's local chat model, never the
-/// provider's): a model on TESTED_MODELS that is not an Ollama cloud tag.
+/// provider's): a model on TESTED_MODELS that is not an Ollama cloud tag and not the
+/// writing model of a writing profile (items.id=1105).
 pub fn facts_model(local_chat_model: Option<&str>) -> Option<&'static str> {
     pick(TESTED_MODELS, local_chat_model)
 }
@@ -161,6 +162,14 @@ pub fn facts_model(local_chat_model: Option<&str>) -> Option<&'static str> {
 fn pick(tested: &[&'static str], local_chat_model: Option<&str>) -> Option<&'static str> {
     let model = local_chat_model?;
     if crate::providers::ollama_client::is_cloud_model_tag(model) {
+        return None;
+    }
+    // items.id=1105's writing model serves the Writing Assistant's drafts only: never a
+    // fact request, even in a chat that runs it (task 228).
+    if crate::conductor::writing_profile::profiles()
+        .iter()
+        .any(|p| p.model_tag == model)
+    {
         return None;
     }
     tested.iter().find(|m| **m == model).copied()

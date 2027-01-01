@@ -163,6 +163,23 @@ async fn only_a_tested_local_model_runs() {
     assert_eq!(pick(&tested, Some("qwen2.5:7b")), None);
 }
 
+/// items.id=263 (task 228): the writing model of items.id=1105 (writing_profiles.json)
+/// is never the engine's, even if a chat runs it and a later list names it: it serves
+/// the Writing Assistant's drafts only, and a fact request must not load or hold it.
+#[test]
+fn the_writing_model_is_never_picked() {
+    let profiles = crate::conductor::writing_profile::profiles();
+    assert!(!profiles.is_empty(), "the bundled profiles are read");
+    for p in profiles {
+        let tag: &'static str = Box::leak(p.model_tag.clone().into_boxed_str());
+        assert_eq!(pick(&[tag, "llama3.1:8b"], Some(tag)), None, "{tag}");
+    }
+    assert_eq!(
+        pick(&["gemma4:12b", "llama3.1:8b"], Some("llama3.1:8b")),
+        Some("llama3.1:8b")
+    );
+}
+
 /// No hosted provider is reachable from the engine: its code names no provider
 /// route and no other client than the bundled Ollama's.
 #[test]
