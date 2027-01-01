@@ -13,10 +13,11 @@
 // repeats the call with the answer, holding what was typed only while the
 // prompt is up (dropped on cancel, on error and on completion).
 //
-// Both passwords are cleared as soon as the form is submitted; so is the typed
-// phrase, except when only the new password was wrong (items.id=696,
-// restoreSubmit.ts): that is caught before anything is sent, and the words stay
-// so that they need not be typed again. None of them is ever stored, logged or
+// Both passwords are cleared as soon as the form is submitted. The typed phrase
+// stays while it can still be used (items.id=696, Jason's ruling 2027-01-01,
+// restoreSubmit.ts): after a mistake the form catches, and after the backend
+// answers that the words do not open the account; it is cleared on success, on
+// Back and after any other answer. None of them is ever stored, logged or
 // copied.
 
 import './RestoreAccessForm.css'
@@ -27,7 +28,7 @@ import { NewPasswordHint } from './NewPasswordHint'
 import { PasswordField } from './PasswordField'
 import { RecoveryWordsField } from './RecoveryWordsField'
 import { joinWords, PHRASE_WORD_COUNT, splitWords } from './recoveryWords'
-import { keepsWords, restoreSubmit } from './restoreSubmit'
+import { keepsWordsAfterAnswer, restoreSubmit } from './restoreSubmit'
 import { RotationErrorText } from './RotationErrorText'
 import { beginRotationTask } from './rotationTask'
 import { useWritersFlow } from './useWritersFlow'
@@ -52,6 +53,7 @@ export function RestoreAccessForm({ initialDisplayName, onBack }: RestoreAccessF
 
   const flow = useWritersFlow(({ result }) => {
     setSubmitting(false)
+    if (!keepsWordsAfterAnswer(result)) setPhrase('')
     if (result === null) return // cancelled: nothing was changed
     if (result.status !== 'ok') {
       setError(result.error)
@@ -67,11 +69,10 @@ export function RestoreAccessForm({ initialDisplayName, onBack }: RestoreAccessF
     const submittedPhrase = phrase
     const submittedNext = next
     const outcome = restoreSubmit(submittedPhrase, next, confirm)
-    // The passwords are cleared on every submit; the words too, unless only the
-    // new password was wrong (caught here, before anything is sent).
+    // The passwords are cleared on every submit; the words stay until the
+    // backend's answer decides (restoreSubmit.ts).
     setNext('')
     setConfirm('')
-    if (!keepsWords(outcome)) setPhrase('')
     setError(null)
     setMismatch(false)
     if (outcome.kind === 'phrase_invalid') {

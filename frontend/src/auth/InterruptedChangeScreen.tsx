@@ -23,6 +23,7 @@ import { PasswordField } from './PasswordField'
 import { RecoveryWordsField } from './RecoveryWordsField'
 import { joinWords, looksLikePhrase, splitWords, PHRASE_WORD_COUNT } from './recoveryWords'
 import { RotationErrorText } from './RotationErrorText'
+import { keepsWordsAfterAnswer } from './restoreSubmit'
 import { beginRotationTask } from './rotationTask'
 
 type CancelMethod = 'password' | 'phrase'
@@ -57,9 +58,12 @@ export function InterruptedChangeScreen({
     event.preventDefault()
     const submittedPassword = password
     const submittedPhrase = phrase
-    // Cleared on every submit.
+    // The password is cleared on every submit. The words stay while they can
+    // still be used (items.id=696, Jason's ruling 2027-01-01, restoreSubmit.ts):
+    // after the form finds them wrong, and after the backend answers that they
+    // do not open the account; cleared on success, on Back and after any other
+    // answer.
     setPassword('')
-    setPhrase('')
     setError(null)
     if (method === 'phrase' && !looksLikePhrase(submittedPhrase)) {
       setError({ code: 'phrase_invalid' })
@@ -80,6 +84,7 @@ export function InterruptedChangeScreen({
       release()
       setSubmitting(false)
     }
+    if (!keepsWordsAfterAnswer(result)) setPhrase('')
     if (result.status === 'ok') {
       setCancelled(true)
       return
@@ -160,6 +165,7 @@ export function InterruptedChangeScreen({
               type="button"
               onClick={() => {
                 setMethod(null)
+                setPhrase('')
                 setError(null)
               }}
               disabled={submitting}
