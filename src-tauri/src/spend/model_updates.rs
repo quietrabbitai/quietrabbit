@@ -148,6 +148,10 @@ fn live(m: &ProviderModel) -> bool {
 
 /// The newest live model that replaces `model`, following the chain. None
 /// when none does. A loop (refused by catalog apply) ends the walk.
+/// Jason's D3 (b) of 2027-01-01 (task 229): the walk goes through a retired
+/// model in the middle of the chain to the newest live one, since the vendor's
+/// statement still names the line of succession; a retired model is never the
+/// answer itself.
 pub fn successor<'a>(
     models: &'a [ProviderModel],
     replaces: &BTreeMap<String, String>,
@@ -156,13 +160,21 @@ pub fn successor<'a>(
     let mut at = model.to_owned();
     let mut found = None;
     for _ in 0..=models.len() {
-        let next = models.iter().find(|m| {
-            live(m) && replaces.get(&m.model_id).map(String::as_str) == Some(at.as_str())
-        });
+        // At most one live successor per model (catalog apply); prefer it, else
+        // walk on through a retired one.
+        let replacing =
+            |m: &&ProviderModel| replaces.get(&m.model_id).map(String::as_str) == Some(at.as_str());
+        let next = models
+            .iter()
+            .filter(replacing)
+            .find(|m| live(m))
+            .or_else(|| models.iter().find(replacing));
         match next {
             Some(n) if n.model_id != model => {
                 at = n.model_id.clone();
-                found = Some(n);
+                if live(n) {
+                    found = Some(n);
+                }
             }
             _ => break,
         }

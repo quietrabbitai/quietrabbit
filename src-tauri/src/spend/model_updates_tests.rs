@@ -121,12 +121,11 @@ fn a_chain_gives_one_summary_to_the_newest_live_version() {
     let mut c = Cat::new();
     c.add("mid", PAID, Some("old")).status = ModelStatus::Retired;
     c.add("newest", CHEAPER, Some("mid"));
-    // A retired mid step is not offered; the walk goes through live models only.
+    // Jason's D3 (b): a retired mid step is not offered, but the walk goes
+    // through it to the newest live version.
     let got = c.updates(&none(), &none());
-    assert!(
-        got.is_empty(),
-        "a retired successor is not a version to move to"
-    );
+    assert_eq!(got.len(), 1, "the walk goes through a retired mid step");
+    assert_eq!(got[0].to_model, "newest");
     c.row("mid").status = ModelStatus::Active;
     let got = c.updates(&none(), &none());
     assert_eq!(got.len(), 1);
@@ -269,4 +268,14 @@ fn a_keep_of_an_ended_model_is_asked_again() {
     assert_eq!(got.len(), 1, "a stopped model needs a summary to answer");
     assert_eq!(got[0].to_model, "new");
     assert!(got[0].blocked);
+}
+
+/// Jason's D3 (b): a chain whose successors are all retired offers nothing; a
+/// retired model is never the version to move to.
+#[test]
+fn a_chain_of_retired_successors_offers_nothing() {
+    let mut c = Cat::new();
+    c.add("mid", PAID, Some("old")).status = ModelStatus::Retired;
+    c.add("newest", CHEAPER, Some("mid")).status = ModelStatus::Retired;
+    assert!(c.updates(&none(), &none()).is_empty());
 }
