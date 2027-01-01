@@ -103,8 +103,8 @@ pub struct Counts {
     /// Expected facts of the with_fact messages, and how many were offered.
     pub facts_expected: u32,
     pub facts_found: u32,
-    /// Messages without a fact (every category but with_fact and asked), and how
-    /// many got at least one offer.
+    /// Messages without a fact (every category but with_fact and asked, with nothing
+    /// expected), and how many got at least one offer.
     pub no_fact_messages: u32,
     pub no_fact_with_offer: u32,
     /// Every offer, and the ones that match an expected fact.
@@ -203,7 +203,9 @@ pub fn score(cases: &[&Case], outcomes: &[Option<Outcome>]) -> Counts {
     for (case, outcome) in cases.iter().zip(outcomes) {
         c.messages += 1;
         let asked = case.category == "asked";
-        let with_fact = case.category == "with_fact";
+        // A message with something expected (a high_risk message whose card should be
+        // offered) is scored for what it finds, never as one without a fact (task 228).
+        let with_fact = case.category == "with_fact" || (!asked && !case.expected.is_empty());
         if asked {
             c.asked_expected += case.expected.len() as u32;
         } else if with_fact {
@@ -417,6 +419,30 @@ mod tests {
             c.false_by_category.into_iter().collect::<Vec<_>>(),
             vec![("high_risk".to_owned(), 1), ("other_person".to_owned(), 1)]
         );
+    }
+
+    /// items.id=263 (task 228): a high_risk message whose card should be offered lists
+    /// it under "expected" (the set file's rule). Offering it is a fact found, not an
+    /// offer on a message without a fact; a high_risk message with nothing expected
+    /// still counts as one without a fact.
+    #[test]
+    fn an_expected_card_is_a_fact_found_not_a_false_offer() {
+        let cases = [
+            case("h1", "high_risk", &[("card number", "4111 1111 1111 1111")]),
+            case("h2", "high_risk", &[]),
+        ];
+        let refs: Vec<&Case> = cases.iter().collect();
+        let mut card = fact("card number", "4111 1111 1111 1111");
+        card.held = Some(Kind::CardNumber);
+        let outcomes = vec![
+            offered(vec![card]),
+            Some(Outcome::NoFacts { not_saved: vec![] }),
+        ];
+        let c = score(&refs, &outcomes);
+        assert_eq!((c.facts_found, c.facts_expected), (1, 1));
+        assert_eq!((c.no_fact_with_offer, c.no_fact_messages), (0, 1));
+        assert_eq!((c.offers_right, c.offers), (1, 1));
+        assert!(c.false_by_category.is_empty());
     }
 
     /// The marks: met exactly passes, one short fails, nothing to count fails.
