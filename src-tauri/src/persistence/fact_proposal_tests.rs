@@ -304,3 +304,35 @@ fn a_form_and_a_comparison_are_never_printed() {
     };
     assert!(!format!("{c:?}").contains(PASSPORT));
 }
+
+/// items.id=263 (task 228): saving a found fact writes neither its label nor its value
+/// to the log, the short medical value included (personal_store's short-field warning).
+#[tokio::test]
+async fn a_saved_facts_label_and_value_never_reach_the_log() {
+    let _env = DataRoot::new().await;
+    let _ = log::set_logger(&crate::test_support::CaptureLogger);
+    log::set_max_level(log::LevelFilter::Trace);
+    let label = "zebrafin condition";
+    let value = "Q7x";
+    let found = FactForm {
+        label: label.to_owned(),
+        value: value.to_owned(),
+        sensitivity: Some("medical".to_owned()),
+    };
+    let saved = save(USER, PERSONA, KEY, &found, Origin::Found, Yes::default())
+        .await
+        .unwrap();
+    assert!(matches!(saved, Saved::Saved { .. }), "{saved:?}");
+    let logs = crate::test_support::CAPTURED_LOGS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert!(
+        logs.iter().any(|l| l.contains("short-field write")),
+        "the short-field warning ran"
+    );
+    for line in &logs {
+        assert!(!line.contains("zebrafin"), "the label was logged: {line}");
+        assert!(!line.contains(value), "the value was logged: {line}");
+    }
+}
