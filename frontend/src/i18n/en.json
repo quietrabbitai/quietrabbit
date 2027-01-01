@@ -4,6 +4,11 @@
     "body": "What you had saved is still there. Text you had typed and not sent may be lost.",
     "reload": "Reload"
   },
+  "panelError": {
+    "title": "This part of the screen failed to draw.",
+    "body": "The rest of the screen still works. Text typed here and not sent may be lost.",
+    "retry": "Try again"
+  },
   "auth": {
     "createAccount": {
       "heading": "Create your account",
