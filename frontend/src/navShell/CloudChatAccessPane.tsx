@@ -59,6 +59,7 @@ import {
 import { watchDevicePixelRatio } from '../cloudChatAccess/paneScaleWatch'
 import { PaneHitLayer } from '../cloudChatAccess/PaneHitLayer'
 import { PopupHitLayer } from '../cloudChatAccess/PopupHitLayer'
+import { onInputLost } from '../cloudChatAccess/inputQueue'
 import { CloudChatSelector } from '../cloudChatAccess/CloudChatSelector'
 import {
   fetchActiveProviders,
@@ -165,6 +166,10 @@ export function CloudChatAccessPane({
   onPendingChatSelectionConsumed,
 }: CloudChatAccessPaneProps) {
   const { t } = useTranslation()
+  // items.id=696: a key, a text or a click that could not be forwarded to a
+  // Cloud Chat page is told, once, until the person dismisses it.
+  const [inputLost, setInputLost] = useState(false)
+  useEffect(() => onInputLost(() => setInputLost(true)), [])
   const [providers, setProviders] = useState<Provider[]>([])
   const [providerError, setProviderError] = useState<string | null>(null)
   // items.id=384 slice 7 (decisions.id=739): the chat shown. Set by a Persona
@@ -1118,6 +1123,14 @@ export function CloudChatAccessPane({
       {openError && (
         <p role="alert">
           {t('navShell.cloudChatAccessPane.openError', { message: sharedErrorText(t, openError) })}
+        </p>
+      )}
+      {inputLost && (
+        <p role="alert">
+          {t('navShell.cloudChatAccessPane.inputLost')}{' '}
+          <button type="button" onClick={() => setInputLost(false)}>
+            {t('navShell.cloudChatAccessPane.inputLostDismiss')}
+          </button>
         </p>
       )}
     </div>

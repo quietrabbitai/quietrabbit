@@ -225,7 +225,7 @@ export function PopupHitLayer({ popups, labels }: PopupHitLayerProps) {
               detail,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            ))
+            ), 'typed')
           }}
           onPointerUp={(e) => {
             const button = domButton(e.nativeEvent.button)
@@ -241,7 +241,7 @@ export function PopupHitLayer({ popups, labels }: PopupHitLayerProps) {
               e.nativeEvent.detail || 1,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            ))
+            ), 'typed')
           }}
           onPointerCancel={(e) => {
             flushPendingMove(providerId)
@@ -257,7 +257,7 @@ export function PopupHitLayer({ popups, labels }: PopupHitLayerProps) {
               down.detail,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            ))
+            ), 'typed')
           }}
           onPointerMove={(e) => {
             scheduleMove(

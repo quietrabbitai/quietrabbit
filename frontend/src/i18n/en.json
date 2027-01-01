@@ -1032,6 +1032,8 @@
       "loadingProviders": "Loading providers…",
       "providerError": "Could not load providers: {{message}}",
       "openError": "Could not open pane(s): {{message}}",
+      "inputLost": "Something you typed or clicked did not reach the Cloud Chat page. Check the page before you go on.",
+      "inputLostDismiss": "Dismiss",
       "contentEmptyPrompt": "Select a provider to start a Cloud Chat.",
       "contentCloseButton": "Close this session",
       "popupCloseButton": "Close popup",
