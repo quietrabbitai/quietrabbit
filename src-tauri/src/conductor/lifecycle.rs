@@ -3989,7 +3989,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// which writes `cancelled` to focus_runs and purges the snapshots. A
     /// streamed reply's partial text was already kept by the executor.
     fn stopped_result(&self) -> RunResult {
-        self.emit_status("cancelled", None);
+        self.emit_ended("cancelled");
         RunResult {
             focus_run_id: self.focus_run_id.clone().unwrap_or_default(),
             status: "cancelled".to_owned(),
@@ -5499,7 +5499,17 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             self.purge_snapshots().await;
             self.write_focus_run_record_logged("failed").await;
         }
-        self.emit_status("failed", None);
+        self.emit_ended("failed");
+    }
+
+    /// The status of a run that ends without an answer. items.id=1105
+    /// (decisions.id=607, addendum 2): it carries the crisis resources of a
+    /// flagged run, for a screen with no chat row to read them from.
+    fn emit_ended(&self, status: &str) {
+        let block = self
+            .crisis_floor_triggered
+            .then(crate::conductor::crisis::resource_block);
+        self.emit_status_with_content(status, None, None, block.as_deref());
     }
 
     // =========================================================================

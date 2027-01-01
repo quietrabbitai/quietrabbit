@@ -62,3 +62,20 @@ Tauri event listeners must be explicitly detached on SPA view unmount.
   submit_focus_run and send_api_chat_message have no frontend caller yet: one must split too.
 - NOT covered: answer_typed_draft_check (commands/draft_check.rs), which ChatPane calls with the
   typed message before send_message while a draft check is open.
+
+### Crisis lines on a reply that ends without an answer (decisions.id=607 addendum 2)
+- ONE RULE, in finalize_chat_reply, just before the row is written (so every ending and every arm
+  above it passes): if the text about to stand in the row lacks crisis::resource_block() and the
+  message the reply ANSWERS fires the detector, the block is added, once
+  (crisis_refusal::reply_with_crisis_block). The message is message_store::answered_message, the
+  last user turn saved before the reply row, never the chat's newest: a crash, a resume and the
+  sweep carry no detection of their own. is_error, reply_status and History are as for that ending.
+- A row that is only a park or spend code gets the block IN ITS PLACE: the screen knows such a row
+  by its whole text and hides it.
+- The block in a non-error row is history like any reply text (build_conversation_prompt), as with
+  the flagged replies saved before this. A failure sentence with the block is an error row and is not.
+- A Focus run has no chat row: fail_run and stopped_result send the block on run-status-update
+  (lifecycle emit_ended), only for a run started with the flag (not a resumed one).
+- NOT covered, as no finalize runs: the app closing during a run, and a panic that gets no writer
+  lease or cannot write the failed status.
+

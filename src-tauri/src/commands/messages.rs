@@ -372,7 +372,7 @@ fn failure_message_from_result(
 /// previously left the placeholder empty with only a log line -- this is
 /// deliberately generic rather than echoing the raw LifecycleError string,
 /// which is a developer-facing message, not a user-facing one.
-const GENERIC_FAILURE_MESSAGE: &str =
+pub(crate) const GENERIC_FAILURE_MESSAGE: &str =
     "Quiet Rabbit ran into an unexpected problem and couldn't finish that reply. Please try again.";
 
 // ---------------------------------------------------------------------------
@@ -544,9 +544,29 @@ pub(crate) async fn finalize_chat_reply(
         }
     };
 
-    if let Some(c) = &content {
-        if !update_message_content_logged(user_id, persona_id, key_hex, &msg.id, c, !is_real_reply)
-            .await
+    // items.id=1105 (decisions.id=607, addendum 2): every ending passes here,
+    // also a crash's, a resumed run's and the sweep's, which carry no detection.
+    // So it is worked out again from the message this reply answers. Nothing of
+    // it is logged or stored beyond the block in the row.
+    let left = content.as_deref().unwrap_or(&msg.content);
+    let with_block = match message_store::answered_message(user_id, persona_id, key_hex, &msg.id)
+        .await
+    {
+        Ok(answered) => answered.and_then(|a| crisis_refusal::reply_with_crisis_block(left, &a)),
+        Err(e) => {
+            log::warn!("finalize_chat_reply: could not read what run {run_id} answered: {e}");
+            None
+        }
+    };
+    // A row that only gains the block keeps its is_error.
+    let is_error = if content.is_some() {
+        !is_real_reply
+    } else {
+        msg.is_error
+    };
+
+    if let Some(c) = with_block.as_ref().or(content.as_ref()) {
+        if !update_message_content_logged(user_id, persona_id, key_hex, &msg.id, c, is_error).await
         {
             crate::write_failure::report(
                 app_handle,

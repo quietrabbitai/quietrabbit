@@ -43,6 +43,28 @@ pub(crate) fn refusal_with_crisis_block(error: String, crisis_detected: bool) ->
     }
 }
 
+/// What a finished reply's row must hold in place of `left`, the text about to
+/// stand there, when `answered` is the message it answers (decisions.id=607,
+/// addendum 2). None: leave it as it is.
+///
+/// The block is added after what is there, once. One exception: a row that is
+/// only a park or spend code is the screen's marker and not a sentence (it is
+/// recognised by its whole text, and hidden), so the block takes its place.
+pub(crate) fn reply_with_crisis_block(left: &str, answered: &str) -> Option<String> {
+    let block = crate::conductor::crisis::resource_block();
+    if left.contains(&block) || !crate::conductor::crisis::detect(answered) {
+        return None;
+    }
+    let is_code = crate::spend::codes::Code::ALL
+        .iter()
+        .any(|code| code.as_str() == left);
+    Some(if left.is_empty() || is_code {
+        block
+    } else {
+        format!("{left}\n\n{block}")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
