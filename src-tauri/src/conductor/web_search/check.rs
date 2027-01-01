@@ -414,11 +414,6 @@ pub(crate) mod tests {
             // A saved value with the character inside it matches too.
             let saved = [format!("ze{c}ta-9")];
             let got = check(&query, &saved, &Fake(Ok(vec![]))).await.unwrap();
-            if ['\u{200c}', '\u{200d}'].contains(&c) {
-                // A joiner between two letters is kept in the value, and a value
-                // is matched as written (task 162 point (2)).
-                continue;
-            }
             assert_eq!(
                 got,
                 Checked::Sensitive {

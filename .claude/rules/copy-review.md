@@ -33,9 +33,10 @@ paths:
   personal_store::list_fact_marks (this Persona only; device, earlier and removed facts included).
   Per (entity, field, value) the active row is judged, else the newest; on a tie held wins. Category
   qr_held_fact, shown "Kept on this computer"; like a high-risk detail it has no fact_key and is
-  never remembered, and an earlier keep-private still counts. Matching is NFC and case only: an
-  invisible character, another space or dash, full-width letters, part of a value and values under 4
-  characters are missed; a value inside a longer word is asked about too. API Chat: items.id=744.
+  never remembered, and an earlier keep-private still counts. Matching is NFC and case, and an
+  invisible character on either side is read as nothing (carry_scan::occurrences, items.id=1087 P2):
+  another space or dash, full-width letters, part of a value and values under 4 visible characters are
+  missed; a value inside a longer word is asked about too. API Chat: items.id=744.
 - `slow`: the clipboard takes a write only within about 4.9 s of a click. 'fail' (chat) gives up at
   4 s; 'offer' (Library) lets the check finish and asks for one "Copy now" click. copyReviewFlow.ts
   holds the state machine and its node test; it has no React in it.

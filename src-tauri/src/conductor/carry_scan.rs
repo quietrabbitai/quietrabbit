@@ -79,6 +79,7 @@ use crate::conductor::privacy::gate2::scan_matches;
 use crate::conductor::privacy::gate3::{
     joined_key, SourceMember, SourceSpan, CARRIED_FIELD_CATEGORY, DEVICE_FIELD_CATEGORY,
 };
+use crate::conductor::privacy::invisible::is_invisible;
 use crate::conductor::privacy::privacy_filter::PfEntityDecoded;
 use crate::conductor::privacy::types::{AbstractionPolicy, PersonalTrack as GateTrack};
 
@@ -321,12 +322,18 @@ pub fn classify_devices(prompt: &str, seed: &DeviceSeed) -> CarryHits {
 /// found in a prompt that holds the other; the ranges are byte ranges of the ORIGINAL
 /// `hay` (canonical_text::nfc_with_sources). Where that mapping cannot be built, the
 /// original text is compared as before.
+///
+/// items.id=1087 P2: an invisible character (privacy::invisible, a joiner included)
+/// on either side is read as nothing; a range covers those inside it.
 pub fn occurrences(hay: &str, needle: &str) -> Vec<(usize, usize)> {
-    let n: Vec<char> = canonical_text::nfc(needle).chars().collect();
+    let n: Vec<char> = canonical_text::nfc(needle)
+        .chars()
+        .filter(|&c| !is_invisible(c))
+        .collect();
     if n.len() < MIN_VALUE_CHARS {
         return Vec::new();
     }
-    let idx: Vec<(char, usize, usize)> = match canonical_text::nfc_with_sources(hay) {
+    let mut idx: Vec<(char, usize, usize)> = match canonical_text::nfc_with_sources(hay) {
         Some(mapped) => mapped,
         None => {
             let raw: Vec<(usize, char)> = hay.char_indices().collect();
@@ -336,6 +343,7 @@ pub fn occurrences(hay: &str, needle: &str) -> Vec<(usize, usize)> {
                 .collect()
         }
     };
+    idx.retain(|&(c, _, _)| !is_invisible(c));
     let eq = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
     let mut out = Vec::new();
     let mut i = 0;
@@ -669,6 +677,22 @@ mod tests {
         }
         assert_eq!(occurrences("Leedsleeds", "Leeds"), [(0, 5), (5, 10)]);
         assert!(occurrences("Leed", "Leeds").is_empty());
+    }
+
+    /// items.id=1087 P2: a value hidden among invisible characters is found, and a
+    /// range covers those inside it.
+    #[test]
+    fn an_invisible_character_on_either_side_is_read_as_nothing() {
+        for c in crate::conductor::privacy::invisible::SAMPLES {
+            let hay = format!("code Rm4{c}vexed{c}9 ok");
+            let o = occurrences(&hay, "rm4vexed9");
+            assert_eq!(o.len(), 1, "{hay:?}");
+            assert_eq!(&hay[o[0].0..o[0].1], format!("Rm4{c}vexed{c}9"));
+            let needle = format!("Rm4{c}vexed9");
+            assert_eq!(occurrences("code Rm4vexed9 ok", &needle), [(5, 14)]);
+            // Fewer than four characters that show are no value.
+            assert!(occurrences("abc", &format!("a{c}b{c}c{c}")).is_empty());
+        }
     }
 
     /// A value inside another is covered by one span, so the spans always apply.
