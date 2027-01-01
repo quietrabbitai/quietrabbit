@@ -1705,3 +1705,47 @@ async fn a_chat_that_chose_a_custom_type_runs_as_its_base_with_its_settings() {
     })
     .await;
 }
+
+/// items.id=1064 P3, Jason's D2 (b): with the writing profile every model step runs
+/// on one model, so each keeps it loaded for the next one and the run's last model
+/// step keeps nothing; a step with no model keeps nothing; a next step of another
+/// model keeps nothing.
+#[tokio::test]
+async fn only_a_step_followed_by_a_step_of_its_model_keeps_it_loaded() {
+    use crate::conductor::lifecycle::next_model_step_is_the_same;
+    sandbox(async {
+        let p = pool().await;
+        put_computer(&p, 8589).await;
+        set_model(&p, "installed", true).await;
+        let def = wa_with_profile(&p, "high", "cover_letter").await;
+        let model_steps: Vec<usize> = def
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.requirement.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        assert!(model_steps.len() >= 2, "{model_steps:?}");
+        let last = *model_steps.last().unwrap();
+        for &i in &model_steps {
+            assert_eq!(
+                next_model_step_is_the_same(&def.steps, i),
+                i != last,
+                "step {i} of {model_steps:?}"
+            );
+        }
+        for (i, s) in def.steps.iter().enumerate() {
+            if s.requirement.is_none() {
+                assert!(!next_model_step_is_the_same(&def.steps, i), "step {i}");
+            }
+        }
+        let mut steps = def.steps.clone();
+        steps[model_steps[1]]
+            .requirement
+            .as_mut()
+            .unwrap()
+            .local_model = Some("llama3.1:8b".to_owned());
+        assert!(!next_model_step_is_the_same(&steps, model_steps[0]));
+    })
+    .await;
+}

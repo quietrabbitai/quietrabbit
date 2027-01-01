@@ -386,6 +386,34 @@ fn external_access_from_routing_tier_yaml(raw: &RoutingTierYaml) -> Result<Exter
     raw.to_access()
 }
 
+/// items.id=1064 P3, Jason's D2 (b) of 2027-01-01: whether the local call of step
+/// `index` should keep its model loaded for the run's next model step. True only
+/// when that next step asks for the same model: the same local model set by the
+/// pass (items.id=1105), or, when neither step has one, the same requirement (need,
+/// range and class), which the resolver answers with the same model. A run's last
+/// model step, or one followed by a step of another model, keeps nothing loaded.
+pub(crate) fn next_model_step_is_the_same(steps: &[ActionDefinition], index: usize) -> bool {
+    let Some(this) = steps.get(index).and_then(|s| s.requirement.as_ref()) else {
+        return false;
+    };
+    let Some(next) = steps
+        .iter()
+        .skip(index + 1)
+        .find_map(|s| s.requirement.as_ref())
+    else {
+        return false;
+    };
+    match (&this.local_model, &next.local_model) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => {
+            this.need == next.need
+                && this.range == next.range
+                && this.class_preference == next.class_preference
+        }
+        _ => false,
+    }
+}
+
 /// Whether a plain local chat reply may be shown as it is written
 /// (items.id=1080): one plain generate step that stays on the device, whose text
 /// nothing rewrites, holds back or adds to before it is the reply. Decided by
@@ -4601,6 +4629,10 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }),
             stop: self.lease.as_ref().map(|l| l.stop_token().clone()),
             paid_stop: self.lease.as_ref().map(|l| l.paid_stop_token().clone()),
+            keep_model_loaded: self
+                .focus_def
+                .as_ref()
+                .is_some_and(|d| next_model_step_is_the_same(&d.steps, step_index)),
             bound: self.chat_binding.clone(),
             store_tokens: self.store_tokens.clone(),
             plan: self.plan.clone(),
