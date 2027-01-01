@@ -24,6 +24,11 @@
 //     This holds for keep too, so a stale keep cannot hide a newer version.
 //   - Update and accept carry an agreement over: with no live consent at the
 //     provider they are refused (the first agreement is the consent screen's).
+//   - Update and accept agree to a MODEL's terms only. When the provider's own
+//     terms are worse or other than the newest agreement's (consent_terms rules
+//     3 and 4), they are refused with spend_block.reconsent_required and
+//     nothing is written: the consent row holds the provider's terms, and this
+//     summary never shows them (task 229).
 //   - Worse privacy needs its own tick (privacy_ticked), else
 //     privacy_tick_required and nothing is written (Jason, 2026-12-24).
 //   - Limits are never raised and spending limits, unattended budgets, price
@@ -51,7 +56,7 @@ use crate::commands::provider_spend::{internal, load_catalog, session, Catalog};
 use crate::persistence::model_update_store as updates_store;
 use crate::persistence::provider_spend_store::{self as store, LimitMetric, LimitPeriod};
 use crate::spend::codes::Code;
-use crate::spend::consent_terms::ModelTerms;
+use crate::spend::consent_terms::{provider_worse, Agreement, ConsentDocument, ModelTerms};
 use crate::spend::model_updates::{updates_for, ModelUpdate, ProviderInputs, UpdateKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
@@ -245,6 +250,24 @@ async fn has_cost_cap(conn: &mut SqliteConnection, provider_id: &str) -> Result<
     }))
 }
 
+/// Whether `document`'s provider side is what the newest live agreement holds,
+/// as consent_terms rules 3 and 4 judge it (better counts as unchanged). An
+/// agreement that cannot be read is not unchanged.
+fn provider_terms_unchanged(agreed: &[Agreement], document: &ConsentDocument) -> bool {
+    let Some(latest) = agreed
+        .first()
+        .and_then(|a| ConsentDocument::read(a.document.as_deref(), &a.attributes_hash))
+    else {
+        return false;
+    };
+    // Compared as read back from text, as consent_covers does.
+    let Ok(now) = serde_json::from_str::<ConsentDocument>(&document.text()) else {
+        return false;
+    };
+    !provider_worse(&now.provider, &latest.provider)
+        && !(latest.has_live_models && !now.has_live_models)
+}
+
 /// respond_model_update's work on rows already read: the provider's catalog
 /// and its `replaces` links (shared.db), the account's open keys database.
 pub(crate) async fn respond_impl(
@@ -312,15 +335,23 @@ pub(crate) async fn respond_impl(
         if agreed.is_empty() {
             return Err(Code::BlockConsentRequired.as_str().to_owned());
         }
-        if update.privacy_worse && !req.privacy_ticked {
-            return Err("privacy_tick_required".to_owned());
-        }
         let to = cat
             .models
             .iter()
             .find(|m| m.model_id == update.to_model)
             .ok_or_else(|| "unknown_model".to_owned())?;
         let document = cat.rows().document(to);
+        // Task 229: the row written below holds the provider's terms too, and
+        // the gate reads them from the newest row. This summary shows only the
+        // model's terms, so it never agrees to provider terms other than the
+        // ones last agreed: that is the consent screen's (and the provider-wide
+        // summary's) to ask.
+        if !provider_terms_unchanged(&agreed, &document) {
+            return Err(Code::BlockReconsentRequired.as_str().to_owned());
+        }
+        if update.privacy_worse && !req.privacy_ticked {
+            return Err("privacy_tick_required".to_owned());
+        }
         let old_could_cost = match cat.models.iter().find(|m| m.model_id == update.from_model) {
             Some(old) => cat.rows().model_terms(old).can_cost(),
             None => true,

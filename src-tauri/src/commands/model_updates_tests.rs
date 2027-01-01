@@ -475,3 +475,77 @@ async fn update_never_stands_in_for_a_first_agreement() {
     })
     .await;
 }
+
+/// Task 229: an update or an accept carries the person's agreement over to a
+/// model's terms, which its summary shows. It never agrees to the provider's
+/// own terms (here: another jurisdiction), which no summary of this screen
+/// shows: the consent row it would write holds them, and from then on every
+/// model of the provider would be covered on terms the person never saw.
+#[tokio::test]
+async fn update_or_accept_never_agrees_to_worse_provider_terms() {
+    with_conn(|mut conn| async move {
+        let (mut cat, replaces) = catalog(DEARER);
+        using_old(&mut conn, &cat).await;
+        cat.provider.jurisdiction = Some("Elsewhere".to_owned());
+        let (before, _) = crate::spend::consent_check::judge(&mut conn, cat.rows(), &cat.models[0])
+            .await
+            .unwrap();
+        assert_eq!(
+            before,
+            crate::spend::consent_terms::Verdict::Ask(
+                crate::spend::consent_terms::AskReason::ProviderTerms
+            ),
+            "the gate stops the provider before any answer"
+        );
+        let pid = cat.provider.id.clone();
+        let count = consents(&mut conn).await;
+
+        // A new version, quoted with the hash the summary gives.
+        let listed = provider_updates(&mut conn, USER, &cat, &replaces)
+            .await
+            .unwrap();
+        let (_, hash) = listed
+            .iter()
+            .find(|(u, _)| u.kind == UpdateKind::NewVersion)
+            .expect("the newer version is still listed");
+        let got = respond_impl(
+            &mut conn,
+            USER,
+            &cat,
+            &replaces,
+            &req(&cat, "update", Some(hash.clone()), true),
+            at(),
+        )
+        .await;
+        assert_eq!(got.unwrap_err(), Code::BlockReconsentRequired.as_str());
+        assert_eq!(consents(&mut conn).await, count, "nothing written");
+        assert_eq!(selections(&mut conn, &pid).await, ["old", "old"]);
+
+        // An own change of the model in use, the same.
+        cat.pricing_texts[0].1 = Some(DEARER.to_owned());
+        let none = BTreeMap::new();
+        let own = provider_updates(&mut conn, USER, &cat, &none)
+            .await
+            .unwrap();
+        let (_, hash) = own
+            .iter()
+            .find(|(u, _)| u.kind == UpdateKind::OwnChange)
+            .expect("the own change is listed");
+        let got = respond_impl(
+            &mut conn,
+            USER,
+            &cat,
+            &none,
+            &req(&cat, "accept", Some(hash.clone()), true),
+            at(),
+        )
+        .await;
+        assert_eq!(got.unwrap_err(), Code::BlockReconsentRequired.as_str());
+        assert_eq!(consents(&mut conn).await, count, "nothing written");
+        let (after, _) = crate::spend::consent_check::judge(&mut conn, cat.rows(), &cat.models[0])
+            .await
+            .unwrap();
+        assert_ne!(after, crate::spend::consent_terms::Verdict::Covered);
+    })
+    .await;
+}
