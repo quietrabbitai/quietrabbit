@@ -357,8 +357,6 @@ async fn unchanged_or_better_terms_let_the_refresh_go_on() {
         ]);
         let mut agreed = loopback_provider(Some(&server), &[]);
         agreed.risk_rating = 2;
-        // No agreement yet: the refresh goes on as before.
-        refresh(&mut conn, &agreed).await.expect("no agreement");
         agree_to(&mut conn, &agreed).await;
         refresh(&mut conn, &agreed).await.expect("same terms");
         let mut better = agreed.clone();
@@ -366,11 +364,39 @@ async fn unchanged_or_better_terms_let_the_refresh_go_on() {
         refresh(&mut conn, &better)
             .await
             .expect("a lower risk is better");
-        assert_eq!(server.captured().len(), 3);
-        let auth = server.captured()[2]
+        assert_eq!(server.captured().len(), 2);
+        let auth = server.captured()[1]
             .header("authorization")
             .map(str::to_owned);
         assert_eq!(auth.as_deref(), Some(format!("Bearer {SECRET}").as_str()));
+    })
+    .await;
+}
+
+/// D3 option (b) (Jason 2027-01-01 21:21): the refresh sends the stored key,
+/// so with no live agreement, none yet or revoked, it refuses before the key is
+/// used; the key check on save does not (see the test above).
+#[tokio::test]
+async fn without_an_agreement_or_after_a_revoke_the_refresh_sends_nothing() {
+    with_store(|mut conn| async move {
+        let server = LoopbackServer::start(vec![Canned::json(200, OK_LIST)]);
+        let p = loopback_provider(Some(&server), &[]);
+        let err = refresh(&mut conn, &p).await.unwrap_err();
+        assert_eq!(err, "refresh_needs_agreement", "no agreement yet");
+
+        agree_to(&mut conn, &p).await;
+        spend_store::revoke_consent_conn(&mut conn, &p.id, Utc::now())
+            .await
+            .unwrap();
+        let err = refresh(&mut conn, &p).await.unwrap_err();
+        assert_eq!(
+            err, "refresh_needs_agreement",
+            "a revoked agreement is no agreement"
+        );
+        assert!(
+            nothing_arrived(&server).await,
+            "the stored key reached the server"
+        );
     })
     .await;
 }

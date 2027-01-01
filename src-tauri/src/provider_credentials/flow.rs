@@ -115,6 +115,30 @@ pub(crate) async fn refuse_changed_terms(
     }
 }
 
+/// items.id=1085 W1, D3 option (b) (Jason 2027-01-01 21:21): the model-list
+/// refresh sends the STORED key, so it needs a live agreement to compare the
+/// provider's terms with; without one (none yet, or revoked) it refuses with
+/// `refresh_needs_agreement` before the key is used. The key check on save is
+/// not refused this way: there the user has just typed the key for the
+/// provider as it is now. In a release build the service address itself can
+/// only be the one the build seeds (hosted_call.rs check_seeded_address).
+pub(crate) async fn refuse_without_agreement(
+    conn: &mut SqliteConnection,
+    provider: &Provider,
+) -> Result<(), String> {
+    match crate::persistence::provider_spend_store::live_agreements_conn(conn, &provider.id).await {
+        Ok(agreements) if !agreements.is_empty() => Ok(()),
+        Ok(_) => {
+            log::info!("provider_models: refresh not sent, no live agreement");
+            Err("refresh_needs_agreement".to_owned())
+        }
+        Err(e) => {
+            log::warn!("provider_models: consent check failed: {e}");
+            Err("consent_check_failed".to_owned())
+        }
+    }
+}
+
 fn build_error(e: &ProviderError) -> &'static str {
     match e {
         ProviderError::InvalidApiKey { .. } => "invalid_api_key",
