@@ -652,6 +652,10 @@ impl OllamaClient {
         let too_long = || ConductorError::OllamaInvalidRequest {
             plain_language: REPLY_TOO_LONG.to_owned(),
         };
+        // items.id=1105: the same words as `unexpected`, and the fact.
+        let load_failed = || ConductorError::OllamaLoadFailed {
+            plain_language: msg.unexpected.to_owned(),
+        };
 
         let send = self.client.post(url).json(payload).send();
         let resp = match tokio::time::timeout_at(first_deadline, send).await {
@@ -687,7 +691,11 @@ impl OllamaClient {
             });
         }
         if !status.is_success() {
-            return Err(unexpected());
+            return Err(if error_body_says_load_failed(resp, first_deadline).await {
+                load_failed()
+            } else {
+                unexpected()
+            });
         }
 
         let mut body = resp.bytes_stream();
@@ -736,7 +744,15 @@ impl OllamaClient {
                     Line::Blank => {}
                     Line::More => started = true,
                     Line::Done => return Ok(start.elapsed().as_secs_f64() * 1000.0),
-                    Line::Failed => return Err(if started { stalled() } else { unexpected() }),
+                    Line::Failed { load } => {
+                        return Err(if started {
+                            stalled()
+                        } else if load {
+                            load_failed()
+                        } else {
+                            unexpected()
+                        })
+                    }
                 }
             }
             // A line still without its newline may not grow past the cap.
@@ -752,6 +768,7 @@ impl OllamaClient {
         reply.pass_on(shown, start);
         match last {
             Line::Done => Ok(start.elapsed().as_secs_f64() * 1000.0),
+            Line::Failed { load: true } if !started => Err(load_failed()),
             _ => Err(if started || !buf.is_empty() {
                 stalled()
             } else {
@@ -1419,6 +1436,55 @@ struct ReplyMessages {
     unexpected: &'static str,
 }
 
+/// items.id=1105: the most of a failed request's body that is read.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// What the pinned Ollama (scripts/ollama/pin.json, 0.40.19) says when a model
+/// cannot be started: llm/llama_server.go (WaitUntilRunning and the ping) and
+/// the out-of-memory words of llm/status.go. Lowercase. Read at that tag's
+/// source, not run. Re-read at a pin bump.
+const LOAD_FAILURE_WORDS: &[&str] = &[
+    "llama-server process has terminated",
+    "llama-server process no longer running",
+    "llama-server startup failed",
+    "timed out waiting for llama-server to start",
+    "out-of-memory during startup",
+    "failed to load model",
+    "error loading model",
+    "out of memory",
+    "out of device memory",
+    "erroroutofmemory",
+    "failed to allocate",
+    "not enough memory",
+    "insufficient memory",
+];
+
+/// Whether an `{"error": "..."}` value says the model could not load. The
+/// server's text goes no further than this: it is not logged, stored or shown.
+fn says_load_failed(v: &Value) -> bool {
+    v.get("error").and_then(Value::as_str).is_some_and(|e| {
+        let e = e.to_ascii_lowercase();
+        LOAD_FAILURE_WORDS.iter().any(|w| e.contains(w))
+    })
+}
+
+/// Whether the body of a failed request says so. Reads no more than
+/// [`MAX_ERROR_BODY_BYTES`] and waits no longer than `deadline`.
+async fn error_body_says_load_failed(
+    resp: reqwest::Response,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let mut body = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Ok(Some(Ok(chunk))) = tokio::time::timeout_at(deadline, body.next()).await {
+        if buf.len() + chunk.len() > MAX_ERROR_BODY_BYTES {
+            return false;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<Value>(&buf).is_ok_and(|v| says_load_failed(&v))
+}
+
 /// A streamed inference reply put together (NET-3). Holds reply text: never
 /// printed.
 #[derive(Default)]
@@ -1461,8 +1527,11 @@ enum Line {
     More,
     /// The final line (`"done": true`).
     Done,
-    /// Not JSON, or an `{"error": ...}` line.
-    Failed,
+    /// Not JSON, or an `{"error": ...}` line. `load`: the error says the
+    /// model could not load.
+    Failed {
+        load: bool,
+    },
 }
 
 impl StreamedReply {
@@ -1495,10 +1564,12 @@ impl StreamedReply {
             return Line::Blank;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
-            return Line::Failed;
+            return Line::Failed { load: false };
         };
         if v.get("error").is_some() {
-            return Line::Failed;
+            return Line::Failed {
+                load: says_load_failed(&v),
+            };
         }
         if let Some(text) = text_of(&v) {
             self.content.push_str(text);
@@ -1842,6 +1913,45 @@ mod tests {
         assert_eq!(reply.content, "Hello");
         assert_eq!(reply.prompt_token_count, 5);
         assert_eq!(reply.output_token_count, 2);
+    }
+
+    /// items.id=1105: only the server's own load words, before any output,
+    /// are a load failure, and they are not passed on.
+    #[tokio::test]
+    async fn a_load_failure_is_typed_and_the_servers_words_are_dropped() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let words = "llama-server process has terminated: SECRET-DETAIL";
+        let error = serde_json::json!({ "error": words });
+        let oversized = serde_json::json!({
+            "error": format!("{words}{}", "x".repeat(MAX_ERROR_BODY_BYTES))
+        });
+        let piece = serde_json::json!({"response": "Hel", "done": false});
+        let cases = [
+            (Canned::json(500, &error.to_string()), "load"),
+            (ndjson(vec![line(error.clone())]), "load"),
+            // The last line without its newline.
+            (Canned::json(200, &error.to_string()), "load"),
+            (Canned::json(500, &oversized.to_string()), "general"),
+            (Canned::json(500, r#"{"error":"bad thing"}"#), "general"),
+            (Canned::json(500, words), "general"),
+            (ndjson(vec![line(piece), line(error)]), "stalled"),
+        ];
+        for (canned, expected) in cases {
+            let server = LoopbackServer::start(vec![canned]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+            let got = OllamaClient::new().generate(&generate_request()).await;
+            let got = got.expect_err("a failure");
+            let kind = match &got {
+                ConductorError::OllamaLoadFailed { .. } => "load",
+                ConductorError::OllamaGeneration { .. } => "general",
+                ConductorError::OllamaTimeout { .. } => "stalled",
+                _ => "other",
+            };
+            assert_eq!(kind, expected);
+            assert!(!format!("{got:?}").contains("SECRET-DETAIL"), "{got:?}");
+        }
+        crate::ollama_sidecar::force_trust_for_test(false);
     }
 
     // -- items.id=1035 (M-6): the digest pin --------------------------------
@@ -2511,17 +2621,24 @@ mod tests {
     async fn a_failure_before_any_output_can_still_be_retried() {
         let _lock = crate::test_support::ENV_MUTEX.lock().await;
         crate::ollama_sidecar::force_trust_for_test(true);
-        for steps in [
-            vec![line(serde_json::json!({"error": "out of memory"}))],
-            vec![],
+        // A load failure is a type of its own and is retried the same way
+        // (failure.rs).
+        for (steps, load) in [
+            (
+                vec![line(serde_json::json!({"error": "out of memory"}))],
+                true,
+            ),
+            (vec![], false),
         ] {
             let server = LoopbackServer::start(vec![ndjson(steps)]);
             let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
             let got = OllamaClient::new().generate(&generate_request()).await;
-            assert!(
-                matches!(got, Err(ConductorError::OllamaGeneration { .. })),
-                "{got:?}"
-            );
+            let kept = match got {
+                Err(ConductorError::OllamaLoadFailed { .. }) => load,
+                Err(ConductorError::OllamaGeneration { .. }) => !load,
+                _ => false,
+            };
+            assert!(kept, "{got:?}");
         }
         crate::ollama_sidecar::force_trust_for_test(false);
     }

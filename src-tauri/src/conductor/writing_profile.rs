@@ -122,29 +122,10 @@ async fn hardware(pool: &sqlx::SqlitePool) -> HardwareProfile {
 pub const NEEDED_CODE: &str = "writing_model_needed";
 
 /// What the user reads when the writing model cannot start. No other model is
-/// used in its place.
+/// used in its place. The client recognises the failure
+/// (providers::ollama_client) and FailureHandler::handle_own_model says this.
 pub const COULD_NOT_START: &str = "The writing model could not start, probably because other \
      programs are using the memory. Close other programs and try again.";
-
-/// What to tell the user when a step on a writing model failed because the
-/// model could not load, else None. The next try runs the same model.
-pub fn start_failure(step_model: Option<&str>, error: &str) -> Option<&'static str> {
-    (step_model.is_some() && could_not_load(error)).then_some(COULD_NOT_START)
-}
-
-/// Whether an error text is the local model failing to load.
-pub fn could_not_load(error: &str) -> bool {
-    let e = error.to_ascii_lowercase();
-    [
-        "requires more system memory",
-        "unable to load model",
-        "failed to load model",
-        "out of memory",
-        "llama runner process has terminated",
-    ]
-    .iter()
-    .any(|s| e.contains(s))
-}
 
 /// How a pass of a Focus is written (decisions.id=1017: one writing model per
 /// computer).

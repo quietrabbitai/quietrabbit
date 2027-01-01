@@ -239,8 +239,13 @@ one-document raise are built, audited and read, but can send nothing out until 9
   run_settings::reexpand, which puts ModelRequirement.local_model on every local model row). Never
   set one without the other. Nothing is stored: a resumed or parked run decides again, and stays
   parked when the model is missing.
-- A model that cannot load (writing_profile::could_not_load) says to close other programs and try
-  again. Never switch models.
+- A model that cannot load says to close other programs and try again. Never switch models.
+  providers/ollama_client reads the server's own words (LOAD_FAILURE_WORDS: error body of a failed
+  status, or an error line before any output), drops them and answers ConductorError::OllamaLoadFailed.
+  It is retried like a generation failure (memory can free up), then the run parks with
+  writing_profile::COULD_NOT_START. No screen offers the resume yet (no park code).
+- NOTHING EXTERNAL: any model failure of a step with ModelRequirement.local_model goes through
+  FailureHandler::handle_own_model, which neither offers nor names an external service.
 - The plan (run_plan) puts such a step on local_model: no other offers, no approval, and a stored
   pin is ignored (executor::select_under_plan).
 - block_data/document_types_card8.json is the TESTED file, byte for byte (a test pins its sha256).

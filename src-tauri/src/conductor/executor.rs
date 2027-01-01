@@ -993,7 +993,9 @@ impl StepExecutor {
             }
         }
         if ctx_status.status == ContextWindowStatusKind::Exceeded {
-            return Ok(Some(failure_handler.handle(
+            return Ok(Some(handle_step_error(
+                ctx,
+                failure_handler,
                 &ConductorError::ContextWindowExceeded {
                     plain_language: ctx_status.plain_language.unwrap_or_else(|| {
                         "This is too long for local processing. \
@@ -1001,8 +1003,6 @@ impl StepExecutor {
                             .to_owned()
                     }),
                 },
-                Some(&ctx.step.action_id),
-                Some(&ctx.focus_id),
                 retry_count,
             )));
         }
@@ -1268,12 +1268,7 @@ impl StepExecutor {
                 // items.id=817: a hosted retry carries the context its wait
                 // row needs (the retry loop has neither this error nor the
                 // selected model).
-                let handled = failure_handler.handle(
-                    &e,
-                    Some(&ctx.step.action_id),
-                    Some(&ctx.focus_id),
-                    retry_count,
-                );
+                let handled = handle_step_error(ctx, failure_handler, &e, retry_count);
                 let handled = with_wait_context(
                     handled,
                     &e,
@@ -1283,7 +1278,7 @@ impl StepExecutor {
                 // items.id=831: the last retry failed too. The result becomes
                 // the final-failure message, which names the provider from its
                 // row and carries the ids the chat surface needs.
-                let mut result = with_final_failure(
+                let result = with_final_failure(
                     handled,
                     &e,
                     retry_count,
@@ -1293,18 +1288,6 @@ impl StepExecutor {
                     pool,
                 )
                 .await;
-                // items.id=1105: no switch of model. The user is told what to
-                // do, and the next try uses the same model and wording.
-                let step_model = ctx
-                    .step
-                    .requirement
-                    .as_ref()
-                    .and_then(|r| r.local_model.as_deref());
-                if let Some(message) =
-                    crate::conductor::writing_profile::start_failure(step_model, &e.to_string())
-                {
-                    result.plain_language = message.to_owned();
-                }
                 return Ok(Some(result));
             }
         };
@@ -2792,6 +2775,33 @@ impl<L: DisclosureLogger> StepAttempt for RealAttempt<'_, L> {
             &self.review_reuse,
         )
     }
+}
+
+/// The handling of a step's model error. A step that names its own local model
+/// (items.id=1105) offers and names nothing external.
+fn handle_step_error(
+    ctx: &StepContext,
+    failure_handler: &FailureHandler,
+    error: &ConductorError,
+    retry_count: u32,
+) -> FailureResult {
+    let own_model = ctx
+        .step
+        .requirement
+        .as_ref()
+        .is_some_and(|r| r.local_model.is_some());
+    let handle = if own_model {
+        FailureHandler::handle_own_model
+    } else {
+        FailureHandler::handle
+    };
+    handle(
+        failure_handler,
+        error,
+        Some(&ctx.step.action_id),
+        Some(&ctx.focus_id),
+        retry_count,
+    )
 }
 
 /// The retry loop of `StepExecutor::execute`: run an attempt, and retry a
@@ -9428,6 +9438,75 @@ mod tests {
             )
             .await;
         (out, track, gateway)
+    }
+
+    /// items.id=1105: the failure to load, read by the real client from a
+    /// canned server, reaches the user through the executor's retries. A step
+    /// of another Focus is told what it is told today.
+    #[tokio::test]
+    async fn a_writing_model_that_cannot_load_says_so_and_offers_nothing_else() {
+        use crate::conductor::writing_profile::COULD_NOT_START;
+        use crate::providers::loopback_test_server::{Canned, LoopbackServer};
+        const PAUSED: &str = "This step failed repeatedly and has been paused. Please try again.";
+        const OFFERED: &str =
+            "This step has failed repeatedly. Please try again, or use an external service.";
+        let load = r#"{"error":"llama-server process has terminated: exit status 2"}"#;
+        let other = r#"{"error":"something else went wrong"}"#;
+        with_temp_shared_db(|pool| async move {
+            install_local_models(&pool).await;
+            crate::ollama_sidecar::force_trust_for_test(true);
+            let access = ExternalAccess::AnonymousRequired;
+            let cases = [
+                (true, 500, load, COULD_NOT_START, FailureAction::AwaitUser),
+                (true, 200, load, COULD_NOT_START, FailureAction::AwaitUser),
+                (true, 500, other, PAUSED, FailureAction::AwaitUser),
+                (false, 500, load, OFFERED, FailureAction::OfferTier2),
+                (false, 200, load, OFFERED, FailureAction::OfferTier2),
+            ];
+            for (own_model, status, body, said, action) in cases {
+                let attempts = 1 + MAX_RETRIES as usize;
+                let server = LoopbackServer::start(vec![
+                    Canned::json(status, &format!("{body}\n"));
+                    attempts
+                ]);
+                let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+                // A local step of a Focus whose ceiling allows an external
+                // service: with its own model, or an ordinary one.
+                let req = own_model.then(|| {
+                    let mut req = local_req();
+                    req.local_model = Some("gemma4:12b".to_owned());
+                    req
+                });
+                let ctx = resolved_ctx(req, ExternalAccess::LocalOnly, None, "Write it.");
+                let result = StepExecutor::new()
+                    .execute(
+                        ctx,
+                        &PersonalTrack::new(),
+                        &mut TaskTrack::new(),
+                        &mut SharedStateTrack::new(),
+                        &FailureHandler::new(access),
+                        &PrivacyGateway::new(TestLogger::new()),
+                        &Arc::new(ConductorScheduler::new()),
+                        None,
+                        &pool,
+                    )
+                    .await
+                    .expect("the step fails");
+                let case = format!("own_model {own_model}, {status} {body}");
+                assert_eq!(result.plain_language, said, "{case}");
+                assert_eq!(result.action, action, "{case}");
+                // Every attempt ran, on one model.
+                let sent = server.captured();
+                assert_eq!(sent.len(), attempts, "{case}");
+                assert!(
+                    sent.iter()
+                        .all(|c| c.json()["model"] == sent[0].json()["model"]),
+                    "{case}"
+                );
+            }
+            crate::ollama_sidecar::force_trust_for_test(false);
+        })
+        .await;
     }
 
     /// items.id=906: the reply of a writing block is recorded with its label line
