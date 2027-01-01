@@ -141,12 +141,37 @@ pub async fn archive_chat(
     chat_store::archive_chat(&user_id, &persona_id, &key_hex_str, &chat_id)
         .await
         .map_err(|e| e.to_string())?;
+    clear_archived_chat(&user_id, &persona_id, &key_hex_str, &chat_id, &plan_memory).await;
+    Ok(())
+}
+
+/// What goes when chat `chat_id` (its chats row id) is archived. Every hook below is
+/// keyed by the chat's context_key, which is not its row id (chat_store mints the row
+/// id itself): items.id=263 (task 228) found the hooks given the row id, so nothing of
+/// the chat was cleared.
+pub(crate) async fn clear_archived_chat(
+    user_id: &str,
+    persona_id: &str,
+    key_hex_str: &str,
+    chat_id: &str,
+    plan_memory: &crate::conductor::plan_memory::PlanMemory,
+) {
+    let web_searches = crate::conductor::web_search::approval::store();
+    let Ok(Some(context_key)) =
+        chat_store::context_key_of(user_id, persona_id, key_hex_str, chat_id).await
+    else {
+        // items.id=939: if the key cannot be read, every waiting search card goes. What
+        // is saved on disk for the chat cannot be found without it: said in the log.
+        log::warn!("archive_chat: the chat's context could not be read: its saved state stays");
+        web_searches.clear_all();
+        return;
+    };
     // items.id=888 stage 6: the archive hook. Removes what QR saved for the chat (its
     // session variables and one-time latch, artifacts, plan approvals, park reasons, its
     // runs' inputs) and cancels its parked runs, in one transaction. Best effort: the
     // chat is archived either way, and a failure is logged without its cause's data.
     if let Err(e) =
-        crate::persistence::chat_clear::clear_chat(&user_id, &persona_id, &key_hex_str, &chat_id)
+        crate::persistence::chat_clear::clear_chat(user_id, persona_id, key_hex_str, &context_key)
             .await
     {
         log::warn!("archive_chat: the chat's saved state could not be cleared: {e}");
@@ -154,19 +179,11 @@ pub async fn archive_chat(
     // items.id=901: what the run plan held in memory for this chat (approvals of a
     // latched chat, the duplicate-turn marker) goes with it. A chat deletion, when
     // items.id=888 builds one, must make the same call.
-    plan_memory.clear_chat(&user_id, &persona_id, &chat_id);
-    // items.id=939: and a web search still waiting in it. The card is held by
-    // context_key, not the row id; if that cannot be read, every card goes.
-    let web_searches = crate::conductor::web_search::approval::store();
-    match chat_store::context_key_of(&user_id, &persona_id, &key_hex_str, &chat_id).await {
-        Ok(Some(context_key)) => {
-            web_searches.clear_chat(&crate::conductor::web_search::approval::Owner {
-                user_id: user_id.clone(),
-                persona_id: persona_id.clone(),
-                context_key,
-            })
-        }
-        _ => web_searches.clear_all(),
-    }
-    Ok(())
+    plan_memory.clear_chat(user_id, persona_id, &context_key);
+    // items.id=939: and a web search still waiting in it (held by context_key).
+    web_searches.clear_chat(&crate::conductor::web_search::approval::Owner {
+        user_id: user_id.to_owned(),
+        persona_id: persona_id.to_owned(),
+        context_key,
+    });
 }
