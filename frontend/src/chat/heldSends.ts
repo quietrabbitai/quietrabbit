@@ -84,11 +84,16 @@ export function awayNotice(c: Composer): boolean {
   return c.placed !== null && c.placed.away && startsWithBlock(c.draft, c.placed.text)
 }
 
-/** items.id=1105 (decisions.id=607): a refusal of the writing model can carry the
- *  crisis resources after its code and a newline (commands/messages.rs). The
- *  words are the backend's and are shown as they come. */
+/** commands/crisis_refusal.rs puts this between a refusal and the crisis
+ *  resources (a Rust test pins that the two are equal). */
+const CRISIS_BLOCK_MARK = '\u001ecrisis\u001e'
+
+/** items.id=1105 (decisions.id=607): any refused send can carry the crisis
+ *  resources after its error. `code` is the error as it would have come alone,
+ *  newlines of its own included. The words of the block are the backend's and
+ *  are shown as they come. */
 export function splitRefusal(error: string): { code: string; crisis: string | null } {
-  const at = error.indexOf('\n')
-  if (at < 0 || error.slice(0, at) !== 'writing_model_needed') return { code: error, crisis: null }
-  return { code: error.slice(0, at), crisis: error.slice(at + 1) }
+  const at = error.lastIndexOf(CRISIS_BLOCK_MARK)
+  if (at < 0) return { code: error, crisis: null }
+  return { code: error.slice(0, at), crisis: error.slice(at + CRISIS_BLOCK_MARK.length) }
 }

@@ -622,3 +622,20 @@ impl log::Log for CaptureLogger {
     }
     fn flush(&self) {}
 }
+
+/// For the scans that read what a registered command does from its own text:
+/// `command`, and for a command that is only the crisis wrapper around
+/// `<name>_body` (commands/crisis_refusal.rs, which pins that shape), that body
+/// after it. The signature stays first.
+#[cfg(test)]
+pub(crate) fn with_wrapped_body(file: &str, name: &str, command: &str) -> String {
+    if !command.contains("with_crisis_block(") {
+        return command.to_owned();
+    }
+    let start = file
+        .find(&format!("\nasync fn {name}_body("))
+        .unwrap_or_else(|| panic!("{name} wraps a body that is not in its file"));
+    let body = &file[start..];
+    let end = body.find("\n}\n").expect("end of the body");
+    format!("{command}{}", &body[..end])
+}

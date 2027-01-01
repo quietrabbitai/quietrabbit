@@ -27,6 +27,7 @@ use specta::Type;
 use tauri::{Manager, State};
 
 use crate::auth::registry::{key_hex, KeyRegistry};
+use crate::commands::crisis_refusal;
 use crate::commands::execution::{self, SubmitFocusRunRequest};
 use crate::commands::turn_marker;
 use crate::conductor::concurrency::ConductorScheduler;
@@ -371,7 +372,7 @@ fn failure_message_from_result(
 /// previously left the placeholder empty with only a log line -- this is
 /// deliberately generic rather than echoing the raw LifecycleError string,
 /// which is a developer-facing message, not a user-facing one.
-const GENERIC_FAILURE_MESSAGE: &str =
+pub(crate) const GENERIC_FAILURE_MESSAGE: &str =
     "Quiet Rabbit ran into an unexpected problem and couldn't finish that reply. Please try again.";
 
 // ---------------------------------------------------------------------------
@@ -543,9 +544,29 @@ pub(crate) async fn finalize_chat_reply(
         }
     };
 
-    if let Some(c) = &content {
-        if !update_message_content_logged(user_id, persona_id, key_hex, &msg.id, c, !is_real_reply)
-            .await
+    // items.id=1105 (decisions.id=607, addendum 2): every ending passes here,
+    // also a crash's, a resumed run's and the sweep's, which carry no detection.
+    // So it is worked out again from the message this reply answers. Nothing of
+    // it is logged or stored beyond the block in the row.
+    let left = content.as_deref().unwrap_or(&msg.content);
+    let with_block = match message_store::answered_message(user_id, persona_id, key_hex, &msg.id)
+        .await
+    {
+        Ok(answered) => answered.and_then(|a| crisis_refusal::reply_with_crisis_block(left, &a)),
+        Err(e) => {
+            log::warn!("finalize_chat_reply: could not read what run {run_id} answered: {e}");
+            None
+        }
+    };
+    // A row that only gains the block keeps its is_error.
+    let is_error = if content.is_some() {
+        !is_real_reply
+    } else {
+        msg.is_error
+    };
+
+    if let Some(c) = with_block.as_ref().or(content.as_ref()) {
+        if !update_message_content_logged(user_id, persona_id, key_hex, &msg.id, c, is_error).await
         {
             crate::write_failure::report(
                 app_handle,
@@ -677,7 +698,33 @@ pub async fn send_message(
     pool: tauri::State<'_, sqlx::SqlitePool>,
     key_registry: State<'_, KeyRegistry>,
     plan_memory: State<'_, crate::conductor::plan_memory::PlanMemory>,
+    request: SendMessageRequest,
+) -> Result<Vec<MessageInfo>, String> {
+    // items.id=1105: nothing else goes here (crisis_refusal). The body may refuse.
+    let crisis_detected = crate::conductor::crisis::detect(&request.content);
+    crisis_refusal::with_crisis_block(
+        crisis_detected,
+        send_message_body(
+            app_handle,
+            scheduler,
+            pool,
+            key_registry,
+            plan_memory,
+            request,
+            crisis_detected,
+        ),
+    )
+    .await
+}
+
+async fn send_message_body(
+    app_handle: tauri::AppHandle,
+    scheduler: tauri::State<'_, Arc<ConductorScheduler>>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
+    key_registry: State<'_, KeyRegistry>,
+    plan_memory: State<'_, crate::conductor::plan_memory::PlanMemory>,
     mut request: SendMessageRequest,
+    crisis_detected: bool,
 ) -> Result<Vec<MessageInfo>, String> {
     // items.id=1080: when the message arrived, for the time to its first words.
     let sent_at = std::time::Instant::now();
@@ -737,15 +784,12 @@ pub async fn send_message(
         }
     }
 
-    // 0.4. R1 crisis-handling floor (decisions.id=607, items.id=265): local,
-    // deterministic check on the raw fresh turn (`content`), NOT the blended
-    // history window built in step 2 below -- detecting on the blended
-    // window would re-fire the resource block on every following turn for
-    // up to HISTORY_WINDOW messages after the actual disclosure, which is
-    // exactly the "repeated check-in" behavior decisions.id=607 point 2
-    // rules out. items.id=1105: before the preflight, which can refuse the
-    // turn; the refusal then carries the resource block.
-    let crisis_detected = crate::conductor::crisis::detect(&content);
+    // 0.4. R1 crisis-handling floor (decisions.id=607, items.id=265): the command
+    // above ran the local check on the raw fresh turn (`content`), NOT the blended
+    // history window built in step 2 below -- detecting on the blended window would
+    // re-fire the resource block on every following turn for up to HISTORY_WINDOW
+    // messages after the actual disclosure, which is exactly the "repeated check-in"
+    // behavior decisions.id=607 point 2 rules out.
 
     // 0.5. items.id=901 (the run plan): the plan preflight, BEFORE the turn is saved. A
     // Focus whose plan needs an approval this chat does not have is refused with
@@ -762,8 +806,7 @@ pub async fn send_message(
         focus_id.clone(),
         context_key.clone(),
     )
-    .await
-    .map_err(|e| refusal_with_crisis_block(e, crisis_detected))?;
+    .await?;
 
     // 1. Persist the user's turn. items.id=587 (decisions.id=844): the
     // owning chat row is no longer created/bumped here -- that now happens
@@ -834,8 +877,7 @@ pub async fn send_message(
         Some(external_input),
         request,
     )
-    .await
-    .map_err(|e| refusal_with_crisis_block(e, crisis_detected))?
+    .await?
     {
         execution::LoadOutcome::Ready(run) => *run,
         // The preflight above said this plan was approved; it no longer is (an approval
@@ -881,18 +923,6 @@ pub async fn send_message(
         detection,
     )
     .await
-}
-
-/// What a refused start tells the screen (items.id=1105, decisions.id=607). The
-/// writing-model refusal of a turn the crisis detector fired on carries the
-/// resource block after its code and a newline; every other error is unchanged.
-/// Nothing about the detection is logged or stored.
-pub(crate) fn refusal_with_crisis_block(error: String, crisis_detected: bool) -> String {
-    if crisis_detected && error == crate::conductor::writing_profile::NEEDED_CODE {
-        format!("{error}\n{}", crate::conductor::crisis::resource_block())
-    } else {
-        error
-    }
 }
 
 /// The user's newest turns, oldest first, as detection reads them (items.id=939):
@@ -1112,7 +1142,7 @@ mod tests {
         for (file, function) in [
             (
                 include_str!("execution.rs"),
-                "pub async fn submit_focus_run(",
+                "async fn submit_focus_run_body(",
             ),
             (include_str!("execution.rs"), "pub async fn resume_run("),
         ] {

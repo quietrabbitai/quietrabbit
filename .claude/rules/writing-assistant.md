@@ -230,11 +230,8 @@ one-document raise are built, audited and read, but can send nothing out until 9
   unreadable is Missing, and load() ends with LifecycleError::WritingModelNeeded (code
   writing_model_needed) before any model call or plan. plan_preflight returns it before the typed turn
   is saved. No older model drafts meanwhile. Below the spec: today's wording and models.
-- THE REFUSAL KEEPS THE CRISIS LINES (decisions.id=607): send_message runs crisis::detect on the raw
-  turn BEFORE the preflight, and messages::refusal_with_crisis_block appends crisis::resource_block()
-  after the code and a newline for this refusal only (submit_focus_run too). The turn is not saved.
-  ChatPane (heldSends.splitRefusal) shows the block as its own alert under the error line, even if
-  the chat was left. The older plan_required refusal does NOT carry it.
+- THE REFUSAL KEEPS THE CRISIS LINES (decisions.id=607), like every refusal of a send: ipc.md,
+  "Crisis lines on a refused send". The turn is not saved.
 - Wording and model are set together at run start (lifecycle::apply_launch_settings and
   run_settings::reexpand, which puts ModelRequirement.local_model on every local model row). Never
   set one without the other. Nothing is stored: a resumed or parked run decides again, and stays

@@ -522,6 +522,29 @@ pub async fn request_snippets(
 // Read
 // ---------------------------------------------------------------------------
 
+/// The user's message that the reply `reply_id` answers: the last user turn
+/// saved before it in its chat (items.id=1105). Not the chat's newest one: a
+/// resumed run's reply can be followed by later messages. Insertion order
+/// (rowid), so a clock that moved cannot reorder the two.
+pub async fn answered_message(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    reply_id: &str,
+) -> Result<Option<String>, MessageStoreError> {
+    let mut conn = open_messages_db(user_id, persona_id, key_hex).await?;
+    let row = sqlx::query(
+        "SELECT u.content FROM messages a
+           JOIN messages u ON u.context_key = a.context_key
+          WHERE a.id = ? AND u.sender = 'user' AND u.rowid < a.rowid
+          ORDER BY u.rowid DESC LIMIT 1",
+    )
+    .bind(reply_id)
+    .fetch_optional(&mut conn)
+    .await?;
+    Ok(row.map(|r| r.try_get("content")).transpose()?)
+}
+
 /// List every message for a context_key, oldest first — the transcript
 /// display/fetch order. Doubles as "get transcript" (commands/messages.rs's
 /// list_messages IPC command) — no separate get_transcript store fn.

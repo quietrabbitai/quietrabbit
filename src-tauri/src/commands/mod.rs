@@ -59,6 +59,9 @@ pub mod chats;
 pub mod cloud_chat_pane;
 pub mod collection_consent;
 pub mod consent;
+pub mod crisis_refusal;
+#[cfg(test)]
+mod crisis_reply_tests;
 pub mod device_library;
 pub mod document_export;
 pub mod document_raise;
