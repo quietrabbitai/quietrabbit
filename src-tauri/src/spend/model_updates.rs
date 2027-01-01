@@ -27,7 +27,8 @@
 // no limits. Abilities have no data yet and are not listed. Limits are listed,
 // never asked about; a price drop or better privacy is listed as better.
 //
-// A KEEP is stored with the version it answered: a later version asks once.
+// A KEEP is stored with the version it answered: a later version asks once,
+// and so does the same version once the vendor has ended the kept model.
 //
 // NO PROVIDER OR MODEL IS NAMED HERE.
 
@@ -312,10 +313,15 @@ pub fn updates_for(input: &ProviderInputs<'_>) -> Vec<ModelUpdate> {
             .or_else(|| row.map(|r| rows.model_terms(r)));
 
         if let Some(next) = successor(rows.models, input.replaces, used) {
-            let kept = input
-                .choices
-                .get(used)
-                .is_some_and(|c| c.answer == "keep" && c.to_model == next.model_id);
+            // A keep holds while the vendor offers the old model. Once it is
+            // ended the runs that need it wait, so the summary comes back
+            // (update only) whatever was kept (task 229).
+            let ended = row.is_none_or(|r| !live(r));
+            let kept = !ended
+                && input
+                    .choices
+                    .get(used)
+                    .is_some_and(|c| c.answer == "keep" && c.to_model == next.model_id);
             if !kept {
                 if let Some(old) = &old_terms {
                     let new = rows.model_terms(next);
@@ -329,7 +335,7 @@ pub fn updates_for(input: &ProviderInputs<'_>) -> Vec<ModelUpdate> {
                         price_higher: new.price_higher_than(old),
                         changes,
                         from_retires_at: row.and_then(|r| r.retires_at.clone()),
-                        blocked: row.is_none_or(|r| !live(r)),
+                        blocked: ended,
                     });
                 }
             }

@@ -248,3 +248,25 @@ fn a_loop_in_replaces_ends_the_walk() {
     let next = successor(&c.models, &c.replaces, "old");
     assert!(next.is_some());
 }
+
+/// Task 229: a keep is for the old model while the vendor offers it. Once the
+/// vendor ends it, the runs that need it stop, so the newer version is offered
+/// again (update only), whatever was kept.
+#[test]
+fn a_keep_of_an_ended_model_is_asked_again() {
+    let mut c = Cat::new();
+    c.add("new", PAID, Some("old"));
+    let kept = BTreeMap::from([(
+        "old".to_owned(),
+        StoredChoice {
+            answer: "keep".to_owned(),
+            to_model: "new".to_owned(),
+        },
+    )]);
+    assert!(c.updates(&none(), &kept).is_empty());
+    c.row("old").status = ModelStatus::Retired;
+    let got = c.updates(&none(), &kept);
+    assert_eq!(got.len(), 1, "a stopped model needs a summary to answer");
+    assert_eq!(got[0].to_model, "new");
+    assert!(got[0].blocked);
+}
