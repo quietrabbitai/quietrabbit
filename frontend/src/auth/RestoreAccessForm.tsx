@@ -13,8 +13,11 @@
 // repeats the call with the answer, holding what was typed only while the
 // prompt is up (dropped on cancel, on error and on completion).
 //
-// The typed phrase and both passwords are cleared as soon as the form is
-// submitted, and are never stored or logged.
+// Both passwords are cleared as soon as the form is submitted; so is the typed
+// phrase, except when only the new password was wrong (items.id=696,
+// restoreSubmit.ts): that is caught before anything is sent, and the words stay
+// so that they need not be typed again. None of them is ever stored, logged or
+// copied.
 
 import './RestoreAccessForm.css'
 import { useState, type FormEvent } from 'react'
@@ -23,8 +26,8 @@ import { commands, type KeyRotationError } from '../bindings'
 import { NewPasswordHint } from './NewPasswordHint'
 import { PasswordField } from './PasswordField'
 import { RecoveryWordsField } from './RecoveryWordsField'
-import { validateNewPassword } from './passwordRules'
-import { joinWords, looksLikePhrase, PHRASE_WORD_COUNT, splitWords } from './recoveryWords'
+import { joinWords, PHRASE_WORD_COUNT, splitWords } from './recoveryWords'
+import { keepsWords, restoreSubmit } from './restoreSubmit'
 import { RotationErrorText } from './RotationErrorText'
 import { beginRotationTask } from './rotationTask'
 import { useWritersFlow } from './useWritersFlow'
@@ -63,27 +66,24 @@ export function RestoreAccessForm({ initialDisplayName, onBack }: RestoreAccessF
     event.preventDefault()
     const submittedPhrase = phrase
     const submittedNext = next
-    const problem = validateNewPassword(next, confirm)
-    // Cleared on every submit, valid or not.
-    setPhrase('')
+    const outcome = restoreSubmit(submittedPhrase, next, confirm)
+    // The passwords are cleared on every submit; the words too, unless only the
+    // new password was wrong (caught here, before anything is sent).
     setNext('')
     setConfirm('')
+    if (!keepsWords(outcome)) setPhrase('')
     setError(null)
     setMismatch(false)
-    if (!looksLikePhrase(submittedPhrase)) {
+    if (outcome.kind === 'phrase_invalid') {
       setError({ code: 'phrase_invalid' })
       return
     }
-    if (problem === 'empty') {
-      setError({ code: 'new_password_empty' })
-      return
-    }
-    if (problem === 'too_short') {
-      setError({ code: 'new_password_too_short' })
-      return
-    }
-    if (problem === 'mismatch') {
-      setMismatch(true)
+    if (outcome.kind === 'password') {
+      if (outcome.problem === 'mismatch') setMismatch(true)
+      else
+        setError({
+          code: outcome.problem === 'empty' ? 'new_password_empty' : 'new_password_too_short',
+        })
       return
     }
 
