@@ -32,6 +32,16 @@ export function offerSurvives(code: string): boolean {
   return code === 'web_search_empty' || code === 'web_search_too_long'
 }
 
+/** items.id=696 (task 227 (b)): what the card keeps of the search the person
+ *  edited when a refusal ends the offer: the edited text itself, so that it is
+ *  not lost with the card. Nothing can be sent from it, because the offer is
+ *  gone. A refusal that leaves the offer keeps the edit box as it was (null
+ *  here), and nothing is kept of a search that was not edited. */
+export function editKeptAfterRefusal(code: string, edited: string | null): string | null {
+  if (offerSurvives(code) || edited === null || edited.trim() === '') return null
+  return edited
+}
+
 /** Enter sends, Shift+Enter is a new line. An Enter that only confirms an input
  *  method's composition does neither. */
 export function enterSends(e: { key: string; shiftKey: boolean; isComposing: boolean }): boolean {

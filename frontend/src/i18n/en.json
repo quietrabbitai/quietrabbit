@@ -932,7 +932,8 @@
       "errorNotWaiting": "This search is no longer waiting. Nothing was sent. Ask again to search.",
       "errorRecordFailed": "Quiet Rabbit could not record this search, so it was not sent.",
       "errorTooLong": "This search is too long. Shorten it to 500 characters or fewer.",
-      "errorEmpty": "Type something to search for."
+      "errorEmpty": "Type something to search for.",
+      "keptEdit": "Your edited search, kept here so that you can use it again:"
     },
     "activeBoardPane": {
       "loadError": "Could not load the board: {{message}}",

@@ -12,7 +12,14 @@ import { listen } from '@tauri-apps/api/event'
 import { commands } from '../bindings'
 import type { WebSearchCard, WebSearchChoice } from '../bindings'
 import { sharedErrorText } from '../i18n/sharedErrorText'
-import { isThisChat, offerSurvives, webSearchErrorText, type CardEvent, type T } from './webSearchRules'
+import {
+  editKeptAfterRefusal,
+  isThisChat,
+  offerSurvives,
+  webSearchErrorText,
+  type CardEvent,
+  type T,
+} from './webSearchRules'
 import './SearchCard.css'
 
 interface SearchCardProps {
@@ -28,6 +35,8 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
   const [card, setCard] = useState<WebSearchCard | null>(null)
   const [done, setDone] = useState<Done | null>(null)
   const [edit, setEdit] = useState<string | null>(null)
+  // items.id=696: the person's edited search after a refusal ended the offer.
+  const [kept, setKept] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -41,6 +50,7 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
         setCard(result.data)
         setDone(null)
         setEdit(null)
+        setKept(null)
         setError(null)
         setCopied(false)
       })
@@ -62,9 +72,11 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
     }
   }, [personaId, contextKey])
 
-  const refused = useCallback((code: string) => {
+  // `edited`: the text the person sent to be checked, if any.
+  const refused = useCallback((code: string, edited: string | null = null) => {
     setError(code)
     if (!offerSurvives(code)) {
+      setKept(editKeptAfterRefusal(code, edited))
       setCard(null)
       setEdit(null)
     }
@@ -98,7 +110,7 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
         .editWebSearch(personaId, contextKey, searchId, text)
         .then((result) => {
           if (result.status !== 'ok') {
-            refused(result.error)
+            refused(result.error, text)
             return
           }
           setCard(result.data)
@@ -119,7 +131,7 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
   const errorText =
     error === null ? null : sharedErrorText(t, webSearchErrorText(tt, error))
 
-  if (card === null && done === null && errorText === null) return null
+  if (card === null && done === null && errorText === null && kept === null) return null
 
   const history = <p className="web-search__note">{t('navShell.webSearch.history')}</p>
 
@@ -230,6 +242,18 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
       )}
 
       {errorText !== null && <p role="alert">{errorText}</p>}
+      {card === null && kept !== null && (
+        <>
+          <p>{t('navShell.webSearch.keptEdit')}</p>
+          <textarea
+            className="web-search__edit"
+            aria-label={t('navShell.webSearch.keptEdit')}
+            rows={3}
+            readOnly
+            value={kept}
+          />
+        </>
+      )}
     </section>
   )
 }

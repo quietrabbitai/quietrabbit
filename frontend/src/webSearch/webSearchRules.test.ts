@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { enterSends, inputRows, isThisChat, keepsEnd, offerSurvives, webSearchErrorText } from './webSearchRules.ts'
+import { editKeptAfterRefusal, enterSends, inputRows, isThisChat, keepsEnd, offerSurvives, webSearchErrorText } from './webSearchRules.ts'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const read = (...p: string[]) => fs.readFileSync(path.join(HERE, ...p), 'utf8')
@@ -83,6 +83,29 @@ assert.ok(/<textarea[\s\S]{0,200}chat-pane-input-/.test(pane))
   assert.equal(keepsEnd(at(597, 403), 400), false)
   const pane = read('..', 'chat', 'ChatPane.tsx')
   assert.match(pane, /new ResizeObserver\(\(\) => \{\s*if \(keepsEnd\(el, height\)\) el\.scrollTop = el\.scrollHeight\s*height = el\.clientHeight/)
+}
+
+// items.id=696 (task 227 (b)): a refusal that ends the offer keeps the search the
+// person edited, on the card, where nothing can be sent from it; a refusal that
+// leaves the offer keeps the edit box as it was.
+{
+  const edited = 'flights to the coast in may'
+  for (const code of [...codes, 'persona_not_found', 'not logged in']) {
+    const kept = editKeptAfterRefusal(code, edited)
+    assert.equal(kept, offerSurvives(code) ? null : edited, code)
+  }
+  assert.equal(editKeptAfterRefusal('web_search_not_waiting', null), null, 'no edit, nothing kept')
+  assert.equal(editKeptAfterRefusal('web_search_not_waiting', '  \n '), null, 'an empty edit is not kept')
+  const card = read('SearchCard.tsx')
+  // check() hands its text to refused(), which keeps what the rule keeps.
+  assert.match(card, /refused\(result\.error, text\)/)
+  assert.match(card, /setKept\(editKeptAfterRefusal\(code, edited\)\)/)
+  // A new card clears it; the kept text is a read-only box with no button of its own.
+  assert.match(card, /setCard\(result\.data\)\s*setDone\(null\)\s*setEdit\(null\)\s*setKept\(null\)/)
+  const shown = card.slice(card.indexOf('{card === null && kept !== null'))
+  const box = shown.slice(0, shown.indexOf('</>'))
+  assert.match(box, /<textarea[\s\S]*readOnly[\s\S]*value=\{kept\}/)
+  assert.ok(!/button\(|onClick|answer|check\(/.test(box), 'nothing can be sent from the kept text')
 }
 
 console.log('webSearchRules.test.ts: all assertions passed')
