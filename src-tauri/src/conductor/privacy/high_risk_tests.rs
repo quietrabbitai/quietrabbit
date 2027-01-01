@@ -1364,3 +1364,178 @@ fn a_saved_fact_with_unusual_spaces_is_held() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// items.id=1087 P1: white space outside a number counts like a plain space
+// ---------------------------------------------------------------------------
+
+/// (kind, sentence with "_" where the space under test stands, what taking the
+/// value out leaves, with the same "_")
+const SPACED_WORDS: [(Kind, &str, &str); 16] = [
+    // Rider 2026-12-26 18:38: a passphrase after an NBSP, taken whole.
+    (
+        Kind::Password,
+        "password: sunflower_meadow_river",
+        "password: ",
+    ),
+    (Kind::Password, "password_is_hunter2x ok", "password_is_ ok"),
+    (
+        Kind::Password,
+        "the_password_was_Rm4vexed9 ok",
+        "the_password_was_ ok",
+    ),
+    (
+        Kind::Password,
+        "password_to_Harbour2031lamp ok",
+        "password_to_ ok",
+    ),
+    (
+        Kind::Password,
+        "The password is \"the_quick_brown_fox\" ok",
+        "The password is \"\" ok",
+    ),
+    (
+        Kind::Password,
+        "My_passphrase_is_correct_horse_battery_staple.",
+        "My_passphrase_is_.",
+    ),
+    (
+        Kind::Password,
+        "the_passcode_is_purple_elephant_dancing",
+        "the_passcode_is_",
+    ),
+    (Kind::Pin, "my_PIN_is_4821 ok", "my_PIN_is_ ok"),
+    (
+        Kind::NationalIdentityNumber,
+        "my_social_security_number_is_123456789 ok",
+        "my_social_security_number_is_ ok",
+    ),
+    (
+        Kind::DriversLicence,
+        "driving_licence_number_123456789 ok",
+        "driving_licence_number_ ok",
+    ),
+    (
+        Kind::DriversLicence,
+        "my_driver's_licence_is_D1234567 ok",
+        "my_driver's_licence_is_ ok",
+    ),
+    (
+        Kind::Passport,
+        "12345678_is_my_passport_number",
+        "_is_my_passport_number",
+    ),
+    (
+        Kind::Passport,
+        "12345678,_which_is_my_passport_number",
+        ",_which_is_my_passport_number",
+    ),
+    (
+        Kind::NationalId,
+        "My_national_ID_number_is_123456789 ok",
+        "My_national_ID_number_is_ ok",
+    ),
+    (
+        Kind::BankAccount,
+        "My_bank_account_number_is_1234567890 ok",
+        "My_bank_account_number_is_ ok",
+    ),
+    (
+        Kind::SecurityCode,
+        "the_card_security_code_is_123 ok",
+        "the_card_security_code_is_ ok",
+    ),
+];
+
+#[test]
+fn every_space_counts_like_a_plain_one_between_words() {
+    let mut missed = Vec::new();
+    for sp in inline_spaces() {
+        for (kind, template, want) in SPACED_WORDS {
+            // A tab or '\r' ends a PIN's line.
+            if kind == Kind::Pin && matches!(sp, '\t' | '\r') {
+                continue;
+            }
+            // A lone '\r' ends the line of a passphrase of plain words (below).
+            let inside = template.matches('_').count() - want.matches('_').count();
+            if sp == '\r' && inside > 0 && !template.contains('"') {
+                continue;
+            }
+            let text = spaced(template, &[sp]);
+            missed.extend(wrong(kind, &text, &spaced(want, &[sp])));
+        }
+    }
+    assert!(missed.is_empty(), "{}: {missed:#?}", missed.len());
+}
+
+#[test]
+fn ordinary_sentences_with_unusual_spaces_raise_nothing() {
+    let mut raised = Vec::new();
+    for sp in inline_spaces() {
+        for sentence in ORDINARY_ABOUT_SECRETS {
+            let text = sentence.replace(' ', &sp.to_string());
+            if !check_document(&text).is_empty() {
+                raised.push(text);
+            }
+        }
+    }
+    assert!(raised.is_empty(), "{}: {raised:#?}", raised.len());
+}
+
+#[test]
+fn a_full_stop_and_an_unusual_space_end_the_thought() {
+    for sp in inline_spaces() {
+        // As with a plain space, the passport number of the next sentence is not
+        // named by the word before the full stop.
+        let plain = "I lost my passport. 12345678 was the ticket.";
+        let text = plain.replace(' ', &sp.to_string());
+        assert_eq!(
+            check_document(&text).count(Kind::Passport),
+            check_document(plain).count(Kind::Passport),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_passphrase_stays_on_its_line_after_a_carriage_return() {
+    let text = "password: sunflower\rmeadow river";
+    assert_eq!(without_hits(text), "password: \rmeadow river");
+}
+
+#[test]
+fn a_fact_label_with_unusual_spaces_names_its_kind() {
+    for sp in inline_spaces() {
+        let label = format!("social{sp}security");
+        assert_eq!(
+            held(&label, "123456789", None).and_then(|h| h.kind),
+            Some(Kind::NationalIdentityNumber),
+            "{label:?}"
+        );
+    }
+}
+
+#[test]
+fn the_pass_marks_hold_with_unusual_spaces_between_words() {
+    // The document pass marks, with every space of each letter another kind.
+    for sp in ['\u{a0}', '\u{3000}', '\u{2009}'] {
+        let swap = |text: &str| text.replace(' ', &sp.to_string());
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut missed = Vec::new();
+        for kind in Kind::ALL {
+            for sentence in positives(kind, &mut rng) {
+                let text = swap(&letter(&mut rng, Some(&sentence)));
+                if check_document(&text).count(kind) == 0 {
+                    missed.push(format!("{}: {sentence:?}", kind.id()));
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{sp:?} {}: {missed:#?}", missed.len());
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        for _ in 0..1000 {
+            let text = swap(&letter(&mut rng, None));
+            let found = check_document(&text);
+            assert!(found.is_empty(), "{sp:?} {found:?}\n{text}");
+        }
+    }
+}

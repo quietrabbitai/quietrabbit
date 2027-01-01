@@ -357,7 +357,10 @@ fn words() -> &'static Words {
 // Text walking
 // ---------------------------------------------------------------------------
 
-/// How far after a naming word its value may start, in bytes. Forty is a few words
+// The distances below are in places (see places): bytes, with a white space that
+// ends no line taken as one.
+
+/// How far after a naming word its value may start. Forty is a few words
 /// ("number is:"), so a form line or a sentence clause, not the next sentence.
 const NEAR_AFTER: usize = 40;
 /// "account number" counts only with a bank word this near, either side.
@@ -393,16 +396,69 @@ fn floor_boundary(text: &str, mut i: usize) -> usize {
     i
 }
 
+/// What a character takes of a distance below: a white space that ends no line one
+/// place whatever its size, anything else one per byte, so a wide space reaches no
+/// shorter than a plain one and ASCII text is measured as before (items.id=1087 P1).
+fn places(c: char) -> usize {
+    if is_inline_space(c) {
+        1
+    } else {
+        c.len_utf8()
+    }
+}
+
+/// The offset `n` places before `at` (see places), on a character boundary.
+fn back(text: &str, at: usize, n: usize) -> usize {
+    let mut at = floor_boundary(text, at);
+    let mut left = n;
+    for c in text[..at].chars().rev() {
+        if left == 0 {
+            break;
+        }
+        left = left.saturating_sub(places(c));
+        at -= c.len_utf8();
+    }
+    at
+}
+
+/// The offset `n` places after `at` (see places), on a character boundary.
+fn ahead(text: &str, at: usize, n: usize) -> usize {
+    let mut at = floor_boundary(text, at);
+    let mut left = n;
+    for c in text[at..].chars() {
+        let cost = places(c);
+        if cost > left {
+            break;
+        }
+        left -= cost;
+        at += c.len_utf8();
+    }
+    at
+}
+
 /// `lower[a..b]`, widened to nothing outside the text and cut on char boundaries.
 fn window(lower: &str, a: usize, b: usize) -> &str {
     &lower[floor_boundary(lower, a)..floor_boundary(lower, b)]
 }
 
-/// `needle` in `hay` with no letter or digit against either end.
+/// `needle` in `hay` with no letter or digit against either end. A space in
+/// `needle` stands for any run of white space that ends no line (items.id=1087 P1:
+/// "sort code").
 fn has_word(hay: &str, needle: &str) -> bool {
     let h = hay.as_bytes();
-    hay.match_indices(needle).any(|(i, m)| {
-        let end = i + m.len();
+    let mut words = needle.split(' ');
+    let first = words.next().unwrap_or("");
+    let rest: Vec<&str> = words.collect();
+    hay.match_indices(first).any(|(i, m)| {
+        let mut end = i + m.len();
+        for word in &rest {
+            let tail = &hay[end..];
+            let spaced = tail.trim_start_matches(is_inline_space);
+            if spaced.len() == tail.len() || !spaced.starts_with(word) {
+                return false;
+            }
+            end += tail.len() - spaced.len() + word.len();
+        }
         (i == 0 || !is_word_byte(h[i - 1])) && (end == h.len() || !is_word_byte(h[end]))
     })
 }
@@ -420,6 +476,14 @@ fn is_line_break(c: char) -> bool {
 /// White space that ends no line. It counts like a plain space (items.id=1087).
 fn is_inline_space(c: char) -> bool {
     c.is_whitespace() && !is_line_break(c)
+}
+
+/// `text` without `word` at its end when white space that ends no line stands
+/// before the word, and without that white space.
+fn strip_last_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.strip_suffix(word)?;
+    let kept = rest.trim_end_matches(is_inline_space);
+    (kept.len() < rest.len()).then_some(kept)
 }
 
 /// Whether two words belong to one written number: white space, a dash, at most one
@@ -450,22 +514,23 @@ fn joins(gap: &str) -> bool {
 fn breaks_thought(lower: &str, from: usize, to: usize) -> bool {
     let gap = &lower[from..to];
     let mut newlines = 0;
-    let bytes = gap.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\n' => newlines += 1,
-            b'.' | b'!' | b'?' => {
-                let abbreviation = b == b'.' && {
+    // Characters, not bytes: white space of any sort follows a full stop
+    // (items.id=1087 P1).
+    for (i, c) in gap.char_indices() {
+        match c {
+            '\n' => newlines += 1,
+            '.' | '!' | '?' => {
+                let abbreviation = c == '.' && {
                     let before = window(lower, (from + i).saturating_sub(8), from + i);
                     ["no", "nr", "num"]
                         .iter()
                         .any(|a| before.ends_with(a) && has_word(before, a))
                 };
-                if !abbreviation && bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace) {
+                if !abbreviation && gap[i + 1..].starts_with(char::is_whitespace) {
                     return true;
                 }
             }
-            _ if !b.is_ascii_whitespace() => newlines = 0,
+            _ if !c.is_whitespace() => newlines = 0,
             _ => {}
         }
         if newlines > 1 {
@@ -573,8 +638,9 @@ const NUMBER_TO_RING: [&str; 9] = [
 /// Where the value of an identity or account kind starts after its naming words.
 fn id_value_after(text: &str, lower: &str, label_end: usize) -> Option<usize> {
     let mut at = label_end;
+    let near = ahead(lower, label_end, NEAR_AFTER);
     while let Some((s, e)) = next_word(text.as_bytes(), at) {
-        if s - label_end > NEAR_AFTER || breaks_thought(lower, label_end, s) {
+        if s > near || breaks_thought(lower, label_end, s) {
             return None;
         }
         if is_id_value(text, s, e) {
@@ -592,19 +658,22 @@ fn id_value_after(text: &str, lower: &str, label_end: usize) -> Option<usize> {
 
 /// "X1234567 is my passport number", "X1234567 (passport)".
 fn id_value_before(lower: &str, label_start: usize) -> Option<usize> {
-    let mut before = window(lower, label_start.saturating_sub(NEAR_AFTER), label_start).trim_end();
+    let from = back(lower, label_start, NEAR_AFTER);
+    let mut before = lower[from..label_start].trim_end();
     if let Some(b) = before.strip_suffix('(') {
         before = b.trim_end();
     } else {
-        for owner in [" my", " your", " the", " his", " her", " their"] {
-            if let Some(b) = before.strip_suffix(owner) {
+        for owner in ["my", "your", "the", "his", "her", "their"] {
+            if let Some(b) = strip_last_word(before, owner) {
                 before = b;
                 break;
             }
         }
-        before = before.strip_suffix(" is")?.trim_end();
+        before = strip_last_word(before, "is")?.trim_end();
         // "X1234567, which is my ..."
-        before = before.strip_suffix(", which").unwrap_or(before);
+        before = strip_last_word(before, "which")
+            .and_then(|b| b.strip_suffix(','))
+            .unwrap_or(before);
     }
     let word_len = before
         .bytes()
@@ -617,7 +686,6 @@ fn id_value_before(lower: &str, label_start: usize) -> Option<usize> {
         return None;
     }
     // Its place in the text: the last occurrence before the label.
-    let from = floor_boundary(lower, label_start.saturating_sub(NEAR_AFTER));
     lower[from..label_start].rfind(tail).map(|i| from + i)
 }
 
@@ -743,8 +811,15 @@ fn phrase_end(text: &str, at: usize) -> Option<(usize, usize, bool)> {
     let lower_only = first.chars().all(char::is_lowercase);
     let (mut end, mut words, mut prose) = (at + first.len(), 1, false);
     while words < PHRASE_WORDS {
-        let gap = text[end..limit].len() - text[end..limit].trim_start_matches([' ', '\t']).len();
-        if gap == 0 || gap > 3 {
+        // Up to three characters of white space that ends no line; a lone '\r'
+        // ends the line too (items.id=1087 P1).
+        let rest = &text[end..limit];
+        let gap_text = &rest[..rest.len()
+            - rest
+                .trim_start_matches(|c| is_inline_space(c) && c != '\r')
+                .len()];
+        let gap = gap_text.len();
+        if gap == 0 || gap_text.chars().count() > 3 {
             break;
         }
         let (raw, word) = word_at(end + gap);
@@ -852,7 +927,12 @@ enum Secret {
 fn password_straight_after(text: &str, lower: &str, label_end: usize) -> Option<usize> {
     let tail = window(lower, label_end, label_end + VALUE_READ);
     let mut rest = tail.trim_start_matches(is_inline_space);
-    rest = rest.strip_prefix("to ").unwrap_or(rest);
+    if let Some(after) = rest.strip_prefix("to") {
+        let value = after.trim_start_matches(is_inline_space);
+        if value.len() < after.len() {
+            rest = value;
+        }
+    }
     let at = label_end + tail.len() - rest.len();
     // The value starts at `at` itself: a token on a later line is not it.
     let token = window(text, at, label_end + VALUE_READ)
@@ -868,6 +948,27 @@ fn password_straight_after(text: &str, lower: &str, label_end: usize) -> Option<
     ok.then_some(at)
 }
 
+/// The first connector in `rest` that joins a secret's name to its value, as (where
+/// it starts, where it ends): ':' or '=', or "is", "was" or "are" with white space
+/// that ends no line on both sides ("is" may also end its line). items.id=1087 P1.
+fn connector_in(rest: &str) -> Option<(usize, usize)> {
+    let marks = [":", "="]
+        .iter()
+        .filter_map(|m| rest.find(m).map(|i| (i, i + m.len())));
+    let words = ["is", "was", "are"].iter().filter_map(|&w| {
+        rest.match_indices(w).find_map(|(i, _)| {
+            let space = rest[..i]
+                .chars()
+                .next_back()
+                .filter(|&c| is_inline_space(c))?;
+            let after = rest[i + w.len()..].chars().next();
+            let ends = after.is_some_and(is_inline_space) || (w == "is" && after == Some('\n'));
+            ends.then_some((i - space.len_utf8(), i + w.len()))
+        })
+    });
+    marks.chain(words).min_by_key(|&(i, _)| i)
+}
+
 /// The value of a password, PIN or labelled key: after ':', '=', "is" or "was" on
 /// the same line (the next line when the connector ends it). A PIN may also follow
 /// its word directly. Returns where the value starts.
@@ -877,15 +978,11 @@ fn secret_value_after(text: &str, lower: &str, label_end: usize, what: Secret) -
             return Some(at);
         }
     }
-    let rest = window(lower, label_end, label_end + NEAR_AFTER);
+    let rest = &lower[label_end..ahead(lower, label_end, NEAR_AFTER)];
     let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
-    let connector = [":", "=", " is ", " was ", " is\n", " are "]
-        .iter()
-        .filter_map(|c| rest.find(c).map(|i| (i, c.trim_end())))
-        .filter(|&(i, _)| i <= line.len())
-        .min_by_key(|&(i, _)| i);
+    let connector = connector_in(rest).filter(|&(i, _)| i <= line.len());
     let mut at = match connector {
-        Some((i, c)) if !breaks_thought(lower, label_end, label_end + i) => label_end + i + c.len(),
+        Some((i, c_end)) if !breaks_thought(lower, label_end, label_end + i) => label_end + c_end,
         _ if what == Secret::Pin => label_end,
         _ => return None,
     };
@@ -901,7 +998,8 @@ fn secret_value_after(text: &str, lower: &str, label_end: usize, what: Secret) -
         Secret::Pin => pin_end(text, at, direct).is_some() && (!direct || at - label_end <= 8),
         Secret::Password => {
             // A quoted passphrase counts whatever its first word is.
-            let quoted = quoted_end(text, at).is_some_and(|end| text[at..end].contains(' '));
+            let quoted =
+                quoted_end(text, at).is_some_and(|end| text[at..end].contains(is_inline_space));
             quoted
                 || (3..=128).contains(&token.len())
                     && token.chars().any(char::is_alphanumeric)
@@ -918,8 +1016,9 @@ fn secret_value_after(text: &str, lower: &str, label_end: usize, what: Secret) -
 /// The three or four digits after a card security code's name.
 fn security_code_after(text: &str, lower: &str, label_end: usize) -> Option<usize> {
     let mut at = label_end;
+    let near = ahead(lower, label_end, NEAR_AFTER);
     while let Some((s, e)) = next_word(text.as_bytes(), at) {
-        if s - label_end > NEAR_AFTER || breaks_thought(lower, label_end, s) {
+        if s > near || breaks_thought(lower, label_end, s) {
             return None;
         }
         let w = &text.as_bytes()[s..e];
@@ -1150,16 +1249,22 @@ const KEY_PREFIXES: [(&str, usize); 17] = [
     ("AIza", 35),
 ];
 
+/// Where the words after "-----BEGIN" start when the word at `start` is that
+/// BEGIN: white space of any sort that ends no line follows it (items.id=1087 P1).
+fn key_header_words(text: &str, start: usize) -> Option<usize> {
+    let after = text[start..].strip_prefix("BEGIN")?;
+    let words = after.trim_start_matches(is_inline_space);
+    (words.len() < after.len() && text.as_bytes()[..start].ends_with(b"-----"))
+        .then_some(text.len() - words.len())
+}
+
 /// An API key or a private key block starting at the word at `start`.
 fn key_at(text: &str, start: usize) -> Option<usize> {
     let t = text.as_bytes();
     let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-    if t[start..].starts_with(b"BEGIN ") && t[..start].ends_with(b"-----") {
-        let line = &t[start..(start + 48).min(t.len())];
-        return line
-            .windows(11)
-            .any(|w| w == b"PRIVATE KEY")
-            .then_some(start + 6);
+    if let Some(words) = key_header_words(text, start) {
+        let line = window(text, words, start + 48);
+        return has_word(line, "PRIVATE KEY").then_some(words);
     }
     if start > 0 && part(t[start - 1]) {
         return None;
@@ -1247,11 +1352,8 @@ impl PhraseRun {
             && (self.valid || {
                 // "seed" and "phrase" are list words themselves, so the naming
                 // words may be the first of the run.
-                let before = window(
-                    lower,
-                    self.start.saturating_sub(PHRASE_LABEL_NEAR),
-                    self.start + PHRASE_LABEL_IN_RUN,
-                );
+                let before = &lower[back(lower, self.start, PHRASE_LABEL_NEAR)
+                    ..ahead(lower, self.start, PHRASE_LABEL_IN_RUN)];
                 words()
                     .file
                     .kinds
@@ -1423,7 +1525,7 @@ fn scan(text: &str, number_shapes: bool, found: &mut Findings, hits: Option<&mut
         // Shapes.
         if s >= shaped_to {
             let veto = || {
-                let before = window(&lower, s.saturating_sub(VETO_NEAR), s);
+                let before = &lower[back(&lower, s, VETO_NEAR)..s];
                 !has_word(before, "card")
                     && words
                         .file
@@ -1448,7 +1550,7 @@ fn scan(text: &str, number_shapes: bool, found: &mut Findings, hits: Option<&mut
             };
             if let Some((kind, end)) = shape {
                 out.count(kind, s, || {
-                    if kind == Kind::ApiKey && t[s..].starts_with(b"BEGIN ") {
+                    if kind == Kind::ApiKey && key_header_words(text, s).is_some() {
                         let dashes = t[..s].iter().rev().take_while(|&&b| b == b'-').take(5);
                         (s - dashes.count(), ends.key_block(text, s))
                     } else {
@@ -1488,11 +1590,8 @@ fn scan(text: &str, number_shapes: bool, found: &mut Findings, hits: Option<&mut
                     .or_else(|| id_value_before(&lower, s))
                     .filter(|_| {
                         !label.needs_bank_words || {
-                            let near = window(
-                                &lower,
-                                s.saturating_sub(BANK_WORDS_NEAR),
-                                end + BANK_WORDS_NEAR,
-                            );
+                            let near = &lower[back(&lower, s, BANK_WORDS_NEAR)
+                                ..ahead(&lower, end, BANK_WORDS_NEAR)];
                             words.file.bank_words.iter().any(|w| has_word(near, w))
                         }
                     }),
@@ -1522,19 +1621,22 @@ fn scan(text: &str, number_shapes: bool, found: &mut Findings, hits: Option<&mut
     }
 }
 
-/// Where `label` ends if it is written at `at`: whole words, any run of spaces or a
-/// line break between them, a plural or possessive 's' allowed.
+/// Where `label` ends if it is written at `at`: whole words, any run of white space
+/// (line breaks included), '_' or '-' between them, a plural or possessive 's'
+/// allowed.
 fn label_end(lower: &str, at: usize, label: &str) -> Option<usize> {
     let t = lower.as_bytes();
     let mut i = at;
     for b in label.bytes() {
         match b {
+            // Any white space, as many as eight characters (items.id=1087 P1).
             b' ' => {
-                let spaces = t[i..]
-                    .iter()
+                let spaces: usize = lower[i..]
+                    .chars()
                     .take(8)
-                    .take_while(|c| c.is_ascii_whitespace() || **c == b'_' || **c == b'-')
-                    .count();
+                    .take_while(|&c| c.is_whitespace() || c == '_' || c == '-')
+                    .map(char::len_utf8)
+                    .sum();
                 if spaces == 0 {
                     return None;
                 }
@@ -1715,10 +1817,19 @@ pub fn locate_all(text: &str) -> Vec<Hit> {
 /// What a saved fact holds: its value read as text, and what its label says it is.
 pub fn check_fact(label: &str, value: &str) -> Findings {
     let words = words();
-    let label = label
+    // Any white space is a space (items.id=1087 P1).
+    let label: String = label
         .to_lowercase()
         .replace('\u{2019}', "'")
-        .replace(['_', '-'], " ");
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || c == '_' || c == '-' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
     let number_shapes = has_word(&label, "card")
         || !words
             .file
