@@ -173,13 +173,27 @@ pub(crate) async fn provider_updates(
     let used = updates_store::used_models_conn(conn, user_id, pid)
         .await
         .map_err(|e| internal("used models", e))?;
-    let baselines: BTreeMap<String, ModelTerms> = updates_store::baselines_conn(conn, pid)
+    let mut baselines: BTreeMap<String, ModelTerms> = updates_store::baselines_conn(conn, pid)
         .await
         .map_err(|e| internal("baselines", e))?
         .into_iter()
         // A baseline that cannot be read gives no summary; the gate asks for it.
         .filter_map(|(m, text)| serde_json::from_str(&text).ok().map(|t| (m, t)))
         .collect();
+    // Task 229: with no baseline the gate judges a model against its own newest
+    // agreed terms (consent_terms rule 6), so the summary does too, never
+    // against its row as it is now. Newest first: the first one stays.
+    let agreed: Vec<ConsentDocument> = store::live_agreements_conn(conn, pid)
+        .await
+        .map_err(|e| internal("agreements", e))?
+        .iter()
+        .filter_map(|a| ConsentDocument::read(a.document.as_deref(), &a.attributes_hash))
+        .collect();
+    for d in &agreed {
+        baselines
+            .entry(d.model.model_id.clone())
+            .or_insert_with(|| d.model.clone());
+    }
     let choices = updates_store::choices_conn(conn, pid)
         .await
         .map_err(|e| internal("choices", e))?;
@@ -192,8 +206,18 @@ pub(crate) async fn provider_updates(
     });
     Ok(found
         .into_iter()
-        .filter_map(|u| {
+        .filter_map(|mut u| {
             let to = cat.models.iter().find(|m| m.model_id == u.to_model)?;
+            // A used model never agreed to nor used has no terms of its own to
+            // compare with: as for any new model (rule 7), the new version's
+            // privacy must be no worse than some agreed model's, else it needs
+            // the tick.
+            if u.kind == UpdateKind::NewVersion && !baselines.contains_key(&u.from_model) {
+                let new = cat.rows().model_terms(to);
+                if agreed.iter().all(|d| new.privacy_worse_than(&d.model)) {
+                    u.privacy_worse = true;
+                }
+            }
             let hash = cat.rows().document(to).hash();
             Some((u, hash))
         })

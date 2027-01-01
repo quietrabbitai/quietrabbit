@@ -549,3 +549,57 @@ async fn update_or_accept_never_agrees_to_worse_provider_terms() {
     })
     .await;
 }
+
+/// Task 229: with no baseline for the model in use (a selection older than
+/// items.id=731's baselines), the old side of a summary is what the person
+/// agreed to for it, as the gate judges it, never its row as it is now. Here
+/// the provider made both the old model and its new version train on what is
+/// sent: against the agreement that is worse privacy, which needs its tick,
+/// and the old model's own change is a summary of its own.
+#[tokio::test]
+async fn with_no_baseline_the_old_side_is_the_agreement_not_the_row() {
+    with_conn(|mut conn| async move {
+        let (mut cat, replaces) = catalog(PAID);
+        using_old(&mut conn, &cat).await;
+        sqlx::query("DELETE FROM model_baseline")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        cat.models[0].trains_on_data_override = Some(true);
+        cat.models[1].trains_on_data_override = Some(true);
+        let (gate, _) = crate::spend::consent_check::judge(&mut conn, cat.rows(), &cat.models[0])
+            .await
+            .unwrap();
+        assert_eq!(
+            gate,
+            crate::spend::consent_terms::Verdict::Ask(
+                crate::spend::consent_terms::AskReason::ModelPrivacy
+            )
+        );
+        let listed = provider_updates(&mut conn, USER, &cat, &replaces)
+            .await
+            .unwrap();
+        let (version, hash) = listed
+            .iter()
+            .find(|(u, _)| u.kind == UpdateKind::NewVersion)
+            .expect("the newer version is listed");
+        assert!(version.privacy_worse, "{version:?}");
+        assert!(
+            listed.iter().any(|(u, _)| u.kind == UpdateKind::OwnChange),
+            "the stopped model has a summary to answer: {listed:?}"
+        );
+        let count = consents(&mut conn).await;
+        let got = respond_impl(
+            &mut conn,
+            USER,
+            &cat,
+            &replaces,
+            &req(&cat, "update", Some(hash.clone()), false),
+            at(),
+        )
+        .await;
+        assert_eq!(got.unwrap_err(), "privacy_tick_required");
+        assert_eq!(consents(&mut conn).await, count, "nothing written");
+    })
+    .await;
+}
