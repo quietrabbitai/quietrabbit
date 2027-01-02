@@ -66,6 +66,7 @@ const requests: Request[] = []
 const answers: string[] = []
 let nonce = 0
 let refuseAnswer = false
+let settingsError: string | null = null
 
 const ok = <T>(data: T) => Promise.resolve({ status: 'ok' as const, data })
 const err = (error: string) => Promise.resolve({ status: 'error' as const, error })
@@ -78,11 +79,14 @@ const commands = {
   listFocuses: () => ok(Object.keys(stored).map(info)),
   getFocusLaunchConfig: (id: string) =>
     id in NAMES ? ok({ focus_id: id, display_name: NAMES[id] }) : err('invalid_focus_id'),
-  getFocusSettings: (_persona: string, id: string) => ok({
-      settings: info(id),
-      usable_values: LADDER.slice(0, usable[id]),
-      is_web_search_choice: id === 'quiet-rabbit-chat',
-    }),
+  getFocusSettings: (_persona: string, id: string) =>
+    settingsError !== null
+      ? err(settingsError)
+      : ok({
+          settings: info(id),
+          usable_values: LADDER.slice(0, usable[id]),
+          is_web_search_choice: id === 'quiet-rabbit-chat',
+        }),
   updateFocusSettings: (request: Request) => {
     requests.push(request)
     const [from, to] = [stored[request.focus_id], request.max_permitted_tier]
@@ -531,6 +535,25 @@ for (const answer of ['Cancel', 'Confirm']) {
   assert.ok(focused === box(), 'the focus goes back to the checkbox')
 }
 assert.equal(stored[CHAT], 'anonymous_required')
+
+// Settings that cannot be opened: the sentence for a Focus whose own limit cannot be
+// read stands alone, any other error keeps its introduction.
+await press('Quiet Rabbit Chat')
+for (const [error, text] of [
+  ['focus_limit_unavailable', "Couldn't open this Focus's settings just now. Try again."],
+  ['not_found', 'Could not load Focus settings: not_found'],
+]) {
+  settingsError = error
+  await press('Writing Assistant')
+  const alerts = all(container, (n) => n.attributes.role === 'alert')
+  assert.deepEqual(
+    alerts.map((n) => n.textContent),
+    [text],
+  )
+  assert.equal(byTag('SELECT').length, 0, 'nothing to choose')
+  await press('Writing Assistant')
+}
+settingsError = null
 
 await act(() => root.unmount())
 assert.deepEqual(errors, [], 'React reported no error')

@@ -222,7 +222,10 @@ export function FocusSettingsControls({
   }
 
   if (loadError) {
-    return <p role="alert">{t('navShell.focusSettings.loadError', { message: sharedErrorText(t, loadError) })}</p>
+    const message = sharedErrorText(t, loadError)
+    // This one is a whole sentence about the settings already.
+    const alone = loadError === 'focus_limit_unavailable'
+    return <p role="alert">{alone ? message : t('navShell.focusSettings.loadError', { message })}</p>
   }
   if (!view) {
     return <p>{t('navShell.focusSettings.loading')}</p>
