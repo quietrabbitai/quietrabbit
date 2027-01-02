@@ -25,7 +25,10 @@ pub struct Owner {
 /// A line shown in place of a search. Nothing can be answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
+    /// The setting turns searches off.
     LocalOnly,
+    /// The setting could not be read, so whether they are off is not known.
+    SettingUnreadable,
     CheckNotReady,
     CheckFailed,
 }

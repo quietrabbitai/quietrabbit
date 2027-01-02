@@ -230,6 +230,9 @@ export function SearchCard({ personaId, contextKey }: SearchCardProps) {
       )}
 
       {card?.kind === 'local_only' && <p>{t('navShell.webSearch.localOnly')}</p>}
+      {card?.kind === 'setting_unreadable' && (
+        <p>{t('navShell.webSearch.settingUnreadable')}</p>
+      )}
       {card?.kind === 'check_not_ready' && <p>{t('navShell.webSearch.checkNotReady')}</p>}
       {card?.kind === 'check_failed' && <p>{t('navShell.webSearch.checkFailed')}</p>}
 

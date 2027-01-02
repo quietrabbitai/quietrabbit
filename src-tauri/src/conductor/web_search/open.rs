@@ -15,7 +15,7 @@ use std::pin::Pin;
 use super::address::{clean_query, search_address, QueryError};
 use super::approval::{Answer, Card, Choice, Notice, Owner, Pending, WebSearchStore};
 use super::check::Classifier;
-use super::detect::{card_for, search_allowed, Sources};
+use super::detect::{card_for, held_back, Sources};
 use crate::conductor::privacy::{gate3, high_risk};
 use crate::provider_credentials::opener::UrlOpener;
 
@@ -46,6 +46,8 @@ pub enum WebSearchError {
     NotWaiting,
     #[error("web_search_local_only")]
     LocalOnly,
+    #[error("web_search_setting_unreadable")]
+    SettingUnreadable,
     #[error("web_search_record_failed")]
     RecordFailed,
     #[error("web_search_empty")]
@@ -105,8 +107,11 @@ pub async fn answer(
         } => (text, included_private),
     };
     // The setting may have changed since the card went up.
-    if !search_allowed(sources.ceiling().await) {
-        return Err(WebSearchError::LocalOnly);
+    if let Some(notice) = held_back(sources.ceiling().await) {
+        return Err(match notice {
+            Notice::SettingUnreadable => WebSearchError::SettingUnreadable,
+            _ => WebSearchError::LocalOnly,
+        });
     }
     let address = search_address(&query).map_err(|_| WebSearchError::NotWaiting)?;
     let event = if included_private {
@@ -143,10 +148,9 @@ pub async fn edit(
         QueryError::TooLong => WebSearchError::TooLong,
         QueryError::Empty | QueryError::BadAddress => WebSearchError::Empty,
     })?;
-    let card = if search_allowed(sources.ceiling().await) {
-        card_for(&query, true, sources, classifier).await
-    } else {
-        Card::Notice(Notice::LocalOnly)
+    let card = match held_back(sources.ceiling().await) {
+        Some(notice) => Card::Notice(notice),
+        None => card_for(&query, true, sources, classifier).await,
     };
     let pending = Pending {
         run_id,
@@ -564,16 +568,41 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn local_only_and_unreadable_ceiling_open_nothing() {
-        for ceiling in [Some(ExternalAccess::LocalOnly), None] {
+        for (ceiling, error) in [
+            (Some(ExternalAccess::LocalOnly), WebSearchError::LocalOnly),
+            (None, WebSearchError::SettingUnreadable),
+        ] {
             let mut rig = Rig::new();
             rig.sources.ceiling = ceiling;
             let id = rig.put(plain());
-            assert_eq!(
-                rig.answer(&owner(), &id, Choice::Search).await,
-                Err(WebSearchError::LocalOnly)
-            );
+            assert_eq!(rig.answer(&owner(), &id, Choice::Search).await, Err(error));
             assert!(rig.opened().is_empty());
             assert!(rig.events.lock().unwrap().is_empty());
+        }
+    }
+
+    /// An edit made while the setting is off, or cannot be read, becomes that line and
+    /// no offer.
+    #[tokio::test]
+    async fn an_edit_under_local_only_or_an_unreadable_ceiling_offers_nothing() {
+        for (ceiling, notice) in [
+            (Some(ExternalAccess::LocalOnly), Notice::LocalOnly),
+            (None, Notice::SettingUnreadable),
+        ] {
+            let mut rig = Rig::new();
+            rig.sources.ceiling = ceiling;
+            let id = rig.put(plain());
+            let card = edit(
+                &rig.store,
+                &owner(),
+                &id,
+                "silver price",
+                &rig.sources,
+                &filter(),
+            )
+            .await;
+            assert_eq!(card, Ok(Card::Notice(notice)));
+            assert!(rig.opened().is_empty());
         }
     }
 

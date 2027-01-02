@@ -1351,7 +1351,7 @@ export const commands = {
 	/**  The card waiting in this chat, if any. */
 	getWebSearchCard: (personaId: string, contextKey: string) => typedError<
 /**  Nothing private was found. */
-{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "check_not_ready" } | { kind: "check_failed" } | null, string>(__TAURI_INVOKE("get_web_search_card", { personaId, contextKey })),
+{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "setting_unreadable" } | { kind: "check_not_ready" } | { kind: "check_failed" } | null, string>(__TAURI_INVOKE("get_web_search_card", { personaId, contextKey })),
 	/**  Answer an offer. A search opens in DuckDuckGo in the system browser. */
 	answerWebSearch: (personaId: string, contextKey: string, searchId: string, choice: WebSearchChoice) => typedError<WebSearchResult, string>(__TAURI_INVOKE("answer_web_search", { personaId, contextKey, searchId, choice })),
 	/**  The user's own wording of an offered search: checked again and offered anew. */
@@ -4602,7 +4602,7 @@ export type WarningTier = "none" | "notice" | "strong";
  */
 export type WebSearchCard = 
 /**  Nothing private was found. */
-{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "check_not_ready" } | { kind: "check_failed" };
+{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "setting_unreadable" } | { kind: "check_not_ready" } | { kind: "check_failed" };
 
 /**  The button pressed. */
 export type WebSearchChoice = "search" | "cleaned" | "as_written" | "cancel";

@@ -16,6 +16,8 @@ DuckDuckGo in the system browser. QR reads and stores no results. No key, accoun
   card. web-search-card (persona_id, context_key, no text) tells the webview to fetch it.
 - ON OR OFF. The ceiling is the stored max_permitted_tier of this Focus (search_allowed), not its own limit,
   which is local. The person sets it in Your Focuses, "Offer web searches" (OFFER_VALUES, items.id=580 with 400).
+  One that can't be read stops the search too, with its own line (detect::held_back, all three places): never
+  say "turned off" when that is not known.
 - DETECTION MODEL. The model that wrote the reply, and only if it is in intent::CALIBRATED_MODELS
   (llama3.1:8b) with no provider id. Any other or unknown model: nothing, silently. Never load a second
   model. Same num_ctx as the reply, or Ollama reloads. Adding a model or changing PROMPT needs the

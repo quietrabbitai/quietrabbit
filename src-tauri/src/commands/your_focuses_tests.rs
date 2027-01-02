@@ -262,6 +262,33 @@ mod your_focuses {
         }
     }
 
+    /// A missing settings row is a setting that cannot be read: no search is offered, and
+    /// the line does not say that searches are turned off.
+    #[tokio::test]
+    async fn a_missing_settings_row_is_not_called_turned_off() {
+        use crate::conductor::web_search::approval::Notice;
+        use crate::conductor::web_search::detect::{self, held_back, DbSources, Sources};
+        let _env = setup().await;
+        persona(&_env.pool).await;
+        let sources = DbSources {
+            pool: _env.pool.clone(),
+            user_id: USER_ID.to_owned(),
+            persona_id: PERSONA_ID.to_owned(),
+            key_hex: zeroize::Zeroizing::new(key_hex(&MASTER_KEY).to_string()),
+        };
+        assert_eq!(held_back(sources.ceiling().await), None);
+        sqlx::query("DELETE FROM focus_settings WHERE persona_id = ? AND focus_id = ?")
+            .bind(PERSONA_ID)
+            .bind(detect::FOCUS_ID)
+            .execute(&_env.pool)
+            .await
+            .expect("row removed");
+        assert_eq!(
+            held_back(sources.ceiling().await),
+            Some(Notice::SettingUnreadable)
+        );
+    }
+
     /// The list shows a settings row when its id is a Focus. Every row a new Persona
     /// starts with is one and has a name, except Cloud Chat's settings key: nothing
     /// acts on its value, so the list must not offer it.
