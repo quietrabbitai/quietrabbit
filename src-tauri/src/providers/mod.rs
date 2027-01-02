@@ -8,6 +8,8 @@ pub mod hosted_client;
 pub mod hosted_stream;
 pub mod library_model_name;
 pub mod local_model_reconcile;
+// items.id=753: the local models the app uses, by role, from one shipped file.
+pub mod local_models;
 #[cfg(test)]
 pub(crate) mod loopback_test_server;
 pub mod model_speed;
