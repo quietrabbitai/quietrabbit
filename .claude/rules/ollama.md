@@ -285,6 +285,14 @@ mismatch (ollama_client verify_pulled_model); if the list cannot be read the ins
 stays and the model is not marked installed. The OCR model is not curated and has no providers row; it is
 pulled only by download_image_reader_model (items.id=1090; see image-text.md).
 
+MAC BUILDS AND RENAMES (items.id=1105). One library name can hold a second build that only Apple chip
+Macs pick (MLX, another digest): check each name for one BEFORE pinning it, and again at a pin bump of
+Ollama. The rule and the state of each name stand at the pins. A name that changes for this goes into
+RENAMED_MODELS: providers/local_model_reconcile.rs carry_renamed then gives a copy on disk its new name
+at the next start (/api/copy, check of the digest, /api/delete of the old name), with no download. Run
+against a real 0.40.19 server with made-up files on Linux, 2027-01-02: both names show one digest, the
+files stay when the old name goes, and go with the last name.
+
 ## Cut-off answers (items.id=1028, NET-9)
 An answer with done_reason "length" (stopped at num_predict or the context window) is
 CompletionStatus::Truncated on /api/generate and /api/chat, never Complete. The Writing Assistant

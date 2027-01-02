@@ -1318,6 +1318,33 @@ impl OllamaClient {
         }
     }
 
+    /// Gives a renamed model on disk its new name (`/api/copy`, items.id=1105).
+    /// Only the name is written: both names then point at the same files, so
+    /// nothing is downloaded and no space is used. The names come from
+    /// `curated_models::RENAMED_MODELS` and nowhere else. The caller checks the
+    /// digest under the new name.
+    pub async fn copy_renamed(
+        &self,
+        renamed: &crate::providers::curated_models::RenamedModel,
+    ) -> Result<(), OllamaModelError> {
+        let Some(base) = trusted_base_url() else {
+            return Err(OllamaModelError::SidecarUntrusted);
+        };
+        let resp = self
+            .health_client
+            .post(format!("{base}/api/copy"))
+            .json(&serde_json::json!({ "source": renamed.was, "destination": renamed.now }))
+            .send()
+            .await
+            .map_err(send_failure)?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(OllamaModelError::UnexpectedStatus { status, body })
+    }
+
     /// Efficiency review item 5: unload every model the sidecar holds in
     /// memory, so the last account's prompt context (the KV cache) does not
     /// stay in RAM after a lock, a logout or a change of account. Ollama's
