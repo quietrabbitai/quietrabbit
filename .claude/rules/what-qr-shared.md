@@ -30,8 +30,9 @@ Library screen after Chat History (HistoryScreen.tsx). Placeholder copy under na
   raw field names never cross it. Placement: Sent, KeptBack, Choice, Hidden (background checks, behind "Show
   background checks"), Excluded (tier 1: provenance_cross_persona_omitted). Rulings: gate3_source_spans_unreviewed
   and voice_profile_contamination are KeptBack; gate2_contamination_detected is Hidden (the reply is kept and
-  flagged, executor reply_gate2); output_scan_full is KeptBack only when override_declined, else Hidden; the other
-  output_scan_* are Hidden; gate3_consent_pending (a writer the first deck missed) is Hidden. A test scans the
+  flagged, executor reply_gate2); an output_scan_* row is KeptBack only when its
+  action_id starts with clipboard-copy- and override_declined = 1 (a refusal of the old Library copy, all six
+  events), else Hidden; nothing writes new ones (items.id=1086); gate3_consent_pending (a writer the first deck missed) is Hidden. A test scans the
   writers' source for every event type and fails on one the deck does not list, so a NEW WRITER NEEDS A DECK ROW,
   a sentence key in sharedLogFormat.ts sentenceKey() and a string under navShell.shared.sentence. A frontend test
   reads the Rust deck so a key the backend can send but the frontend cannot translate fails.
@@ -80,8 +81,8 @@ Library screen after Chat History (HistoryScreen.tsx). Placeholder copy under na
   the gate3 rows carry the same provider as the gate1_pass row (unit 1: Gate3Scanner.provider_id, API Chat's
   bound destination). Step 13 and the copy review write None (the destination is not selected yet / there is
   none); Step 13 fires only after an external step, so its row shares that step's action and counts once.
-  Rows written before unit 1 keep provider None and the fallback wording. The four output_scan writers write
-  None on purpose (no send, Hidden rows).
+  Rows written before unit 1 keep provider None and the fallback wording. The old output_scan rows
+  hold None on purpose (no send); nothing writes them now (items.id=1086).
 - MEASURED (synthetic, in memory, 1e5 rows shaped as sends, three actions to a run, same machine and parsing):
   30-day window 151 ms against 174 ms for the pre-change statement, everything 558 ms against 625 ms; the
   window gives 13.9k action rows and 26 groups; a heavy 66-group month is 16121 bytes of JSON, unchanged in

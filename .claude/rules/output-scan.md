@@ -17,8 +17,9 @@ Two reads that keyed off the run ceiling, and three gaps found with them, built 
   HIGHER tier gets FEWER scopes, so the ceiling slice is a subset of a tier-1 slice; its only reader is
   the local render (the external one inserts an empty string, items.id=882). The tier was left as the
   ceiling on purpose (a tier-1 slice would widen what a local step sees, ruled out). (2) scan_output:
-  execution_tier reaches only the disclosure row; the block decision is the Privacy Filter result, or
-  without it the severity (output_scan.rs legacy path), never the tier. A test pins that.
+  NO CALLER SINCE items.id=1086. A finished reply or a new version is saved without a scan; text is
+  reviewed when it leaves (copy review, outbound review). output_scan.rs stays, tested; in it the tier
+  reaches only the disclosure row, never the block decision.
 - TOKEN SHAPE AT LOAD (declared_inputs::lint_with, OutputVarNotTokenShaped, both loaders). Every
   recorded variable (ordinary output_var, block handler, render row, store writer's published variable) must
   be [a-z_][a-z0-9_]*. Before this the renderer resolved `{Draft}` (substitute_once looks up ANY
@@ -47,8 +48,8 @@ Two reads that keyed off the run ceiling, and three gaps found with them, built 
   records 1.
 - KNOWN GAP, SEVERITY LOST THROUGH A LOCAL STEP (characterized, not fixed). Gate 3 reads the record of the
   step it JUST completed, never output_sensitivity() or the track's sensitivity_ceiling (a scan pins that
-  executor.rs never names the ceiling); output_sensitivity() is read only at output creation (the legacy
-  output scan and the output's label). For A (local, severity 3) -> C (local, reads A's variable) -> B
+  executor.rs never names the ceiling); output_sensitivity() is read only at output creation (the
+  output's label). For A (local, severity 3) -> C (local, reads A's variable) -> B
   (external): no Gate 3 at A (next tier 1 is not above 1); at C Gate 3 runs on C's reply with C's own
   severity, 1, because a step's severity comes from the PersonalTrack fields its template names, not from the
   variables it consumed, so the legacy gate approves what it would block at severity 3; the outbound review
@@ -58,10 +59,8 @@ Two reads that keyed off the run ceiling, and three gaps found with them, built 
   scan (raised in the review, or removed when not_permitted), within its text-match limits; the severity
   label is still lost.
   PRODUCER-SEVERITY INHERITANCE (rule 1 of handoff_render::inherit_from_inputs, for external model steps) is
-  DEFERRED: an inherited 3 or 4 would block at Gate 3 (legacy) or force High review (Privacy Filter), label
-  the output medical or financial and let the legacy output scan block export, so it needs its own decision.
-- SCAN TIER. output() passes lifecycle::highest_tier_used (the highest routing_tier_used over the track, 1
-  when no step ran, clamped to 1..3) as scan_output's execution_tier; it was the Focus ceiling.
+  DEFERRED: an inherited 3 or 4 would block at Gate 3 (legacy) or force High review (Privacy Filter), and label
+  the output medical or financial, so it needs its own decision.
 - PERSONA SLICE ONLY WHEN NAMED. assemble_persona_context (both call sites: run start and
   rehydrate_focus_run) returns an empty string unless steps_name_persona_context finds {persona_context} in a
   step's own template; no shipped Focus names it, so no shipped run reads the persona's memory stores for it.
@@ -91,8 +90,8 @@ stops if all content kept private").
   existing arms; later chunks are not scanned and nothing partial is ever sent. Measured with the
   real filter: 16 KiB 1.4 s, 20 KiB 2.5 s, 24 KiB 2.8 s, 32 KiB 4.3 s, 48 KiB 7.2 s; 128 KiB in 9
   chunks 11.9 s (432 of 432 seeded emails found, none twice). The user waits about 12 to 20 s for
-  a prompt near the cap, per review. PF_TIMEOUT_SECS is unchanged. output_scan.rs uses the same
-  classify_chunked and cap (items.id=935): over the cap a Full scan blocks with
+  a prompt near the cap, per review. PF_TIMEOUT_SECS is unchanged. output_scan.rs (no caller, items.id=1086) uses the
+  same classify_chunked and cap (items.id=935): over the cap a Full scan blocks with
   output_scan_too_long and pf_error set, so it is scanned again later rather than cached as a
   permanent block; Light never blocks.
 - F13, REVIEW REUSE (step_review::ReviewReuse). A FINAL step_reviews row is reused only when THIS

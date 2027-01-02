@@ -74,8 +74,8 @@ selection and before Gate 1, through `derive_treatment(ctx, resolver_req, &selec
      stored_tier <= abstraction_tier). A resumed external step, resolved or ordinary, therefore
      parks on floor consent again until the user saves the preference. Existing behaviour,
      left alone; the hosted pick matches it.
-  2. Two run-level reads did key off the Focus ceiling, not the pick (items.id=922 re-checked
-     both: neither leaks). scan_output at output creation now logs the highest tier a step used.
+  2. One run-level read keys off the Focus ceiling, not the pick (items.id=922 re-checked it: no
+     leak; the other, the scan at output creation, is gone with items.id=1086).
      The persona_context memory slice is still assembled at the Focus's max tier (a LOWER tier
      gets MORE scopes, so the ceiling slice is strict, and its only reader is the local render),
      but only when a step names {persona_context}. See "Persona context, the output scan and
