@@ -671,7 +671,7 @@ mod tests {
         let fixture = fixture_profile();
         store_profile(&pool, &fixture).await;
 
-        let reused = get_or_detect(&pool).await;
+        let reused = detect_in_own_session(&pool).await;
         assert_eq!(reused.ram_mb, fixture.ram_mb);
         assert_eq!(reused.cpu_cores, fixture.cpu_cores);
         assert_eq!(reused.primary_gpu, fixture.primary_gpu);
@@ -716,7 +716,7 @@ mod tests {
         // panicking on empty-string JSON parse -- runs against this
         // machine's real hardware, so only RAM/CPU (always present) are
         // asserted, not any specific GPU outcome.
-        let profile = get_or_detect(&pool).await;
+        let profile = detect_in_own_session(&pool).await;
         assert!(profile.ram_mb > 0);
         assert!(profile.cpu_cores > 0);
 
@@ -724,6 +724,15 @@ mod tests {
             Some(v) => std::env::set_var("QR_DATA_ROOT", v),
             None => std::env::remove_var("QR_DATA_ROOT"),
         }
+    }
+
+    /// get_or_detect as at an app start: with a memo of its own. The real one
+    /// (SESSION_PROFILE) is shared by every test of the process, so where the
+    /// reading is not Complete (an OS or a runner with no reader) the first test
+    /// fills it and the others get its profile, with nothing stored in their pool.
+    async fn detect_in_own_session(pool: &sqlx::SqlitePool) -> HardwareProfile {
+        let memo = tokio::sync::Mutex::const_new(None);
+        get_or_detect_with(pool, &memo, detect).await
     }
 
     async fn pool_for_cache_test() -> sqlx::SqlitePool {
@@ -763,7 +772,7 @@ mod tests {
         )
         .await;
 
-        let profile = get_or_detect(&pool).await;
+        let profile = detect_in_own_session(&pool).await;
         assert_eq!(profile.profile_version, PROFILE_VERSION);
         assert_ne!(profile.ram_mb, 17_179, "must be a fresh detection");
 
@@ -795,7 +804,7 @@ mod tests {
         stale.profile_version = PROFILE_VERSION + 1;
         put_raw_cache(&pool, &serde_json::to_string(&stale).unwrap()).await;
 
-        let profile = get_or_detect(&pool).await;
+        let profile = detect_in_own_session(&pool).await;
         assert_eq!(profile.profile_version, PROFILE_VERSION);
         assert_ne!(profile.ram_mb, stale.ram_mb);
 
