@@ -16,6 +16,8 @@ export function webSearchErrorText(t: T, code: string): string {
       return t('navShell.webSearch.errorNotWaiting')
     case 'web_search_local_only':
       return t('navShell.webSearch.localOnly')
+    case 'web_search_setting_unreadable':
+      return t('navShell.webSearch.settingUnreadable')
     case 'web_search_record_failed':
       return t('navShell.webSearch.errorRecordFailed')
     case 'web_search_too_long':
@@ -48,7 +50,8 @@ export function offersSearch(kind: string): boolean {
 }
 
 /** items.id=696 follow-up: what the card keeps of an accepted edit when the
- *  edit's answer is a notice that offers nothing (local only, or the check
+ *  edit's answer is a notice that offers nothing (local only, the setting
+ *  unreadable, or the check
  *  not ready or failed): the edited text, as after a refusal. An offer shows
  *  the edited search itself, so nothing is kept beside it. */
 export function editKeptWithCard(kind: string, edited: string): string | null {

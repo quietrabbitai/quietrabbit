@@ -239,6 +239,7 @@ mod tests {
             store_op: None,
             and_guards: Vec::new(),
             requirement: None,
+            writing_model: crate::conductor::tokens::WritingModel::NotAsked,
         }
     }
 

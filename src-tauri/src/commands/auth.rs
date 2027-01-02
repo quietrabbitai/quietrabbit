@@ -1297,6 +1297,8 @@ struct RecoverySummary {
     runs_demoted: u64,
     /// History entries made for chats that had none (items.id=1079).
     chats_filed: u64,
+    /// Replies the app was closed in that now say so (items.id=1105).
+    replies_finished: u64,
     /// Parked runs whose snapshots had expired and were cancelled (items.id=681).
     runs_expired: u64,
     /// Personas not attempted because the loop stopped early (session no
@@ -1392,6 +1394,22 @@ async fn recover_interrupted_runs(
         match filed {
             Ok(n) => summary.chats_filed += n,
             Err(e) => log::warn!("finish_login: couldn't file chats for persona={persona_id}: {e}"),
+        }
+        // items.id=1105: then the reply rows the app was closed in, by the rule every
+        // other ending goes through. After the demote, so a run it paused counts as
+        // ended. Best effort.
+        match crate::commands::messages::finish_cut_off_replies(
+            user_id,
+            persona_id,
+            key_hex,
+            || recovery_stop_reason(user_id, key_epoch).is_some(),
+        )
+        .await
+        {
+            Ok(n) => summary.replies_finished += n,
+            Err(e) => {
+                log::warn!("finish_login: couldn't finish replies for persona={persona_id}: {e}")
+            }
         }
         // items.id=681: one expiry pass right after the demote, so a run a crash
         // paused long ago does not wait for the first hourly tick. Best effort; a
@@ -1577,7 +1595,8 @@ fn spawn_interrupted_run_recovery(
         let summary = recover_interrupted_runs(&user_id, &key_hex, key_epoch, &persona_ids).await;
         log::info!(
             "finish_login: interrupted-run recovery for user={user_id} took {} ms: {} personas \
-             done, {} deferred, {} failed, {} skipped, {} runs paused, {} chats filed, {} parked runs expired",
+             done, {} deferred, {} failed, {} skipped, {} runs paused, {} chats filed, {} replies \
+             finished, {} parked runs expired",
             started.elapsed().as_millis(),
             summary.personas_done,
             summary.personas_deferred,
@@ -1585,6 +1604,7 @@ fn spawn_interrupted_run_recovery(
             summary.personas_skipped,
             summary.runs_demoted,
             summary.chats_filed,
+            summary.replies_finished,
             summary.runs_expired
         );
         log_blob_sweep(&summary);
@@ -4904,6 +4924,86 @@ mod tests {
         )
         .await
         .unwrap());
+    }
+
+    /// items.id=1105: a login finishes the reply the app was closed in. The rule is
+    /// tested in commands/crisis_reply_tests.rs; this is that the login runs it, also
+    /// for a run that the same login then expires.
+    #[tokio::test]
+    async fn a_login_finishes_the_reply_the_app_was_closed_in() {
+        use crate::commands::messages::GENERIC_FAILURE_MESSAGE;
+        use crate::persistence::message_store;
+
+        let _env = setup().await;
+        let app = mock_app_with_registry(_env.pool.clone());
+        let registry = app.state::<KeyRegistry>();
+        let (user_id, key_hex, _) = first_login(&app).await;
+        let mut seeded = Vec::new();
+        // crisis.rs's own firing sentence, and an ordinary one. The first run is past
+        // its retention, so this login also expires it.
+        for (message, days) in [
+            (
+                "I'm going to kill myself tonight, I can't do this anymore.",
+                60,
+            ),
+            ("Please draft a note to my neighbour.", 1),
+        ] {
+            let (persona_id, run_id) =
+                seed_persona_with_stale_run(&_env.pool, &user_id, &key_hex, None).await;
+            let mut conn = outputs_conn(&user_id, &persona_id, &key_hex).await;
+            sqlx::query(
+                "UPDATE focus_runs SET started_at = ?, context_key = 'chat-c' WHERE id = ?",
+            )
+            .bind((chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339())
+            .bind(&run_id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+            for (sender, content, run) in [
+                ("user", message, None),
+                ("assistant", "", Some(run_id.as_str())),
+            ] {
+                message_store::save_message(
+                    &user_id,
+                    &persona_id,
+                    &key_hex,
+                    "chat-c",
+                    sender,
+                    content,
+                    run,
+                )
+                .await
+                .unwrap();
+            }
+            seeded.push((persona_id, run_id));
+        }
+        registry.clear().await;
+
+        do_login(&app, "Alice", "password123").await.unwrap();
+        wait_for_recovery(&user_id).await;
+
+        let block = crate::conductor::crisis::resource_block();
+        for ((persona_id, run_id), want, status) in [
+            (
+                &seeded[0],
+                format!("{GENERIC_FAILURE_MESSAGE}\n\n{block}"),
+                "cancelled",
+            ),
+            (&seeded[1], GENERIC_FAILURE_MESSAGE.to_owned(), "paused"),
+        ] {
+            let row = message_store::find_assistant_message_by_focus_run_id(
+                &user_id, persona_id, &key_hex, run_id,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(row.content, want);
+            assert!(row.is_error);
+            assert_eq!(
+                run_status(&user_id, persona_id, run_id, &key_hex).await,
+                status
+            );
+        }
     }
 
     /// items.id=794: with a reply or Focus run alive, every persona's demote is

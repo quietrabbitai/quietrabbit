@@ -2,9 +2,9 @@
 //
 // Reads a model's manifest from Ollama's official library registry, for the
 // preview a user sees before adding a library model (items.id=1062 B3,
-// decisions.id=1001 D7). NOTHING CALLS THIS YET: B4 (the preview command) is
-// the first caller, and it runs only when the user clicks Add model, never in
-// the background. `nothing_calls_the_registry_yet` below pins that until B4.
+// decisions.id=1001 D7). THE ONLY CALLER is that preview
+// (commands/library_model_preview.rs), which runs when the user clicks Add
+// model, never in the background; `only_the_preview_calls_the_registry` pins it.
 //
 // THE REQUEST. One HTTPS GET to
 //   https://registry.ollama.ai/v2/library/<name>/manifests/<tag>
@@ -13,8 +13,7 @@
 // [A-Za-z0-9._-], no '/', no '@', no host. The host is fixed. A redirect is
 // followed only to the same scheme, host and port (at most MAX_REDIRECTS hops);
 // anything else fails. No query string, no token, no User-Agent, no cookie,
-// and no Referer on any redirect, so the storage hop never learns the model
-// name from the registry URL (task 199).
+// and no Referer on any redirect (task 199).
 // The request shows the registry the model name and the user's address; the
 // preview has to say so (Jason's ruling D7, 2026-12-19).
 //
@@ -41,29 +40,16 @@
 // kinds. This module asks only for a plain manifest and refuses a list
 // (ManifestError::ManifestList): choosing a child means choosing a runner, and
 // that is more than one request (task 167 decision D1, built on recommendation).
-// UNVERIFIED LIVE: whether the registry ever sends a list for a library model,
-// and whether it can send the sidecar a list while it sends this module a plain
-// manifest (B5's digest check would then fail safe and delete the copy).
+// A NAME WITH SEVERAL BUILDS (items.id=1105, seen by Chat-PM on a Mac,
+// 2027-01-01): the sidecar, which accepts a list, fetches another build of
+// gemma4:12b on a Mac with an Apple chip than elsewhere. UNVERIFIED LIVE: what
+// the registry answers to this module for such a name. If it is a plain
+// manifest, its pin is not the build that Mac pulls, and B5's digest check
+// refuses the copy only after the whole download. B5 has to settle this.
 //
-// THE LICENCE. A model's licence is one or more layers of mediaType
-// "application/vnd.ollama.image.license" (server/images.go, the license case).
-// `fetch_licences` reads each as a blob from the same host, refusing before any
-// request a layer whose declared size is over LICENCE_MAX_BYTES, and checks the
-// bytes against the layer's size and digest, then that they are UTF-8. The
-// text is returned exactly as received, for B4 to show verbatim. Ollama's own
-// blob download is redirected to a storage host on another domain
-// (server/download.go). By Jason's ruling of 2026-12-26 on items.id=1062 the
-// LICENCE request, and only it, may follow ONE further redirect off the
-// registry, and only to Ollama's storage host: HTTPS, port 443, no user or
-// password, and a host of one label under STORAGE_HOST_SUFFIX (seen live: a
-// host under r2.cloudflarestorage.com; the one-label shape is built on
-// recommendation, task 186 D2). Same-host hops on the registry before it are
-// followed as for the manifest. Once a request has left the registry it
-// follows nothing more, not even a hop on the storage host. The bytes are
-// checked against the layer's size and digest exactly as before, and the
-// storage host is returned beside the text (FetchedLicence::storage_host), so
-// that the preview can name it beside the registry. The manifest request
-// still follows no redirect off the registry.
+// THE LICENCE is not read (decisions.id=1052, addendum of 2027-01-01): the
+// preview links to the model's page on ollama.com instead of showing the text.
+// So nothing here contacts any host but the registry.
 //
 // LOGGING. Errors name a kind and numbers, never a body. A model name is not a
 // secret, but it is the user's choice and is not logged either.
@@ -90,24 +76,11 @@ pub const MANIFEST_LIST_MEDIA_TYPE: &str = "application/vnd.ollama.manifest.list
 /// The media type of a model weights layer.
 pub const MODEL_LAYER_MEDIA_TYPE: &str = "application/vnd.ollama.image.model";
 
-/// The media type of a licence layer.
-pub const LICENCE_LAYER_MEDIA_TYPE: &str = "application/vnd.ollama.image.license";
-
 /// The largest manifest body read (items.id=1062).
 pub const MANIFEST_MAX_BYTES: u64 = 64 * 1024;
 
-/// The largest licence layer read. Licences in the library run to tens of KiB
-/// (UNVERIFIED for all of them); a larger one is refused, not cut.
-pub const LICENCE_MAX_BYTES: u64 = 256 * 1024;
-
-/// The most licence layers read for one model.
-pub const MAX_LICENCE_LAYERS: usize = 8;
-
 /// Most same-host redirects one request follows.
 pub const MAX_REDIRECTS: usize = 3;
-
-/// Ollama's storage host is one label under this (ruling of 2026-12-26).
-pub const STORAGE_HOST_SUFFIX: &str = ".r2.cloudflarestorage.com";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -133,15 +106,6 @@ pub struct RegistryManifest {
     pub size_bytes: u64,
     pub config: ManifestLayer,
     pub layers: Vec<ManifestLayer>,
-}
-
-impl RegistryManifest {
-    /// The licence layers, in manifest order.
-    pub fn licence_layers(&self) -> impl Iterator<Item = &ManifestLayer> {
-        self.layers
-            .iter()
-            .filter(|l| l.media_type == LICENCE_LAYER_MEDIA_TYPE)
-    }
 }
 
 /// Why the manifest was not read. Holds no part of the body.
@@ -181,92 +145,9 @@ pub enum ManifestError {
     NoModelLayer,
 }
 
-/// Why a licence was not read.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum LicenceError {
-    #[error("network: {0}")]
-    Network(String),
-    #[error("the registry did not answer in time")]
-    Timeout,
-    #[error("http status {0}")]
-    Status(u16),
-    #[error("redirect refused")]
-    Redirected,
-    #[error("the manifest lists more than {MAX_LICENCE_LAYERS} licence layers")]
-    TooManyLayers,
-    #[error("licence larger than {LICENCE_MAX_BYTES} bytes")]
-    TooLarge,
-    #[error("licence size does not match the manifest")]
-    SizeMismatch,
-    #[error("licence digest does not match the manifest")]
-    DigestMismatch,
-    #[error("the licence is not UTF-8 text")]
-    NotText,
-}
-
-/// One licence, as read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FetchedLicence {
-    /// The text exactly as received, after the size, digest and UTF-8 checks.
-    pub text: String,
-    /// The storage host the registry sent the request on to, if it did; None
-    /// when the registry served the blob itself. For the preview to name.
-    pub storage_host: Option<String>,
-}
-
-/// Where a licence request may go after leaving the registry.
-#[derive(Clone)]
-enum StorageRule {
-    /// Production: Ollama's storage host (is_ollama_storage_url).
-    Ollama,
-    /// Tests: exactly this scheme, host and port.
-    #[cfg(test)]
-    Origin(Url),
-}
-
-impl StorageRule {
-    fn allows(&self, url: &Url) -> bool {
-        match self {
-            Self::Ollama => is_ollama_storage_url(url),
-            #[cfg(test)]
-            Self::Origin(origin) => same_origin(url, origin),
-        }
-    }
-}
-
-/// Whether `url` is on Ollama's storage host: HTTPS on 443, no user or
-/// password, a domain (never an address) of exactly one label of [a-z0-9-]
-/// before STORAGE_HOST_SUFFIX. A look-alike such as
-/// "r2.cloudflarestorage.com.example" or "xr2.cloudflarestorage.com" fails.
-pub fn is_ollama_storage_url(url: &Url) -> bool {
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port_or_known_default() != Some(443)
-    {
-        return false;
-    }
-    // domain() is None for an IP address.
-    let Some(host) = url.domain() else {
-        return false;
-    };
-    match host.strip_suffix(STORAGE_HOST_SUFFIX) {
-        Some(label) => {
-            !label.is_empty()
-                && label
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-        }
-        None => false,
-    }
-}
-
-/// The registry client. Holds no state but its connection pools.
+/// The registry client. Holds no state but its connection pool.
 pub struct RegistryClient {
-    /// Manifests: same-origin redirects only.
     http: Client,
-    /// Licence blobs: same-origin redirects, then at most one to storage.
-    licence_http: Client,
     base: Url,
 }
 
@@ -284,60 +165,23 @@ impl RegistryClient {
             .timeout(TOTAL_TIMEOUT)
             .build()
             .expect("registry_manifest: reqwest client must build");
-        let licence_http = Client::builder()
-            .https_only(true)
-            .referer(false)
-            .redirect(licence_redirects(base.clone(), StorageRule::Ollama))
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .timeout(TOTAL_TIMEOUT)
-            .build()
-            .expect("registry_manifest: reqwest licence client must build");
-        Self {
-            http,
-            licence_http,
-            base,
-        }
+        Self { http, base }
     }
 
-    /// Test-only: a plain-HTTP loopback base, proxies off, short time limits,
-    /// and the production storage rule (so no loopback storage is allowed).
+    /// Test-only: a plain-HTTP loopback base, proxies off, short time limits.
     #[cfg(test)]
     pub(crate) fn for_loopback_tests(base: &str, total: Duration) -> Self {
-        Self::loopback(base, StorageRule::Ollama, total)
-    }
-
-    /// Test-only: as for_loopback_tests, with `storage` (another loopback
-    /// origin) standing in for Ollama's storage host.
-    #[cfg(test)]
-    pub(crate) fn for_loopback_tests_with_storage(
-        base: &str,
-        storage: &str,
-        total: Duration,
-    ) -> Self {
-        let storage = Url::parse(storage).expect("test storage parses");
-        Self::loopback(base, StorageRule::Origin(storage), total)
-    }
-
-    #[cfg(test)]
-    fn loopback(base: &str, rule: StorageRule, total: Duration) -> Self {
         let base = Url::parse(base).expect("test base parses");
-        let build = |policy| {
-            Client::builder()
-                .no_proxy()
-                .referer(false)
-                .redirect(policy)
-                .connect_timeout(Duration::from_secs(5))
-                .read_timeout(total)
-                .timeout(total)
-                .build()
-                .expect("loopback client")
-        };
-        Self {
-            http: build(same_origin_redirects(base.clone())),
-            licence_http: build(licence_redirects(base.clone(), rule)),
-            base,
-        }
+        let http = Client::builder()
+            .no_proxy()
+            .referer(false)
+            .redirect(same_origin_redirects(base.clone()))
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(total)
+            .timeout(total)
+            .build()
+            .expect("loopback client");
+        Self { http, base }
     }
 
     fn manifest_url(&self, name: &LibraryModelName) -> Url {
@@ -347,17 +191,6 @@ impl RegistryClient {
             .expect("base can hold a path")
             .clear()
             .extend(["v2", "library", model, "manifests", tag]);
-        url
-    }
-
-    fn blob_url(&self, name: &LibraryModelName, sha256: &str) -> Url {
-        let (model, _) = split(name);
-        let digest = format!("sha256:{sha256}");
-        let mut url = self.base.clone();
-        url.path_segments_mut()
-            .expect("base can hold a path")
-            .clear()
-            .extend(["v2", "library", model, "blobs", &digest]);
         url
     }
 
@@ -383,77 +216,10 @@ impl RegistryClient {
         if status != StatusCode::OK {
             return Err(ManifestError::Status(status.as_u16()));
         }
-        let body = read_capped(resp, MANIFEST_MAX_BYTES)
-            .await
-            .map_err(|e| match e {
-                Capped::TooLarge => ManifestError::TooLarge,
-                Capped::Net(n) => n.into(),
-            })?;
+        let body = read_capped(resp).await?;
         parse_manifest(&body).inspect_err(|e| {
             log::warn!("registry_manifest: manifest refused: {e} (items.id=1062)");
         })
-    }
-
-    /// Fetch every licence layer of `manifest`, in order, as text exactly as
-    /// received, each with the storage host it came from if any. No licence
-    /// layer gives an empty list.
-    pub async fn fetch_licences(
-        &self,
-        name: &LibraryModelName,
-        manifest: &RegistryManifest,
-    ) -> Result<Vec<FetchedLicence>, LicenceError> {
-        let layers: Vec<&ManifestLayer> = manifest.licence_layers().collect();
-        if layers.len() > MAX_LICENCE_LAYERS {
-            return Err(LicenceError::TooManyLayers);
-        }
-        // Every size is checked before the first request.
-        if layers.iter().any(|l| l.size > LICENCE_MAX_BYTES) {
-            return Err(LicenceError::TooLarge);
-        }
-        let mut out = Vec::with_capacity(layers.len());
-        for layer in layers {
-            out.push(self.fetch_licence(name, layer).await?);
-        }
-        Ok(out)
-    }
-
-    async fn fetch_licence(
-        &self,
-        name: &LibraryModelName,
-        layer: &ManifestLayer,
-    ) -> Result<FetchedLicence, LicenceError> {
-        let resp = self
-            .licence_http
-            .get(self.blob_url(name, &layer.sha256))
-            .send()
-            .await
-            .map_err(|e| net(&e))?;
-        let status = resp.status();
-        if status.is_redirection() {
-            return Err(LicenceError::Redirected);
-        }
-        if status != StatusCode::OK {
-            return Err(LicenceError::Status(status.as_u16()));
-        }
-        // The policy let the request leave the registry only for storage.
-        let storage_host = if same_origin(resp.url(), &self.base) {
-            None
-        } else {
-            resp.url().host_str().map(str::to_owned)
-        };
-        // One byte past the declared size is enough to tell it is too long.
-        let body = read_capped(resp, layer.size).await.map_err(|e| match e {
-            Capped::TooLarge => LicenceError::SizeMismatch,
-            Capped::Net(n) => n.into(),
-        })?;
-        if body.len() as u64 != layer.size {
-            return Err(LicenceError::SizeMismatch);
-        }
-        if hex(&Sha256::digest(&body)) != layer.sha256 {
-            return Err(LicenceError::DigestMismatch);
-        }
-        let text = String::from_utf8(body).map_err(|_| LicenceError::NotText)?;
-        Ok(FetchedLicence { text, storage_host })
     }
 }
 
@@ -490,91 +256,41 @@ fn same_origin_redirects(base: Url) -> redirect::Policy {
     })
 }
 
-/// For a licence blob: same-origin hops as above, then at most ONE hop to the
-/// storage host. Once any URL in the chain is off the registry, no further
-/// redirect is followed (ruling of 2026-12-26).
-fn licence_redirects(base: Url, rule: StorageRule) -> redirect::Policy {
-    redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() > MAX_REDIRECTS {
-            return attempt.error("too many redirects");
-        }
-        // previous() starts with the first URL requested.
-        if attempt.previous().iter().any(|u| !same_origin(u, &base)) {
-            return attempt.error("a second redirect off the registry");
-        }
-        let url = attempt.url();
-        if same_origin(url, &base) || rule.allows(url) {
-            attempt.follow()
-        } else {
-            attempt.error("redirect off the registry")
-        }
-    })
-}
-
-/// A network failure, sorted into the kinds the two error types share.
-enum Net {
-    Timeout,
-    Redirected,
-    Other(String),
-}
-
-impl From<Net> for ManifestError {
-    fn from(n: Net) -> Self {
-        match n {
-            Net::Timeout => Self::Timeout,
-            Net::Redirected => Self::Redirected,
-            Net::Other(s) => Self::Network(s),
-        }
-    }
-}
-
-impl From<Net> for LicenceError {
-    fn from(n: Net) -> Self {
-        match n {
-            Net::Timeout => Self::Timeout,
-            Net::Redirected => Self::Redirected,
-            Net::Other(s) => Self::Network(s),
-        }
-    }
-}
-
-fn net(e: &reqwest::Error) -> Net {
+/// A failed request or read, as its kind.
+fn net(e: &reqwest::Error) -> ManifestError {
     if e.is_timeout() {
-        Net::Timeout
-    } else if e.is_redirect() {
-        Net::Redirected
-    } else {
-        // A kind only: reqwest's Display holds the URL, which holds the
-        // model name.
-        let kind = if e.is_connect() {
-            "could not connect"
-        } else if e.is_body() {
-            "the body was cut"
-        } else if e.is_request() {
-            "the request failed"
-        } else {
-            "failed"
-        };
-        Net::Other(kind.to_owned())
+        return ManifestError::Timeout;
     }
+    if e.is_redirect() {
+        return ManifestError::Redirected;
+    }
+    // A kind only: reqwest's Display holds the URL, which holds the model name.
+    let kind = if e.is_connect() {
+        "could not connect"
+    } else if e.is_body() {
+        "the body was cut"
+    } else if e.is_request() {
+        "the request failed"
+    } else {
+        "failed"
+    };
+    ManifestError::Network(kind.to_owned())
 }
 
-enum Capped {
-    TooLarge,
-    Net(Net),
-}
-
-/// Read the body, failing as soon as it passes `max` bytes.
-async fn read_capped(resp: reqwest::Response, max: u64) -> Result<Vec<u8>, Capped> {
-    if resp.content_length().is_some_and(|n| n > max) {
-        return Err(Capped::TooLarge);
+/// Read the body, failing as soon as it passes MANIFEST_MAX_BYTES.
+async fn read_capped(resp: reqwest::Response) -> Result<Vec<u8>, ManifestError> {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MANIFEST_MAX_BYTES)
+    {
+        return Err(ManifestError::TooLarge);
     }
     let mut out = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| Capped::Net(net(&e)))?;
-        if out.len() as u64 + chunk.len() as u64 > max {
-            return Err(Capped::TooLarge);
+        let chunk = chunk.map_err(|e| net(&e))?;
+        if out.len() as u64 + chunk.len() as u64 > MANIFEST_MAX_BYTES {
+            return Err(ManifestError::TooLarge);
         }
         out.extend_from_slice(&chunk);
     }

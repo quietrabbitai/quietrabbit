@@ -5,6 +5,11 @@
 // and the `final-failure` push event that tells the chat surface which reply
 // that message is, so it can offer a real Try again.
 //
+// items.id=902: the same event, and so the same button, for a step that runs on
+// its own local model (ModelRequirement.local_model) and parks because that model
+// could not start or ran out of memory (mark_own_model). Its sentence stays the
+// one FailureHandler::handle_own_model chose.
+//
 // WORDING lives here, once. It uses the words of the "waiting to retry" row
 // (retry_wait.rs, decisions.id=923): the same three reasons, the same
 // `Provider · Model` naming. The provider is named from its provider row, as
@@ -22,12 +27,13 @@
 // finalFailure.ts, like `retry-wait`; not exported to bindings.ts):
 //   "final-failure"  { focus_run_id, message_id, reason, provider_id, model_id }
 //     reason = "busy" | "slow" | "unavailable"
+//     provider_id = the provider row's id, or "local_model" for a step's own model
 // NO USER CONTENT: ids and one closed vocabulary. Never the prompt, a reply,
 // an error message or a key.
 
 use serde::Serialize;
 
-use crate::conductor::failure::{FailureAction, FailureResult, MAX_RETRIES};
+use crate::conductor::failure::{ConductorError, FailureAction, FailureResult, MAX_RETRIES};
 use crate::retry_wait::{
     self, RetryWaitReason, RETRY_MODEL_KEY, RETRY_PROVIDER_KEY, RETRY_REASON_KEY,
 };
@@ -133,11 +139,37 @@ pub fn apply(
     who: Who<'_>,
     scope: Scope<'_>,
 ) {
+    mark(result, reason, provider_id, model_id);
+    result.plain_language = compose(reason, who, scope);
+}
+
+/// `provider_id` of a step's own local model: no provider row is named.
+pub const LOCAL_MODEL: &str = "local_model";
+
+/// items.id=902: mark the parked failure of a step on its own local `model`, so
+/// the reply it is written to offers Try again. Only the failures that another
+/// try can mend: the model could not start, did not answer, or stopped (what a
+/// model that runs out of memory halfway looks like). A text that is too long
+/// fails the same way again and gets no button. The sentence is not changed.
+pub fn mark_own_model(result: &mut FailureResult, error: &ConductorError, model: &str) {
+    let reason = match error {
+        ConductorError::OllamaTimeout { .. } => RetryWaitReason::Slow,
+        ConductorError::OllamaLoadFailed { .. }
+        | ConductorError::OllamaUnavailable { .. }
+        | ConductorError::OllamaGeneration { .. } => RetryWaitReason::Unavailable,
+        _ => return,
+    };
+    if result.action == FailureAction::AwaitUser {
+        mark(result, reason, LOCAL_MODEL, model);
+    }
+}
+
+/// The marker and the ids in the metadata.
+fn mark(result: &mut FailureResult, reason: RetryWaitReason, provider_id: &str, model_id: &str) {
     retry_wait::attach_context(result, reason, provider_id, model_id);
     if let Some(meta) = result.metadata.as_mut() {
         meta.insert(FINAL_FAILURE_KEY.to_owned(), true.into());
     }
-    result.plain_language = compose(reason, who, scope);
 }
 
 /// The whole event payload. Adding a field here is a privacy decision: the
@@ -407,5 +439,69 @@ mod tests {
         assert!(!serde_json::to_string(&p)
             .unwrap()
             .contains("SECRET-USER-TEXT"));
+    }
+
+    /// items.id=902: which failures of a step's own model offer Try again, and
+    /// that the sentence is left alone.
+    #[test]
+    fn a_step_on_its_own_model_offers_try_again_where_another_try_can_help() {
+        let text = || "x".to_owned();
+        let cases = [
+            (
+                ConductorError::OllamaLoadFailed {
+                    plain_language: text(),
+                },
+                Some(RetryWaitReason::Unavailable),
+            ),
+            (
+                ConductorError::OllamaUnavailable {
+                    plain_language: text(),
+                },
+                Some(RetryWaitReason::Unavailable),
+            ),
+            (
+                ConductorError::OllamaGeneration {
+                    plain_language: text(),
+                },
+                Some(RetryWaitReason::Unavailable),
+            ),
+            (
+                ConductorError::OllamaTimeout {
+                    plain_language: text(),
+                },
+                Some(RetryWaitReason::Slow),
+            ),
+            (
+                ConductorError::ContextWindowExceeded {
+                    plain_language: text(),
+                },
+                None,
+            ),
+            (
+                ConductorError::OllamaInvalidRequest {
+                    plain_language: text(),
+                },
+                None,
+            ),
+        ];
+        for (error, reason) in &cases {
+            let mut r = exhausted();
+            r.failure_mode = Some("F1".to_owned());
+            mark_own_model(&mut r, error, "model-1");
+            assert_eq!(r.plain_language, "fallback");
+            let payload = payload_for(&r, "run-1", "msg-1");
+            assert_eq!(payload.as_ref().map(|p| p.reason), *reason, "{error:?}");
+            if let Some(p) = payload {
+                assert_eq!(
+                    (p.provider_id.as_str(), p.model_id.as_str()),
+                    (LOCAL_MODEL, "model-1")
+                );
+            }
+            // A result that is not a park (a retry still to come) is not marked.
+            let mut retry = exhausted();
+            retry.action = FailureAction::Retry;
+            mark_own_model(&mut retry, error, "model-1");
+            assert!(retry.metadata.is_none(), "{error:?}");
+        }
     }
 }

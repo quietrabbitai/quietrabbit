@@ -239,7 +239,7 @@ fn no_log_line_prints_a_model_name_as_given() {
 #[tokio::test]
 async fn samples_of_other_weights_never_speak_for_the_model() {
     let mut conn = keys_conn().await;
-    let a = LibraryModelName::parse("gemma4:12b").unwrap();
+    let a = LibraryModelName::parse("gemma4:12b-it-q4_K_M").unwrap();
     let other = "ab".repeat(32);
     for stored in [
         format!(r#"{{"v":1,"p":"{other}","s":[[100,5000000,100,200000,3000]]}}"#),

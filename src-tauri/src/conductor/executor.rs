@@ -598,21 +598,25 @@ impl StepExecutor {
                     )));
                 }
             },
-            (None, None) => {
-                select_model(
-                    pool,
-                    &ctx.step.task_type,
-                    ctx.effective_access,
-                    ctx.qr_hosted_provider_preference.as_deref(),
-                    Some(SelectionLookup {
-                        user_id: &ctx.user_id,
-                        key_hex: &ctx.key_hex,
-                        persona_id: &ctx.persona_id,
-                        focus_id: &ctx.focus_id,
-                    }),
-                )
-                .await?
-            }
+            (None, None) => match ctx.step.own_local_model() {
+                // items.id=902: an ordinary row on the computer's writing model.
+                Some(model) => SelectedModel::local(model.to_owned()),
+                None => {
+                    select_model(
+                        pool,
+                        &ctx.step.task_type,
+                        ctx.effective_access,
+                        ctx.qr_hosted_provider_preference.as_deref(),
+                        Some(SelectionLookup {
+                            user_id: &ctx.user_id,
+                            key_hex: &ctx.key_hex,
+                            persona_id: &ctx.persona_id,
+                            focus_id: &ctx.focus_id,
+                        }),
+                    )
+                    .await?
+                }
+            },
         };
 
         // items.id=921: from here to the end of the step, the privacy treatment keys
@@ -2818,30 +2822,31 @@ impl<L: DisclosureLogger> StepAttempt for RealAttempt<'_, L> {
 }
 
 /// The handling of a step's model error. A step that names its own local model
-/// (items.id=1105) offers and names nothing external.
+/// (items.id=1105) offers and names nothing external; what parks it is marked, so
+/// its reply offers Try again (items.id=902).
 fn handle_step_error(
     ctx: &StepContext,
     failure_handler: &FailureHandler,
     error: &ConductorError,
     retry_count: u32,
 ) -> FailureResult {
-    let own_model = ctx
-        .step
-        .requirement
-        .as_ref()
-        .is_some_and(|r| r.local_model.is_some());
-    let handle = if own_model {
+    let own_model = ctx.step.own_local_model();
+    let handle = if own_model.is_some() {
         FailureHandler::handle_own_model
     } else {
         FailureHandler::handle
     };
-    handle(
+    let mut result = handle(
         failure_handler,
         error,
         Some(&ctx.step.action_id),
         Some(&ctx.focus_id),
         retry_count,
-    )
+    );
+    if let Some(model) = own_model {
+        final_failure::mark_own_model(&mut result, error, model);
+    }
+    result
 }
 
 /// The retry loop of `StepExecutor::execute`: run an attempt, and retry a
@@ -5672,6 +5677,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "f".to_owned(),
             focus_run_id: "fr".to_owned(),
@@ -5749,6 +5755,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "f".to_owned(),
             focus_run_id: "fr".to_owned(),
@@ -5812,6 +5819,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "f".to_owned(),
             focus_run_id: "fr".to_owned(),
@@ -5886,6 +5894,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "focus-1".to_owned(),
             focus_run_id: "run-1".to_owned(),
@@ -9517,7 +9526,7 @@ mod tests {
                 // service: with its own model, or an ordinary one.
                 let req = own_model.then(|| {
                     let mut req = local_req();
-                    req.local_model = Some("gemma4:12b".to_owned());
+                    req.local_model = Some("gemma4:12b-it-q4_K_M".to_owned());
                     req
                 });
                 let ctx = resolved_ctx(req, ExternalAccess::LocalOnly, None, "Write it.");
@@ -9538,6 +9547,10 @@ mod tests {
                 let case = format!("own_model {own_model}, {status} {body}");
                 assert_eq!(result.plain_language, said, "{case}");
                 assert_eq!(result.action, action, "{case}");
+                // items.id=902: the parked reply offers Try again; an ordinary
+                // local step is as before.
+                let button = final_failure::payload_for(&result, "r", "m");
+                assert_eq!(button.is_some(), own_model, "{case}");
                 // Every attempt ran, on one model.
                 let sent = server.captured();
                 assert_eq!(sent.len(), attempts, "{case}");
@@ -13233,7 +13246,7 @@ mod tests {
         with_temp_shared_db(|pool| async move {
             install_local_models(&pool).await;
             let mut req = local_req();
-            req.local_model = Some("gemma4:12b".to_owned());
+            req.local_model = Some("gemma4:12b-it-q4_K_M".to_owned());
             let mut ctx = resolved_ctx(
                 Some(req.clone()),
                 ExternalAccess::LocalOnly,
@@ -13249,7 +13262,7 @@ mod tests {
                 .await
                 .map_err(|e| format!("{e:?}"))
                 .unwrap();
-            assert_eq!(sel.selected.model_id, "gemma4:12b");
+            assert_eq!(sel.selected.model_id, "gemma4:12b-it-q4_K_M");
             assert!(sel.fallbacks.is_empty());
         })
         .await;

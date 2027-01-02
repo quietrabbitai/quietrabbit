@@ -23,7 +23,7 @@ const t = (key: string) => {
 // Every error code the backend can return has a sentence.
 const open = read('..', '..', '..', 'src-tauri', 'src', 'conductor', 'web_search', 'open.rs')
 const codes = [...open.matchAll(/#\[error\("(web_search_[a-z_]+)"\)\]/g)].map((m) => m[1])
-assert.equal(codes.length, 5)
+assert.equal(codes.length, 6)
 for (const code of codes) assert.notEqual(webSearchErrorText(t, code), code)
 assert.equal(webSearchErrorText(t, 'persona_not_found'), 'persona_not_found')
 assert.equal(offerSurvives('web_search_empty'), true)
@@ -58,6 +58,40 @@ for (const m of card.matchAll(/answer\((?:card\.id|searchId), '[a-z_]+'\)/g)) {
   assert.ok(before.slice(before.lastIndexOf('button(')).includes('() =>'), m[0])
 }
 assert.ok(!card.includes('dangerouslySetInnerHTML') && !card.includes('console.'))
+// The notice for searches that are off names the place that turns them on, as the
+// app names it.
+assert.equal(
+  t('navShell.webSearch.localOnly'),
+  `Web searches are turned off for this chat. You can turn them on in the ${t(
+    'navShell.library',
+  )}, under ${t('navShell.history.yourFocusesAction')}.`,
+)
+
+// A setting that cannot be read has its own line, as a card and as a refusal: nobody
+// knows then whether searches are off.
+assert.equal(
+  t('navShell.webSearch.settingUnreadable'),
+  "Couldn't check whether web searches are turned on for this chat. Nothing was sent. Ask again to search.",
+)
+assert.equal(
+  webSearchErrorText(t, 'web_search_setting_unreadable'),
+  t('navShell.webSearch.settingUnreadable'),
+)
+// Every notice the backend can put up has a line of its own on the card.
+const backendCard = read('..', '..', '..', 'src-tauri', 'src', 'commands', 'web_search.rs')
+const notices = [...backendCard.matchAll(/Card::Notice\(Notice::(\w+)\) => WebSearchCard::\1,/g)].map((m) =>
+  m[1].replace(/(?!^)[A-Z]/g, (c) => `_${c}`).toLowerCase(),
+)
+assert.deepEqual(notices, ['local_only', 'setting_unreadable', 'check_not_ready', 'check_failed'])
+const lines = notices.map((kind) => {
+  const line = card.match(
+    new RegExp(`card\\?\\.kind === '${kind}' &&[\\s(]*<p>\\{t\\('(navShell\\.webSearch\\.\\w+)'\\)\\}</p>`),
+  )
+  assert.ok(line, `${kind} has a line on the card`)
+  return t(line[1])
+})
+assert.equal(new Set(lines).size, notices.length)
+
 // The card never dismisses on unmount; the chat does when it is left.
 assert.ok(!card.includes('dismissWebSearch'))
 const pane = read('..', 'chat', 'ChatPane.tsx')
@@ -116,7 +150,7 @@ assert.ok(/<textarea[\s\S]{0,200}chat-pane-input-/.test(pane))
 // longer waiting).
 {
   const edited = 'flights to the coast in may'
-  for (const kind of ['local_only', 'check_not_ready', 'check_failed'] as const) {
+  for (const kind of ['local_only', 'setting_unreadable', 'check_not_ready', 'check_failed'] as const) {
     assert.equal(editKeptWithCard(kind, edited), edited, kind)
   }
   for (const kind of ['plain', 'sensitive'] as const) {
@@ -124,7 +158,12 @@ assert.ok(/<textarea[\s\S]{0,200}chat-pane-input-/.test(pane))
   }
   assert.equal(editKeptWithCard('local_only', '  '), null, 'an empty edit is not kept')
   // Every code the Search press can answer with, after an accepted edit.
-  for (const code of ['web_search_record_failed', 'web_search_local_only', 'web_search_not_waiting']) {
+  for (const code of [
+    'web_search_record_failed',
+    'web_search_local_only',
+    'web_search_setting_unreadable',
+    'web_search_not_waiting',
+  ]) {
     assert.equal(editKeptAfterRefusal(code, edited), edited, code)
   }
   const card = read('SearchCard.tsx')

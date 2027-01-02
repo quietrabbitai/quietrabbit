@@ -175,7 +175,10 @@ fn the_writing_model_is_never_picked() {
         assert_eq!(pick(&[tag, "llama3.1:8b"], Some(tag)), None, "{tag}");
     }
     assert_eq!(
-        pick(&["gemma4:12b", "llama3.1:8b"], Some("llama3.1:8b")),
+        pick(
+            &["gemma4:12b-it-q4_K_M", "llama3.1:8b"],
+            Some("llama3.1:8b")
+        ),
         Some("llama3.1:8b")
     );
 }

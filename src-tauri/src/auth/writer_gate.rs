@@ -1637,6 +1637,11 @@ mod tests {
             "model_install::list_optional_models",
             "reads shared.db and the computer. Writes no account data",
         ),
+        (
+            "library_model_preview::preview_library_model",
+            "one request to Ollama's registry, and a read of the computer. Writes no account data",
+        ),
+        ("library_model_preview::open_library_model_page", SESSION_CHECK_ONLY),
         ("model_install::image_reader_model_status", SESSION_CHECK_ONLY),
         ("model_install::download_image_reader_model", SESSION_CHECK_ONLY),
         ("chat_search::open_chat_search_terms", SESSION_CHECK_ONLY),
@@ -1647,6 +1652,10 @@ mod tests {
         (
             "commands/model_install.rs",
             "local model download task: model files and shared.db rows only, no account-keyed store",
+        ),
+        (
+            "commands/library_model_preview.rs",
+            "reads the free disk space and hands an address to the browser launcher; no database",
         ),
         (
             "conductor/privacy/privacy_filter.rs",

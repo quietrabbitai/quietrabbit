@@ -50,6 +50,7 @@ pub enum WebSearchCard {
         edited: bool,
     },
     LocalOnly,
+    SettingUnreadable,
     CheckNotReady,
     CheckFailed,
 }
@@ -77,6 +78,7 @@ impl From<Card> for WebSearchCard {
                 edited,
             },
             Card::Notice(Notice::LocalOnly) => WebSearchCard::LocalOnly,
+            Card::Notice(Notice::SettingUnreadable) => WebSearchCard::SettingUnreadable,
             Card::Notice(Notice::CheckNotReady) => WebSearchCard::CheckNotReady,
             Card::Notice(Notice::CheckFailed) => WebSearchCard::CheckFailed,
         }

@@ -41,6 +41,7 @@ ActionDefinition {
     declared_inputs: [],
     store_op: None,
     requirement: None,
+    writing_model: NotAsked,
 }
 field_requirements: {"employer": Recommended, "industry": Recommended, "job_title": Recommended}
 options_override: {"num_predict":512,"temperature":0.2}
@@ -74,6 +75,7 @@ ActionDefinition {
     ],
     store_op: None,
     requirement: None,
+    writing_model: NotAsked,
 }
 field_requirements: {"employer": Optional, "industry": Optional, "job_title": Optional}
 options_override: {"num_predict":768,"temperature":0.4}
@@ -107,6 +109,7 @@ ActionDefinition {
     ],
     store_op: None,
     requirement: None,
+    writing_model: NotAsked,
 }
 field_requirements: {}
 options_override: {"num_predict":512,"temperature":0.3}
@@ -141,6 +144,7 @@ ActionDefinition {
     ],
     store_op: None,
     requirement: None,
+    writing_model: NotAsked,
 }
 field_requirements: {}
 options_override: {"num_predict":512,"temperature":0.3}

@@ -29,6 +29,8 @@ pub struct DraftCheckReply {
 
 /// One sentence, on the local model that wrote the draft.
 async fn reword(model: String, prompt: String) -> Option<String> {
+    // items.id=1105: a draft from before a model was renamed records the old name.
+    let model = crate::providers::curated_models::current_name(&model).to_owned();
     let num_ctx = crate::conductor::writing_profile::context_for(&model).unwrap_or(4096);
     let request = GenerateRequest {
         provider_id: None,

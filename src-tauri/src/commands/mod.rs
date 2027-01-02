@@ -80,12 +80,15 @@ pub mod ingest;
 pub mod key_rotation;
 pub mod launch;
 pub mod library;
+pub mod library_model_preview;
 pub mod messages;
 pub mod model_install;
 pub mod model_updates;
 pub mod my_facts;
 pub mod notifications;
 pub mod onboarding;
+#[cfg(test)]
+mod own_model_retry_tests;
 pub mod persona;
 pub mod persona_files;
 pub mod persona_identity;

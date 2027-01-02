@@ -39,6 +39,7 @@ ActionDefinition {
     declared_inputs: [],
     store_op: None,
     requirement: None,
+    writing_model: NotAsked,
 }
 field_requirements: {}
 options_override: {}
@@ -67,6 +68,7 @@ ActionDefinition {
     declared_inputs: [],
     store_op: None,
     requirement: None,
+    writing_model: NotAsked,
 }
 field_requirements: {}
 options_override: {}
@@ -95,6 +97,7 @@ ActionDefinition {
     declared_inputs: [],
     store_op: None,
     requirement: None,
+    writing_model: NotAsked,
 }
 field_requirements: {}
 options_override: {}
@@ -123,6 +126,7 @@ ActionDefinition {
     declared_inputs: [],
     store_op: None,
     requirement: None,
+    writing_model: NotAsked,
 }
 field_requirements: {}
 options_override: {}

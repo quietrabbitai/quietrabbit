@@ -77,6 +77,17 @@ Tauri event listeners must be explicitly detached on SPA view unmount.
   the flagged replies saved before this. A failure sentence with the block is an error row and is not.
 - A Focus run has no chat row: fail_run and stopped_result send the block on run-status-update
   (lifecycle emit_ended), only for a run started with the flag (not a resumed one).
-- NOT covered, as no finalize runs: the app closing during a run, and a panic that gets no writer
-  lease or cannot write the failed status.
+- THE APP CLOSED DURING A REPLY: no finalize ran, the row is empty. The next sign-in runs it
+  (commands::messages::finish_cut_off_replies, called by recover_interrupted_runs after the demote).
+  The empty row picks it, then lifecycle::cut_off_ending says how the run ended: a run the person
+  cancelled is marked stopped, a saved answer is shown, anything else that ended gets the failure
+  text. A parked run (awaiting_user, awaiting_schedule) and a live one are left alone. A paused run's
+  row with words, or stopped before any, only gains a missing block, without a log line. Which rows
+  are taken up, the count and the step's own logs never depend on the detector.
+- A stopped reply is marked `cancelled` AFTER its block is written, so an ending cut short leaves a
+  row that is still taken up.
+- NOT covered: a run with no reply row (a Focus run, or the app closed before the row was made); the
+  app closing in the moment between a run parking at awaiting_user and its reply being written; words
+  shown by a run whose last status was already written; and a parked run that was resumed and then
+  cut off, whose row still holds the text it parked with.
 

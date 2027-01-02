@@ -927,7 +927,8 @@
       "copied": "Copied.",
       "cancelled": "Search cancelled. Nothing was sent.",
       "openFailed": "Your browser could not be opened. Copy the search and paste it into your browser.",
-      "localOnly": "Web search is off because this chat is set to stay on this device.",
+      "localOnly": "Web searches are turned off for this chat. You can turn them on in the Library, under Your Focuses.",
+      "settingUnreadable": "Couldn't check whether web searches are turned on for this chat. Nothing was sent. Ask again to search.",
       "checkNotReady": "Web search is not available until the privacy check is ready. Nothing was sent.",
       "checkFailed": "Quiet Rabbit could not check this search for private details, so it was not sent.",
       "errorNotWaiting": "This search is no longer waiting. Nothing was sent. Ask again to search.",
@@ -1390,9 +1391,9 @@
     "personaLookupUnavailable": "Couldn't check this Persona just now. Try again.",
     "writingModelNeeded": "I need the larger writing model before I can write here. Try again once it is ready.",
     "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it.",
-    "focusLimitUnavailable": "Couldn't read this Focus's own limit just now. Try again.",
+    "focusLimitUnavailable": "Couldn't open this Focus's settings just now. Try again.",
     "turnSavedNoReply": "Your message was saved, but the reply could not be started. Send a new message to continue.",
-    "chatFocusMismatch": "This chat belongs to another assistant. Start a new chat to send this."
+    "chatFocusMismatch": "This chat was started in a different Focus. Start a new chat to send this."
   },
   "screenErrors": {
     "fileDamaged": "This file is damaged and can't be opened.",

@@ -94,7 +94,7 @@ use crate::conductor::run_retention::{purge_after_for, CheckpointPark};
 use crate::conductor::store_op;
 use crate::conductor::store_writer::Collection;
 use crate::conductor::tokens::{
-    validate_step, ActionDefinition, ExternalAccess, FieldRequirement, StepType,
+    validate_step, ActionDefinition, ExternalAccess, FieldRequirement, StepType, WritingModel,
 };
 use crate::conductor::types::{
     PersonalContextManifest, PersonalTrack, PromotedContentEntry, SharedStateTrack, TaskStep,
@@ -164,6 +164,10 @@ pub enum LifecycleError {
     /// finished since this FocusRun was rehydrated). Nothing was written.
     #[error("the run is not waiting to be resumed")]
     ResumeRaced,
+    /// items.id=1105: the whole app closed while the run worked. Only the sign-in
+    /// repair makes it (commands::messages::finish_cut_off_replies).
+    #[error("the app closed while the run was working")]
+    AppClosed,
     /// items.id=888 stage 4: the run belongs to a one-time (latched) chat, or the chat's
     /// latch cannot be read. Such a run is not resumed: nothing of that chat is to persist
     /// or continue (decisions.id=509), and the failure direction is suppression.
@@ -493,6 +497,7 @@ struct NormalizedRawStep {
     /// items.id=879: names an external step's template may use, beyond its own
     /// field_requirements (conductor::declared_inputs). None = declares nothing.
     declared_inputs: Option<Vec<String>>,
+    uses_writing_model: bool,
 }
 
 /// Shared ActionDefinition derivation (items.id=496): the routing_tier ->
@@ -551,6 +556,16 @@ fn build_action_definition(
         Some(routing_tier)
     };
     let revisitable = step_type.default_revisitable();
+    // items.id=902: only a step that is written here, on this computer.
+    let writing_model = if !raw.uses_writing_model {
+        WritingModel::NotAsked
+    } else if step_type == StepType::Generate && routing_tier == ExternalAccess::LocalOnly {
+        WritingModel::Asked
+    } else {
+        return Err(format!(
+            "step '{action_id}': uses_writing_model is for a local generate step"
+        ));
+    };
 
     Ok(ActionDefinition {
         display_name: raw.display_name.unwrap_or_else(|| action_id.clone()),
@@ -574,6 +589,7 @@ fn build_action_definition(
         and_guards: Vec::new(),
         requirement: None,
         action_id,
+        writing_model,
     })
 }
 
@@ -709,6 +725,7 @@ fn parse_focus_definition(raw: RawFocusFile) -> Result<FocusDefinition, Lifecycl
                         field_requirements,
                         options_override,
                         declared_inputs: raw_step.declared_inputs,
+                        uses_writing_model: false,
                     },
                 )
                 .map_err(|e| {
@@ -775,6 +792,7 @@ pub(crate) const ORDINARY_STEP_KEYS: &[&str] = &[
     "field_requirements",
     "options_override",
     "declared_inputs",
+    "uses_writing_model",
 ];
 
 /// items.id=496: DB-composition path's per-step JSON shape -- mirrors
@@ -797,6 +815,8 @@ struct RawStepFromDb {
     options_override: Option<serde_json::Value>,
     // items.id=879: see RawStep::declared_inputs.
     declared_inputs: Option<Vec<String>>,
+    /// items.id=902: see tokens::WritingModel. Not read from a .focus file.
+    uses_writing_model: Option<bool>,
 }
 
 /// items.id=496: the DB-composition path. Returns Ok(None) when no
@@ -976,6 +996,7 @@ pub(crate) async fn load_focus_definition_from_db(
                         field_requirements,
                         options_override,
                         declared_inputs: raw_step.declared_inputs,
+                        uses_writing_model: raw_step.uses_writing_model.unwrap_or(false),
                     },
                 )
                 .map_err(|e| LifecycleError::ValidationFailed(format!("Focus '{focus_id}': {e}")))?
@@ -1048,6 +1069,7 @@ pub(crate) async fn load_focus_definition_from_db(
                             store_op: None,
                             and_guards: Vec::new(),
                             requirement: None,
+                            writing_model: crate::conductor::tokens::WritingModel::NotAsked,
                         }
                     }
                     RegisteredBlock::Model(spec) => {
@@ -1344,6 +1366,7 @@ fn store_writer_step(
         requirement: None,
         declared_inputs: Vec::new(),
         store_op: Some(op),
+        writing_model: crate::conductor::tokens::WritingModel::NotAsked,
     })
 }
 
@@ -1734,6 +1757,20 @@ pub struct RunResult {
     /// failure paths deliberately do not populate this — see crisis.rs module
     /// doc for the scope boundary.
     pub crisis_resource_block: Option<String>,
+}
+
+impl RunResult {
+    /// A run that was stopped: no output and no failure.
+    pub(crate) fn stopped(focus_run_id: &str) -> Self {
+        RunResult {
+            focus_run_id: focus_run_id.to_owned(),
+            status: "cancelled".to_owned(),
+            output_id: None,
+            output_content: None,
+            failure: None,
+            crisis_resource_block: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3965,13 +4002,12 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             content.push_str(&crate::conductor::crisis::resource_block());
         }
         let kept = crate::write_failure::retry_transient(|| async {
-            crate::persistence::message_store::set_reply_outcome(
+            crate::persistence::message_store::keep_paid_text(
                 &self.user_id,
                 &self.persona_id,
                 key_hex,
                 run_id,
-                crate::persistence::message_store::ReplyStatus::Cancelled,
-                Some(&content),
+                &content,
             )
             .await
             .map_err(|e| e.to_string())
@@ -3999,14 +4035,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// streamed reply's partial text was already kept by the executor.
     fn stopped_result(&self) -> RunResult {
         self.emit_ended("cancelled");
-        RunResult {
-            focus_run_id: self.focus_run_id.clone().unwrap_or_default(),
-            status: "cancelled".to_owned(),
-            output_id: None,
-            output_content: None,
-            failure: None,
-            crisis_resource_block: None,
-        }
+        RunResult::stopped(self.focus_run_id.as_deref().unwrap_or_default())
     }
 
     /// items.id=887: run one store-writer row (decisions.id=939 section 4). The
@@ -6160,6 +6189,66 @@ pub(crate) async fn cut_off_chat_keys(
     .fetch_all(&mut conn)
     .await?;
     Ok(keys)
+}
+
+/// How a run ended that never gave its chat reply an ending (items.id=1105), or
+/// None when the reply is not to be finished: the run works, waits for an answer
+/// or a time (a parked run is left alone), is unknown, or ended with nothing to show.
+pub(crate) async fn cut_off_ending(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    run_id: &str,
+) -> Result<Option<Result<RunResult, LifecycleError>>, LifecycleError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    let found: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT status, CASE WHEN json_valid(notes) THEN json_extract(notes, '$.cancel_reason') END
+         FROM focus_runs WHERE id = ?",
+    )
+    .bind(run_id)
+    .fetch_optional(&mut conn)
+    .await?;
+    let Some((status, cancel_reason)) = found else {
+        return Ok(None);
+    };
+    let output =
+        crate::persistence::output_store::get_output_for_run(user_id, persona_id, key_hex, run_id)
+            .await
+            .map_err(|e| LifecycleError::OutputStore(e.to_string()))?
+            .map(|o| o.content.unwrap_or_default());
+    if output.as_deref() == Some("") {
+        return Ok(None);
+    }
+    Ok(match status.as_str() {
+        // `paused` is a run the app closed in (the demote is its only writer).
+        "paused" | "failed" => Some(Err(LifecycleError::AppClosed)),
+        // The person cancelled it, or archived its chat. Any other reason is the
+        // expiry, or a resume that found the run out of date.
+        "cancelled"
+            if cancel_reason.is_none_or(|r| r == crate::persistence::chat_clear::CHAT_ARCHIVED) =>
+        {
+            Some(Ok(RunResult::stopped(run_id)))
+        }
+        "cancelled" => Some(Err(LifecycleError::AppClosed)),
+        "complete" | "awaiting_feedback" | "awaiting_extract_confirm" if output.is_some() => {
+            Some(Err(LifecycleError::AppClosed))
+        }
+        _ => None,
+    })
+}
+
+/// The runs the app was closed in that nobody resumed since (items.id=1105).
+pub(crate) async fn cut_off_runs(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+) -> Result<Vec<String>, LifecycleError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    Ok(
+        sqlx::query_scalar("SELECT id FROM focus_runs WHERE status = 'paused'")
+            .fetch_all(&mut conn)
+            .await?,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -11525,6 +11614,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             });
             run.focus_def = Some(def);
             let mut personal_track = PersonalTrack::new();
@@ -11604,6 +11694,7 @@ mod tests {
             store_op: None,
             and_guards: Vec::new(),
             requirement: None,
+            writing_model: crate::conductor::tokens::WritingModel::NotAsked,
         });
         run.focus_def = Some(def);
         let mut personal_track = PersonalTrack::new();
@@ -11856,6 +11947,33 @@ mod tests {
                     reply_of(user, &run).await.content,
                     "The paid draft.\n\nHalf a sec"
                 );
+            })
+            .await;
+        }
+
+        /// items.id=1105: a resumed run's reply may hold the failure text of its
+        /// earlier end. What was paid for is kept over it.
+        #[tokio::test]
+        async fn t576_a_failure_text_makes_way_for_a_paid_reply() {
+            with_temp_data_root(async {
+                let user = "u-576-failed-before";
+                let mut run = run_with_a_finished_step(user, 2, "The paid draft.").await;
+                let before = reply_of(user, &run).await;
+                message_store::update_message_content(
+                    user,
+                    "p",
+                    CRISIS_TEST_KEY_HEX,
+                    &before.id,
+                    "It failed.",
+                    true,
+                )
+                .await
+                .unwrap();
+                crate::auth::writer_gate::stop_paid_calls(user);
+                run.stopped().await;
+                let after = reply_of(user, &run).await;
+                assert_eq!(after.content, "The paid draft.");
+                assert!(!after.is_error);
             })
             .await;
         }
