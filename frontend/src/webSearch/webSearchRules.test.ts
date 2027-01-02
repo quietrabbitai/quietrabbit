@@ -58,6 +58,15 @@ for (const m of card.matchAll(/answer\((?:card\.id|searchId), '[a-z_]+'\)/g)) {
   assert.ok(before.slice(before.lastIndexOf('button(')).includes('() =>'), m[0])
 }
 assert.ok(!card.includes('dangerouslySetInnerHTML') && !card.includes('console.'))
+// The notice for searches that are off names the place that turns them on, as the
+// app names it.
+assert.equal(
+  t('navShell.webSearch.localOnly'),
+  `Web searches are turned off for this chat. You can turn them on in the ${t(
+    'navShell.library',
+  )}, under ${t('navShell.history.yourFocusesAction')}.`,
+)
+
 // The card never dismisses on unmount; the chat does when it is left.
 assert.ok(!card.includes('dismissWebSearch'))
 const pane = read('..', 'chat', 'ChatPane.tsx')

@@ -51,6 +51,10 @@ assert.equal(
   sharedErrorText(t, 'chat_focus_mismatch'),
   'This chat was started in a different Focus. Start a new chat to send this.',
 )
+assert.equal(
+  sharedErrorText(t, 'focus_limit_unavailable'),
+  "Couldn't open this Focus's settings just now. Try again.",
+)
 assert.deepEqual([...SHARED_ERROR_CODES].sort(), [
   'chat_focus_mismatch',
   'focus_limit_unavailable',
