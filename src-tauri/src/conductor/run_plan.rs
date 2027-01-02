@@ -866,6 +866,15 @@ pub fn mode_alternatives(
         if launch.mode.as_deref() == Some(opt.id.as_str()) {
             continue;
         }
+        // Rider of 2026-12-25 on items.id=902: a mode this document type does not take
+        // is no alternative.
+        let taken = launch
+            .document_type
+            .as_deref()
+            .is_none_or(|t| config.mode_for_type(&opt.id, t, registry) == opt.id);
+        if !taken {
+            continue;
+        }
         let mut stored: StoredAnswers = launch
             .values
             .iter()

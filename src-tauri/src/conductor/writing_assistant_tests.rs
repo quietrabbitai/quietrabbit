@@ -655,13 +655,66 @@ async fn only_the_first_draft_rows_read_the_conversation_after_the_brief() {
     .await;
 }
 
+/// Rider of 2026-12-25 on items.id=902: a run of a letter, an email or a note whose
+/// stored answer is "section by section" runs as the default mode, whichever wording of
+/// the document types the run uses.
+#[tokio::test]
+async fn a_letter_never_runs_section_by_section() {
+    sandbox(async {
+        let p = pool().await;
+        let reg = registry().unwrap();
+        let config = read_validated(&p, FOCUS, reg).await.unwrap();
+        let profile = &crate::conductor::writing_profile::profiles()[0];
+        let other = crate::conductor::writing_profile::registry_for(Some(profile)).unwrap();
+        for types in [reg, other] {
+            let mut sections = Vec::new();
+            for t in &types.types {
+                let stored: StoredAnswers = [
+                    ("launch_mode".to_owned(), "high".to_owned()),
+                    ("document_type".to_owned(), t.id.clone()),
+                ]
+                .into_iter()
+                .collect();
+                let r = resolve(config.as_ref(), &stored, None, types).unwrap();
+                let mode = r.resolution.mode.clone().unwrap();
+                assert_eq!(r.resolution.values["launch_mode"], mode);
+                assert_eq!(
+                    r.mode_envelope.as_ref(),
+                    config.as_ref().unwrap().mode_profile(&mode)
+                );
+                match mode.as_str() {
+                    "high" => sections.push(t.id.as_str()),
+                    other => assert_eq!(other, "medium", "{}", t.id),
+                }
+            }
+            assert_eq!(sections, ["essay_section", "creative_story"]);
+        }
+        // Nor does the run plan name it as another way to write one.
+        for (doc, offered) in [("cover_letter", false), ("essay_section", true)] {
+            let (def, launch) = wa_for(&p, "medium", doc).await;
+            let paths = crate::conductor::lifecycle::composition_paths(&def.steps).unwrap();
+            let others = crate::conductor::run_plan::mode_alternatives(
+                &def,
+                &paths,
+                &launch,
+                config.as_ref().unwrap(),
+                reg,
+                crate::conductor::tokens::ExternalAccess::AnonymousRequired,
+            );
+            let named = others.iter().any(|m| m.mode_option_id == "high");
+            assert_eq!(named, offered, "{doc}");
+        }
+    })
+    .await;
+}
+
 /// items.id=906: in high mode each section draft reads the user's messages too, under
 /// a label that keeps it to its own point, and its check takes them as allowed text.
 #[tokio::test]
 async fn a_correction_reaches_each_section_of_a_high_mode_draft() {
     sandbox(async {
         let p = pool().await;
-        let (def, launch) = wa_for(&p, "high", "personal_note").await;
+        let (def, launch) = wa_for(&p, "high", "essay_section").await;
         let chat = "chat-high-correct";
         run_pass(&def, &launch, chat, "r1", "Thank Ana", &clean_model).await;
         let conversation = "User: Thank Ana\nAssistant: The list.\nUser: 14 people came\n";
