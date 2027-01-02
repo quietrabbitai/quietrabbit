@@ -29,7 +29,7 @@ const LADDER = ['local_only', 'anonymous_required', 'anonymous_preferred', 'unre
 const LABELS = [
   'Local only — AI runs on this device',
   "Only providers that don't require an account",
-  "Providers that don't require an account, preferred — others allowed",
+  'Providers that do not require an account first, others allowed',
   'Any provider, including ones that require an account',
 ]
 
