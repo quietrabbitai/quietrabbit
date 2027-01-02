@@ -571,28 +571,48 @@ async fn a_hung_windows_child_is_killed_at_the_wall_clock() {
         program: PathBuf::from("cmd.exe"),
         args: vec!["/c".into(), "for /L %i in (1,0,1) do @rem".into()],
     };
+    // The helper spins. production() would set the CPU limit from the 1 s wall
+    // clock, and the job could then end it first (Exit, not Timeout).
+    let limits = ParseLimits {
+        cpu_secs: 20,
+        ..limits(Duration::from_secs(1), 1000)
+    };
     let started = Instant::now();
-    let got = extract_in_child(&command, b"x", limits(Duration::from_secs(1), 1000)).await;
+    let got = extract_in_child(&command, b"x", limits).await;
     let took = started.elapsed();
     assert_eq!(got, Err(ParseFailure::Timeout));
     assert!(took < Duration::from_secs(5), "took {took:?}");
 }
 
-/// Windows: the child is in a job with one process allowed, so a child that
-/// tries to start another fails (cmd.exe cannot run ping).
+/// Windows: the child is in a job with one process allowed, so the second
+/// cmd.exe it asks for never prints "ran"; the outer one still reaches "done".
+/// The same script outside a job prints both, so the silence is the job's doing.
+/// The appended memory cap arguments land in the `rem`.
 #[cfg(windows)]
 #[tokio::test]
 async fn a_windows_child_cannot_start_another_process() {
+    // The inner program by full path: the child's environment has no PATH.
+    let script = r"%SystemRoot%\System32\cmd.exe /d /c echo ran & echo done & exit 0 & rem";
+
+    let root = std::env::var_os("SystemRoot").expect("SystemRoot");
+    let control = std::process::Command::new("cmd.exe")
+        .args(["/c", script])
+        .env_clear()
+        .env("SystemRoot", root)
+        .output()
+        .expect("the control");
+    let control = String::from_utf8_lossy(&control.stdout);
+    assert!(
+        control.contains("ran") && control.contains("done"),
+        "outside a job both run: {control:?}"
+    );
+
     let command = ParseCommand {
         program: PathBuf::from("cmd.exe"),
-        args: vec![
-            "/c".into(),
-            "ping -n 1 127.0.0.1 >NUL && echo ran || echo refused".into(),
-        ],
+        args: vec!["/c".into(), script.into()],
     };
     let got = extract_in_child(&command, b"x", limits(WALL, 1000)).await;
-    assert!(
-        !matches!(&got, Ok(text) if text.contains("ran")),
-        "the inner process ran: {got:?}"
-    );
+    let text = got.expect("the outer cmd ran to its end");
+    assert!(text.contains("done"), "the outer cmd ran: {text:?}");
+    assert!(!text.contains("ran"), "the inner process ran: {text:?}");
 }

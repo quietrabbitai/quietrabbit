@@ -134,7 +134,7 @@ pub fn resume(pid: u32) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    use std::process::Command;
+    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::JobObjects::{IsProcessInJob, QueryInformationJobObject};
@@ -225,22 +225,35 @@ mod tests {
     }
 
     /// Runner test (items.id=700): ActiveProcessLimit = 1, so the child
-    /// cannot start a process of its own.
+    /// cannot start a process of its own. Outside a job the same script exits
+    /// with the inner cmd.exe's 7; in the job the outer one runs ("started")
+    /// and does not get that 7.
     #[test]
     fn the_child_cannot_start_another_process() {
         use std::os::windows::process::CommandExt;
+        let script = r"echo started & %SystemRoot%\System32\cmd.exe /d /c exit 7";
+        let control = Command::new("cmd.exe")
+            .args(["/c", script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .expect("the control");
+        assert_eq!(control.code(), Some(7), "outside a job the inner one runs");
+
         let job = ParseJob::new(2 * GIB, 20).expect("a job");
-        let mut child = Command::new("cmd.exe")
-            .args(["/c", "cmd.exe /c exit 7"])
+        let child = Command::new("cmd.exe")
+            .args(["/c", script])
+            .stdout(Stdio::piped())
             .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
             .spawn()
             .expect("spawn");
-        // SAFETY: the child's handle is open until it is dropped below.
+        // SAFETY: the child's handle is open until wait_with_output takes it.
         unsafe { job.assign(child.as_raw_handle()) }.expect("assign");
         resume(child.id()).expect("resume");
-        let status = child.wait().expect("wait");
+        let out = child.wait_with_output().expect("wait");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("started"), "the outer cmd ran: {text:?}");
         assert_ne!(
-            status.code(),
+            out.status.code(),
             Some(7),
             "the inner cmd.exe must not have run"
         );
