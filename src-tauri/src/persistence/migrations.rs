@@ -262,6 +262,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/messages_012.sql"),
     },
     SchemaFile {
+        prefix: "messages",
+        version: 13,
+        sql: include_str!("../../schema/messages_013.sql"),
+    },
+    SchemaFile {
         prefix: "outputs",
         version: 1,
         sql: include_str!("../../schema/outputs_001.sql"),
@@ -9797,6 +9802,31 @@ mod item_1079_tests {
             .await,
             vec!["quiet-rabbit-chat"]
         );
+    }
+
+    /// items.id=902 (messages_013): a chat from before the column is the plain chat.
+    #[tokio::test]
+    async fn a_chat_from_before_its_focus_column_has_none() {
+        let (mut conn, _dir) = old_db("messages", 12, Some(KEY)).await;
+        put(
+            &mut conn,
+            "chats",
+            &[("id", "c1"), ("context_key", "chat-1"), ("title", "kept")],
+        )
+        .await;
+        // Twice: a second open replays nothing.
+        for _ in 0..2 {
+            run_migrations(&mut conn, "messages", Some(KEY))
+                .await
+                .unwrap();
+        }
+        let rows = strings(
+            &mut conn,
+            "SELECT id || '|' || context_key || '|' || title || '|' || (focus_id IS NULL)
+             FROM chats",
+        )
+        .await;
+        assert_eq!(rows, vec!["c1|chat-1|kept|1"]);
     }
 
     /// Every outputs table with a Focus column is seeded, so a table added to the

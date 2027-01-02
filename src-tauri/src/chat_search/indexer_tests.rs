@@ -93,7 +93,7 @@ impl Env {
     }
 
     async fn say(&self, id: &str, text: &str) {
-        chat_store::ensure_chat_and_bump_activity(USER, PERSONA, &key(), "chat-1", None)
+        chat_store::ensure_chat_and_bump_activity(USER, PERSONA, &key(), "chat-1", None, None)
             .await
             .unwrap();
         let mut conn = self.db().await;
@@ -471,7 +471,7 @@ async fn another_account_unlocked_later_gets_its_own_turn() {
     let env = Env::new().await;
     env.say("m1", "text").await;
     crate::test_support::grant_persona(&env.pool, SECOND, THEIRS).await;
-    chat_store::ensure_chat_and_bump_activity(SECOND, THEIRS, &key(), "chat-1", None)
+    chat_store::ensure_chat_and_bump_activity(SECOND, THEIRS, &key(), "chat-1", None, None)
         .await
         .unwrap();
 

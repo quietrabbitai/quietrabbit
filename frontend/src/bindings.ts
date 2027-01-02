@@ -1582,6 +1582,8 @@ export type ChatInfo = {
 	/**  The provider and model an API Chat is bound to; None for a QR chat. */
 	provider_id: string | null,
 	model_id: string | null,
+	/**  items.id=902: the Focus the chat belongs to. None is the plain chat. */
+	focus_id: string | null,
 };
 
 export type ChatMeaningResults = {

@@ -24,6 +24,7 @@ export function createUnsentChat(personaId: string): ChatInfo {
     kind: 'qr',
     provider_id: null,
     model_id: null,
+    focus_id: null,
   }
 }
 

@@ -4899,6 +4899,7 @@ mod tests {
             &persona_id,
             &key_hex,
             &unnamed,
+            None,
             None
         )
         .await
