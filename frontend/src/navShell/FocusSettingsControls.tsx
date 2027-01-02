@@ -10,6 +10,13 @@
 // for it, so a value nobody can see is never written. The confirmation still
 // names it if the backend ever says it would loosen.
 //
+// Only the choices the Focus can use are offered; get_focus_settings says which
+// (usable_values, strictest first). A stored value wider than the last of them is
+// shown as the last and is never rewritten by looking at it (the setup opt-in of
+// decisions.id=891 writes such values). A Focus whose AI only runs on this
+// computer shows a sentence and no choice, except where the backend says that the
+// setting is the web search choice: then its two values are a checkbox.
+//
 // items.id=533: FrictionGateDetail and its parser moved to
 // ./frictionGateDetail.ts (a non-JSX module, importable by a plain Node
 // test) -- see that file's own header for why it's hand-declared rather
@@ -28,6 +35,7 @@ import {
   commands,
   type ExternalAccess,
   type FocusInfo,
+  type FocusSettingsView,
   type PrivacyPreference,
   type UpdateFocusSettingsRequest,
 } from '../bindings'
@@ -54,12 +62,11 @@ function privacyTierLabelKey(value: PrivacyPreference): string {
 // old shared TIER_VALUES=[1,2,3] this select used to reuse from the
 // privacy-tier list. anonymous_preferred is a genuinely new option with no
 // legacy 1/2/3 slot (PROVIDER_REGISTRY_AND_TIER_MODEL_SPEC.md Part 6b).
-const MAX_PERMITTED_TIER_VALUES: ExternalAccess[] = [
-  'local_only',
-  'anonymous_required',
-  'anonymous_preferred',
-  'unrestricted',
-]
+// The list itself now comes from the backend, per Focus (usable_values).
+function shownValue({ settings, usable_values }: FocusSettingsView): ExternalAccess {
+  const stored = settings.max_permitted_tier
+  return usable_values.includes(stored) ? stored : usable_values[usable_values.length - 1]
+}
 
 // items.id=448: plain-language labels, not "anonymous"/"external" (backend
 // vocabulary) -- mirrors the plain-language pattern already shipped on
@@ -96,7 +103,7 @@ export function FocusSettingsControls({
   onSaved,
 }: FocusSettingsControlsProps) {
   const { t } = useTranslation()
-  const [settings, setSettings] = useState<FocusInfo | null>(null)
+  const [view, setView] = useState<FocusSettingsView | null>(null)
   // items.id=448: default 'anonymous_required' -- the practical equivalent
   // of the old numeric default (2), via ExternalAccess::from_legacy_tier's
   // own 2->AnonymousRequired mapping. Overwritten immediately once real
@@ -113,14 +120,14 @@ export function FocusSettingsControls({
 
   useEffect(() => {
     let cancelled = false
-    setSettings(null)
+    setView(null)
     setLoadError(null)
     setSaved(false)
     commands.getFocusSettings(personaId, focusId).then((result) => {
       if (cancelled) return
       if (result.status === 'ok') {
-        setSettings(result.data)
-        setDraftMaxPermittedTier(result.data.max_permitted_tier)
+        setView(result.data)
+        setDraftMaxPermittedTier(shownValue(result.data))
       } else {
         setLoadError(result.error)
       }
@@ -133,18 +140,18 @@ export function FocusSettingsControls({
   // The question takes the focus when it opens; its answer gives it back to the
   // setting (the buttons that had it are gone or disabled by then).
   const gateRef = useRef<HTMLDivElement>(null)
-  const selectRef = useRef<HTMLSelectElement>(null)
+  const controlRef = useRef<HTMLElement>(null)
   const asking = pendingGate !== null
   const asked = useRef(false)
   useEffect(() => {
     if (asking) gateRef.current?.focus()
-    else if (asked.current) selectRef.current?.focus()
+    else if (asked.current) controlRef.current?.focus()
     asked.current = asking
   }, [asking])
 
   const applyResult = useCallback(
     (info: FocusInfo) => {
-      setSettings(info)
+      setView((v) => v && { ...v, settings: info })
       setDraftMaxPermittedTier(info.max_permitted_tier)
       setPendingGate(null)
       setPendingRequest(null)
@@ -210,50 +217,77 @@ export function FocusSettingsControls({
         // revert the draft to the last-known-saved values.
         setPendingGate(null)
         setPendingRequest(null)
-        if (settings) setDraftMaxPermittedTier(settings.max_permitted_tier)
+        if (view) setDraftMaxPermittedTier(shownValue(view))
       })
   }
 
   if (loadError) {
     return <p role="alert">{t('navShell.focusSettings.loadError', { message: sharedErrorText(t, loadError) })}</p>
   }
-  if (!settings) {
+  if (!view) {
     return <p>{t('navShell.focusSettings.loading')}</p>
   }
 
+  const { usable_values: usable, is_web_search_choice: isWebSearch } = view
+  const onThisComputer = <p>{t('navShell.focusSettings.localOnlyFocus')}</p>
+  if (usable.length === 1) return onThisComputer
+
+  const choose = (value: ExternalAccess) => {
+    setDraftMaxPermittedTier(value)
+    setSaved(false)
+  }
+  const controlProps = {
+    ref: (el: HTMLElement | null) => {
+      controlRef.current = el
+    },
+    // What the open question names is what its answer applies.
+    disabled: saving || asking,
+  }
   const maxPermittedTierId = `focus-settings-max-permitted-tier-${personaId}-${focusId}`
+  const webSearchNoteId = `focus-settings-web-search-note-${personaId}-${focusId}`
   const gateHeadingId = `focus-settings-gate-${personaId}-${focusId}`
 
   return (
     <div className="focus-settings-controls">
-      <div>
-        <label htmlFor={maxPermittedTierId}>
-          {t('navShell.focusSettings.maxPermittedTierLabel')}
-        </label>
-        <select
-          ref={selectRef}
-          id={maxPermittedTierId}
-          value={draftMaxPermittedTier}
-          // What the open question names is what its answer applies.
-          disabled={saving || asking}
-          onChange={(event) => {
-            setDraftMaxPermittedTier(event.target.value as ExternalAccess)
-            setSaved(false)
-          }}
-        >
-          {MAX_PERMITTED_TIER_VALUES.map((tier) => (
-            <option key={tier} value={tier}>
-              {t(maxPermittedTierLabelKey(tier))}
-            </option>
-          ))}
-        </select>
-        <p className="focus-settings-controls__note">{t('navShell.focusSettings.ownLimitNote')}</p>
-      </div>
+      {isWebSearch ? (
+        <>
+          {onThisComputer}
+          <label>
+            <input
+              {...controlProps}
+              type="checkbox"
+              checked={draftMaxPermittedTier !== usable[0]}
+              aria-describedby={webSearchNoteId}
+              onChange={(event) => choose(usable[event.target.checked ? 1 : 0])}
+            />{' '}
+            {t('navShell.focusSettings.webSearchLabel')}
+          </label>
+          <p id={webSearchNoteId}>{t('navShell.focusSettings.webSearchNote')}</p>
+        </>
+      ) : (
+        <div>
+          <label htmlFor={maxPermittedTierId}>
+            {t('navShell.focusSettings.maxPermittedTierLabel')}
+          </label>
+          <select
+            {...controlProps}
+            id={maxPermittedTierId}
+            value={draftMaxPermittedTier}
+            onChange={(event) => choose(event.target.value as ExternalAccess)}
+          >
+            {usable.map((tier) => (
+              <option key={tier} value={tier}>
+                {t(maxPermittedTierLabelKey(tier))}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       <button
         type="button"
         onClick={handleSave}
-        disabled={saving || asking || draftMaxPermittedTier === settings.max_permitted_tier}
+        disabled={saving || asking || draftMaxPermittedTier === shownValue(view)}
       >
         {t('navShell.focusSettings.saveButton')}
       </button>
@@ -291,15 +325,17 @@ export function FocusSettingsControls({
             )}
             {pendingGate.max_permitted_tier_would_loosen && (
               <li>
-                {t('navShell.focusSettings.gateConfirmMaxPermittedTier', {
-                  from: t(maxPermittedTierLabelKey(pendingGate.existing_max_permitted_tier)),
-                  to: t(
-                    maxPermittedTierLabelKey(
-                      pendingGate.requested_max_permitted_tier ??
-                        pendingGate.existing_max_permitted_tier,
-                    ),
-                  ),
-                })}
+                {isWebSearch
+                  ? t('navShell.focusSettings.gateConfirmWebSearch')
+                  : t('navShell.focusSettings.gateConfirmMaxPermittedTier', {
+                      from: t(maxPermittedTierLabelKey(pendingGate.existing_max_permitted_tier)),
+                      to: t(
+                        maxPermittedTierLabelKey(
+                          pendingGate.requested_max_permitted_tier ??
+                            pendingGate.existing_max_permitted_tier,
+                        ),
+                      ),
+                    })}
               </li>
             )}
           </ul>

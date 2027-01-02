@@ -258,7 +258,7 @@ export const commands = {
 	 *  get_focus_settings takes both persona_id and focus_id — the store key is
 	 *  composite. The IPC spec lists focus_id only (higher-level abstraction).
 	 */
-	getFocusSettings: (personaId: string, focusId: string) => typedError<FocusInfo, string>(__TAURI_INVOKE("get_focus_settings", { personaId, focusId })),
+	getFocusSettings: (personaId: string, focusId: string) => typedError<FocusSettingsView, string>(__TAURI_INVOKE("get_focus_settings", { personaId, focusId })),
 	/**
 	 *  Applies a Focus settings change directly, UNLESS the change would loosen
 	 *  privacy_tier or move focus_profile to 'protected' -- in which case this
@@ -2296,6 +2296,25 @@ export type FocusLaunchConfig = {
 	/**  The optional short line for a one-line row. */
 	ui_one_liner: string | null,
 	questions: LaunchQuestionView[],
+};
+
+/**
+ *  What get_focus_settings returns: the stored settings as they are, and what the
+ *  Focus's one setting (max_permitted_tier) can choose between.
+ */
+export type FocusSettingsView = {
+	settings: FocusInfo,
+	/**
+	 *  The values this Focus can use, strictest first, never empty. The stored value
+	 *  may be wider than the last of them (a new Persona's row can be, and
+	 *  decisions.id=891 writes such values): it then counts as the last one.
+	 */
+	usable_values: ExternalAccess[],
+	/**
+	 *  True when the values mean "web searches are not offered" and "they are"
+	 *  (web_search::detect): this Focus's model always runs on this computer.
+	 */
+	is_web_search_choice: boolean,
 };
 
 export type FreeTierDto = {

@@ -61,13 +61,8 @@
 .focus-settings-controls select {
   width: 100%;
   max-width: 480px;
+  margin-bottom: 8px;
   font: inherit;
-}
-
-.focus-settings-controls__note {
-  margin: 4px 0 8px;
-  font-size: 12px;
-  color: var(--text-muted);
 }
 
 .focus-settings-controls__gate-confirm {

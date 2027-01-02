@@ -43,5 +43,9 @@ paths:
   this Focus can send things"; its old name stands in no message. privacy_tier has no control until
   items.id=446, and a save sends null for it. A settings row whose id is no Focus is left out (cloud-chat: no
   code acts on its ceiling, the copy review's target tier is 1), and so are the two Focuses whose online steps
-  stop a run at "Local only" (focusList.ts NOT_OFFERED_YET). A loosening always asks; the stored value may
-  be wider than the Focus's own limit, and the stricter one counts.
+  stop a run at "Local only" (focusList.ts NOT_OFFERED_YET). A loosening always asks. Only what the Focus
+  can use is offered, and the backend says what (get_focus_settings usable_values): up to its own limit
+  (lifecycle.rs shipped_focus_limit, the stricter of manifest and shipped file); one value alone shows a
+  sentence and no choice. Quiet Rabbit Chat's setting is the web search choice (is_web_search_choice,
+  detect.rs OFFER_VALUES), a checkbox under the sentence. A stored value may be wider: it is shown as the last
+  usable one, not rewritten and not refused (decisions.id=891 writes it).

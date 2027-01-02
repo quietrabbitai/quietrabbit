@@ -48,6 +48,7 @@ assert.equal(
   "Your message was saved, but the reply could not be started. Send a new message to continue.",
 )
 assert.deepEqual([...SHARED_ERROR_CODES].sort(), [
+  'focus_limit_unavailable',
   'friction_gate_nonce_invalid',
   'persona_lookup_unavailable',
   'turn_saved_no_reply',

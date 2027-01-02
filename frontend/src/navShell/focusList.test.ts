@@ -41,15 +41,26 @@ interface Request {
   max_permitted_tier: string
 }
 const NAMES: Record<string, string> = {
+  'api-chat': 'API Chat',
   'writing-assistant': 'Writing Assistant',
   'research-and-buy': 'Research & Buy',
   'quiet-rabbit-chat': 'Quiet Rabbit Chat',
+  'made-up-local': 'Made-up Local Focus',
 }
 const stored: Record<string, string> = {
+  'api-chat': 'anonymous_required',
   'cloud-chat': 'anonymous_required',
+  'made-up-local': 'unrestricted',
   'quiet-rabbit-chat': 'anonymous_required',
   'research-and-buy': 'anonymous_required',
   'writing-assistant': 'anonymous_required',
+}
+// How many values each Focus can use, as the backend answers it.
+const usable: Record<string, number> = {
+  'api-chat': 4,
+  'made-up-local': 1,
+  'quiet-rabbit-chat': 2,
+  'writing-assistant': 2,
 }
 const requests: Request[] = []
 const answers: string[] = []
@@ -67,7 +78,11 @@ const commands = {
   listFocuses: () => ok(Object.keys(stored).map(info)),
   getFocusLaunchConfig: (id: string) =>
     id in NAMES ? ok({ focus_id: id, display_name: NAMES[id] }) : err('invalid_focus_id'),
-  getFocusSettings: (_persona: string, id: string) => ok(info(id)),
+  getFocusSettings: (_persona: string, id: string) => ok({
+      settings: info(id),
+      usable_values: LADDER.slice(0, usable[id]),
+      is_web_search_choice: id === 'quiet-rabbit-chat',
+    }),
   updateFocusSettings: (request: Request) => {
     requests.push(request)
     const [from, to] = [stored[request.focus_id], request.max_permitted_tier]
@@ -116,6 +131,8 @@ assert.deepEqual(
   {
     status: 'ok',
     rows: [
+      { id: 'api-chat', name: 'API Chat' },
+      { id: 'made-up-local', name: 'Made-up Local Focus' },
       { id: 'quiet-rabbit-chat', name: 'Quiet Rabbit Chat' },
       { id: 'writing-assistant', name: 'Writing Assistant' },
     ],
@@ -129,7 +146,7 @@ assert.deepEqual(
   ),
   {
     status: 'ok',
-    rows: ['cloud-chat', 'quiet-rabbit-chat', 'writing-assistant'].map((id) => ({ id, name: id })),
+    rows: ['api-chat', 'cloud-chat', 'made-up-local', 'quiet-rabbit-chat', 'writing-assistant'].map((id) => ({ id, name: id })),
   },
   'a name that cannot be read keeps its row',
 )
@@ -292,7 +309,8 @@ interface Props {
   disabled?: boolean
   value?: string
   onClick?: () => void
-  onChange?: (event: { target: { value: string } }) => void
+  checked?: boolean
+  onChange?: (event: { target: { value?: string; checked?: boolean } }) => void
 }
 const props = (node: Node): Props => {
   const own = Object.entries(node).find(([key]) => key.startsWith('__reactProps'))
@@ -322,11 +340,11 @@ const choose = (label: string) => {
 }
 const question = () => all(container, (n) => n.attributes.role === 'alertdialog')
 const says = (text: string) => container.textContent.includes(text)
-const FOCUS = 'writing-assistant'
+const FOCUS = 'api-chat'
 const reopen = async () => {
-  await press('Writing Assistant')
+  await press(NAMES[FOCUS])
   assert.equal(byTag('SELECT').length, 0, 'closed')
-  await press('Writing Assistant')
+  await press(NAMES[FOCUS])
 }
 
 await act(() =>
@@ -334,18 +352,19 @@ await act(() =>
 )
 assert.deepEqual(
   byTag('BUTTON').map((b) => b.textContent),
-  ['Quiet Rabbit Chat', 'Writing Assistant'],
+  ['API Chat', 'Made-up Local Focus', 'Quiet Rabbit Chat', 'Writing Assistant'],
   'a flat list of Focus names',
 )
 assert.equal(byTag('SELECT').length, 0, 'nothing is open at first')
 
 // One Focus opens at a time, in place.
 await press('Quiet Rabbit Chat')
-await press('Writing Assistant')
-assert.ok(says('Settings for Writing Assistant') && !says('Settings for Quiet Rabbit Chat'))
-assert.ok(!/Privacy tier|strictest|writing-assistant/.test(container.textContent), 'hidden, no ids')
+await press('API Chat')
+assert.ok(says('Settings for API Chat') && !says('Settings for Quiet Rabbit Chat'))
+assert.ok(!/Privacy tier|strictest|api-chat/.test(container.textContent), 'hidden, no ids')
 
-// The setting: its label names it, its four choices in order, the stored value shown.
+// The setting: its label names it, its four choices in order (this Focus has no
+// stricter limit of its own), the stored value shown.
 const [label] = byTag('LABEL')
 assert.equal(label.textContent, 'Where this Focus can send things')
 assert.equal(label.attributes.for, select().attributes.id)
@@ -428,6 +447,90 @@ assert.ok(says(t('errors.frictionGateNonceInvalid')))
 assert.equal(question().length, 0)
 assert.equal(shown(), LABELS[2])
 assert.equal(stored[FOCUS], 'local_only')
+
+// Only what a Focus can use is offered. A stored value wider than its own limit is
+// shown as the limit and is not rewritten, neither by opening nor by closing.
+const before = requests.length
+stored['writing-assistant'] = 'unrestricted'
+await press('Writing Assistant')
+assert.deepEqual(
+  select().options.map((o) => o.textContent),
+  LABELS.slice(0, 2),
+  'nothing above the own limit',
+)
+assert.equal(shown(), LABELS[1], 'the wider value is shown as the limit')
+assert.equal(props(button('Save')).disabled, true, 'nothing to save')
+await press('Writing Assistant')
+assert.equal(requests.length, before, 'nothing was sent')
+assert.equal(stored['writing-assistant'], 'unrestricted', 'nothing was rewritten')
+// From there: tightening saves at once, and going back up to the limit asks.
+await press('Writing Assistant')
+await choose(LABELS[0])
+await press('Save')
+assert.equal(question().length, 0)
+assert.equal(stored['writing-assistant'], 'local_only')
+await choose(LABELS[1])
+await press('Save')
+assert.equal(question().length, 1)
+await press('Confirm')
+assert.equal(stored['writing-assistant'], 'anonymous_required')
+
+// A Focus with one usable value: a sentence, nothing to choose or save.
+const SENTENCE = 'The AI in this Focus always runs on this computer.'
+await press('Made-up Local Focus')
+assert.ok(says(SENTENCE) && !says('Offer web searches'))
+assert.equal(byTag('SELECT').length + byTag('INPUT').length, 0, 'no choice')
+assert.equal(byTag('BUTTON').length, 4, 'no Save, only the four rows')
+assert.equal(stored['made-up-local'], 'unrestricted', 'the wider value stays')
+
+// The web search choice: the sentence and a checkbox. A wider stored value shows as
+// offering and is not rewritten.
+const CHAT = 'quiet-rabbit-chat'
+const sent = requests.length
+stored[CHAT] = 'unrestricted'
+await press('Quiet Rabbit Chat')
+const box = () => {
+  const found = byTag('INPUT')
+  assert.equal(found.length, 1, 'one checkbox')
+  return found[0]
+}
+const offering = () => props(box()).checked
+const tick = (checked: boolean) => {
+  assert.ok(!props(box()).disabled, 'the choice can be changed')
+  return act(() => props(box()).onChange?.({ target: { checked } }))
+}
+assert.ok(says(SENTENCE))
+assert.ok(says('Quiet Rabbit drafts the search. Nothing is sent until you press Search.'))
+assert.equal(byTag('SELECT').length, 0, 'no general values')
+assert.ok(byTag('LABEL')[0].textContent.includes('Offer web searches'))
+assert.equal(offering(), true)
+assert.equal(props(button('Save')).disabled, true)
+assert.equal(requests.length, sent)
+assert.equal(stored[CHAT], 'unrestricted')
+
+await tick(false)
+await press('Save')
+assert.equal(question().length, 0, 'turning off does not ask')
+assert.equal(stored[CHAT], 'local_only')
+assert.equal(offering(), false)
+
+for (const answer of ['Cancel', 'Confirm']) {
+  await tick(true)
+  await press('Save')
+  assert.equal(question().length, 1, 'turning on asks')
+  assert.ok(question()[0].textContent.includes('Quiet Rabbit will offer web searches'))
+  assert.ok(
+    !LABELS.some((l) => question()[0].textContent.includes(l)) &&
+      !question()[0].textContent.includes('send things'),
+    'not the general values',
+  )
+  assert.equal(props(box()).disabled, true, 'the question stays about this change')
+  assert.equal(stored[CHAT], 'local_only', 'nothing is saved before the answer')
+  await press(answer)
+  assert.equal(offering(), answer === 'Confirm')
+  assert.ok(focused === box(), 'the focus goes back to the checkbox')
+}
+assert.equal(stored[CHAT], 'anonymous_required')
 
 await act(() => root.unmount())
 assert.deepEqual(errors, [], 'React reported no error')
