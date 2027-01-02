@@ -85,7 +85,7 @@ async fn drafted(store_working_draft: bool) -> (String, sqlx::SqlitePool) {
         .await
         .unwrap();
     }
-    post(&chat(), "o1", DRAFT, None, &[])
+    post(&chat(), "o1", DRAFT, None, &[], None)
         .await
         .unwrap()
         .unwrap();
@@ -218,7 +218,7 @@ async fn keeping_everything_changes_no_document() {
         assert_eq!(checks[0].1.state, CheckState::Answered);
         assert!(checks[0].1.items.iter().all(|i| i.state == ItemState::Kept));
         // Kept values are not asked again, and the check cannot be answered twice.
-        post(&chat(), "o1", DRAFT, None, &[]).await.unwrap();
+        post(&chat(), "o1", DRAFT, None, &[], None).await.unwrap();
         assert!(self::checks()
             .await
             .iter()
@@ -348,7 +348,7 @@ async fn a_late_answer_asks_first_and_then_changes_the_newest_draft() {
         )
         .await
         .unwrap();
-        post(&chat(), "o2", newer, None, &[]).await.unwrap();
+        post(&chat(), "o2", newer, None, &[], None).await.unwrap();
 
         let yes = [a(0, Choice::Yours)];
         let first = answer(&chat(), &pool, &check, &yes, false, no_model)
@@ -518,6 +518,38 @@ async fn a_failure_after_the_version_is_shown_still_reports_the_change() {
         .unwrap();
         assert_eq!(done, Applied::Done { new_version: true });
         assert_eq!(documents().await.len(), 2);
+    })
+    .await;
+}
+
+/// items.id=1086: a new version is saved without the output scan, as any
+/// finished output is; it reads back as never scanned.
+#[tokio::test]
+async fn a_new_version_is_saved_without_the_output_scan() {
+    sandbox(async {
+        let (check, pool) = drafted(true).await;
+        answer(
+            &chat(),
+            &pool,
+            &check,
+            &[a(0, Choice::Yours)],
+            false,
+            no_model,
+        )
+        .await
+        .unwrap();
+        let docs = documents().await;
+        assert_eq!(docs.len(), 2);
+        let mut conn = output_store::open_outputs_db(USER, PERSONA, KEY)
+            .await
+            .unwrap();
+        let scanned: Option<String> =
+            sqlx::query_scalar("SELECT pg_scan_completed_at FROM outputs WHERE id = ?")
+                .bind(&docs[1].0)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(scanned, None, "the new version is saved as never scanned");
     })
     .await;
 }

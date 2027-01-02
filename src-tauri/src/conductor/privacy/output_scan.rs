@@ -1,5 +1,12 @@
 // src-tauri/src/conductor/privacy/output_scan.rs
 //
+// items.id=1086: NO PRODUCTION CALLER since that item. The full scan of every
+// finished output (lifecycle.rs output(), fact_check_apply.rs save_version) was
+// removed because nothing read its result; the copy review scans what leaves.
+// The module stays, tested, for an export boundary that needs it (decision D3 of
+// handoff 26 task 189, built on recommendation); PrivacyGateway::scan_output is
+// its one entry point. Delete it with that method if none appears.
+//
 // cb-09 -- Output Privacy Guardian scan.
 // Foundation block, items.id=128 / decisions.id=621 (catalog_status
 // 'confirmed'). BUILD STATUS 2026-07-25 (Chat-DEV full-catalog survey,

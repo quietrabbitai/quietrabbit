@@ -118,6 +118,9 @@ async fn refresh(
             pricing_texts: cat.pricing_texts.clone(),
         },
     );
+    // items.id=1085 W1: a refresh needs a live agreement to the provider as it
+    // is now; each call agrees to the row it refreshes (its server's address).
+    crate::spend::consent_check::consent_to_default(conn, cat.rows(), false).await;
     refresh_impl(
         &loopback_client(),
         conn,
@@ -839,6 +842,9 @@ async fn an_uncurated_model_can_be_priced_by_the_user() {
 
 mod selection {
     use super::*;
+
+    // handoff 28 task 213: a test that catches a mutation no other test noticed.
+    include!("mutation_guard_213_provider_models_tests.rs");
     use crate::persistence::user_provider_preference_store::resolve_model_selection;
 
     const USER: &str = "sel-cmd-user";

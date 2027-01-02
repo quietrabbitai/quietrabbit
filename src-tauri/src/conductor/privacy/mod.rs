@@ -9,7 +9,9 @@ pub mod fact_identity;
 pub mod gate1;
 pub mod gate2;
 pub mod gate3;
+pub mod held_copy;
 pub mod high_risk;
+pub mod invisible;
 pub mod logger;
 #[cfg(test)]
 mod outgoing_review_tests;

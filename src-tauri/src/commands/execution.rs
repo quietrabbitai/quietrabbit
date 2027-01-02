@@ -317,7 +317,13 @@ pub(crate) async fn plan_preflight(
         focus_id,
         Some(context_key),
     );
-    if run.load().await.is_err() || run.authorize_checks().await.is_err() {
+    match run.load().await {
+        Ok(()) => {}
+        // items.id=1105: refused here, before the turn is saved.
+        Err(e @ LifecycleError::WritingModelNeeded) => return Err(e.to_string()),
+        Err(_) => return Ok(()),
+    }
+    if run.authorize_checks().await.is_err() {
         return Ok(());
     }
     match run.plan_gate().await {
@@ -371,7 +377,36 @@ pub async fn submit_focus_run(
     pool: tauri::State<'_, sqlx::SqlitePool>,
     key_registry: State<'_, KeyRegistry>,
     plan_memory: State<'_, PlanMemory>,
+    request: SubmitFocusRunRequest,
+) -> Result<SubmitFocusRunResponse, String> {
+    // items.id=1105: nothing else goes here (crisis_refusal). The body may refuse.
+    // R1 crisis-handling floor (decisions.id=607, items.id=265): local,
+    // deterministic check on the actual fresh input for this run -- not
+    // blended with any history here, so this is already the "fresh turn".
+    let crisis_detected = crate::conductor::crisis::detect(&request.user_input);
+    crate::commands::crisis_refusal::with_crisis_block(
+        crisis_detected,
+        submit_focus_run_body(
+            app_handle,
+            scheduler,
+            pool,
+            key_registry,
+            plan_memory,
+            request,
+            crisis_detected,
+        ),
+    )
+    .await
+}
+
+async fn submit_focus_run_body(
+    app_handle: tauri::AppHandle,
+    scheduler: tauri::State<'_, Arc<ConductorScheduler>>,
+    pool: tauri::State<'_, sqlx::SqlitePool>,
+    key_registry: State<'_, KeyRegistry>,
+    plan_memory: State<'_, PlanMemory>,
     mut request: SubmitFocusRunRequest,
+    crisis_detected: bool,
 ) -> Result<SubmitFocusRunResponse, String> {
     // items.id=939: other local model work cancels a web search detection, so
     // that detection never delays it.
@@ -393,11 +428,6 @@ pub async fn submit_focus_run(
         crate::auth::writer_gate::Kind::FocusRun,
     )
     .await?;
-
-    // R1 crisis-handling floor (decisions.id=607, items.id=265): local,
-    // deterministic check on the actual fresh input for this run -- not
-    // blended with any history here, so this is already the "fresh turn".
-    let crisis_detected = crate::conductor::crisis::detect(&request.user_input);
 
     let mut run = match load_and_authorize_run(
         app_handle,
@@ -1558,7 +1588,11 @@ mod tests {
     fn every_spawn_site_records_the_runs_own_lease_epoch() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut sites = 0;
-        for file in ["commands/execution.rs", "commands/messages.rs"] {
+        for file in [
+            "commands/execution.rs",
+            "commands/messages.rs",
+            "conductor/scheduled_sweep.rs",
+        ] {
             let text = std::fs::read_to_string(root.join(file)).unwrap();
             let prod = text.split("#[cfg(test)]\nmod tests {").next().unwrap();
             let mut at = 0;
@@ -1583,7 +1617,48 @@ mod tests {
                 "{file} reads the user-wide pin"
             );
         }
-        assert_eq!(sites, 3, "the three detached spawn sites");
+        assert_eq!(
+            sites, 4,
+            "the three detached spawn sites and the sweep's resume (task 200 F6)"
+        );
+    }
+
+    /// items.id=651 COND1-6 (task 200 F6): a run the scheduled sweep resumes is
+    /// supervised too. A panic in it ends the run failed (it was left 'running'
+    /// until the next login, and the panic unwound the whole sweep tick).
+    #[tokio::test]
+    async fn a_swept_run_that_panics_ends_failed() {
+        let _root = DataRoot::new().await;
+        let user = "panic-swept";
+        seed_run(user, "run-1", "running", 0).await;
+        let end = crate::conductor::scheduled_sweep::supervise_swept_run(
+            async {
+                panicking_run().map_err(crate::conductor::lifecycle::LifecycleError::LaunchAnswers)
+            },
+            panicked(user, "run-1", false),
+        )
+        .await;
+        assert!(matches!(end, crate::task_supervision::RunEnd::Panicked(_)));
+        assert_eq!(status_of(user, "run-1").await, "failed");
+    }
+
+    /// Task 200 F6: the sweep resumes every run through supervise_swept_run, never
+    /// bare.
+    #[test]
+    fn the_sweep_resumes_its_runs_supervised() {
+        let src = include_str!("../conductor/scheduled_sweep.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        let tick = prod
+            .split("pub async fn run_periodic_sweep(")
+            .nth(1)
+            .expect("the tick");
+        let supervised = tick.find("supervise_swept_run(").expect("supervised");
+        let resume = tick.find(".resume_execution()").expect("the resume");
+        assert!(
+            supervised < resume,
+            "the resume is inside the supervised future"
+        );
+        assert_eq!(tick.matches(".resume_execution()").count(), 1);
     }
 
     /// A lost run id is not an error: nothing to finish.

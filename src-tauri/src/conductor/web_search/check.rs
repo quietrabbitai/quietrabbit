@@ -401,6 +401,30 @@ pub(crate) mod tests {
         assert_eq!(cleaned.as_deref(), None);
     }
 
+    // items.id=1087 P2 (task 162 fix (1)): the search as the card shows it has no
+    // invisible character, and a detail hidden among them is caught.
+    #[tokio::test]
+    async fn a_detail_hidden_among_invisible_characters_is_caught_in_a_search() {
+        use crate::conductor::privacy::invisible::{is_invisible, SAMPLES};
+        for c in SAMPLES {
+            let typed =
+                format!("clinic for {c}Zeta-9{c} and card 4111{c} 1111 1{c}111 1111{c} declined");
+            let query = super::super::address::clean_query(&typed).unwrap();
+            assert!(!query.chars().any(is_invisible), "{query:?}");
+            // A saved value with the character inside it matches too.
+            let saved = [format!("ze{c}ta-9")];
+            let got = check(&query, &saved, &Fake(Ok(vec![]))).await.unwrap();
+            assert_eq!(
+                got,
+                Checked::Sensitive {
+                    as_written: query.clone(),
+                    cleaned: Some("clinic for a personal detail and card declined".to_owned()),
+                },
+                "{typed:?}"
+            );
+        }
+    }
+
     #[test]
     fn debug_never_prints_the_search() {
         let checked = Checked::Sensitive {

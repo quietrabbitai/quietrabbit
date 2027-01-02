@@ -35,9 +35,27 @@ pub fn entry() -> DisclosureLogEntry {
 /// exported_file_name (disclosure_log_store::write_file_export).
 pub fn export_entry() -> DisclosureLogEntry {
     DisclosureLogEntry {
-        action_id: "file-export".to_owned(),
+        action_id: EXPORT_ACTION_ID.to_owned(),
         focus_run_id: format!("{EXPORT_RUN_ID_PREFIX}{}", uuid::Uuid::new_v4()),
         event_type: "word_export".to_owned(),
+        ..entry()
+    }
+}
+
+/// The action of a saved file's row.
+pub const EXPORT_ACTION_ID: &str = "file-export";
+/// The action of the row that says that file was never written (items.id=908,
+/// 184-F2).
+pub const EXPORT_FAILED_ACTION_ID: &str = "file-export-failed";
+
+/// The file of the export row with run id `export_run_id` could not be written.
+/// The log is append-only, so the export row stays; this row, at tier 1 and
+/// under the same run id, takes the export out of What QR shared.
+pub fn export_failed_entry(export_run_id: &str) -> DisclosureLogEntry {
+    DisclosureLogEntry {
+        action_id: EXPORT_FAILED_ACTION_ID.to_owned(),
+        focus_run_id: export_run_id.to_owned(),
+        event_type: "word_export_failed".to_owned(),
         ..entry()
     }
 }

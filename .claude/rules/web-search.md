@@ -30,7 +30,10 @@ DuckDuckGo in the system browser. QR reads and stores no results. No key, accoun
   (high-risk-details.md). Fails closed in debug
   builds too: no filter, a failure or unreadable values give a one-line notice and nothing to send. Only
   the filter's types, saved values and the patterns are caught (a health topic with no name is not), and a saved
-  value under 4 characters is not matched (carry_scan::MIN_VALUE_CHARS).
+  value under 4 characters is not matched (carry_scan::MIN_VALUE_CHARS). INVISIBLE CHARACTERS
+  (items.id=1087 P2): address.rs normalize removes every Default_Ignorable_Code_Point
+  (privacy/invisible.rs) before both checks, a joiner between two letters excepted, and the saved
+  values pass through it too, so the card shows what is sent and a detail hidden among them is caught.
 - CEILING. focus_settings(persona, quiet-rabbit-chat).max_permitted_tier. local_only or unreadable: one line, no
   search; checked again at open. The .focus max_routing_tier is not read here (it would forbid all).
 - APPROVAL. Memory only, single use, per user, Persona, chat and run. No command takes an address, and

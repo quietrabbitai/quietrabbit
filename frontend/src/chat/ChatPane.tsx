@@ -26,7 +26,7 @@ import {
 import { CONTINUE_MESSAGE, continuableReplyId } from './continueReply'
 import { PLAIN_CHAT_FOCUS_ID } from './plainChat'
 import { openAtMessage, requestToServe } from './openAtMessage'
-import { awayNotice, composer, refused, takeForSend, shownAs, typed } from './heldSends'
+import { awayNotice, composer, refused, savedAnyway, splitRefusal, takeForSend, shownAs, typed } from './heldSends'
 import { atEnd, canStop, replyNews, type ReplyNews } from './replyStream'
 import { useReplyStream } from './useReplyStream'
 import { cancelRetryWait } from './retryWait'
@@ -40,6 +40,8 @@ import { useFinalFailures } from './useFinalFailure'
 import { FinalFailureNotice } from './FinalFailureNotice'
 import { findLastCopyableReply } from './copyLastResponse'
 import { DraftCheck } from './DraftCheck'
+import { DraftNote } from './DraftNote'
+import { WritingModelOffer } from './WritingModelOffer'
 import { awaitsTypedAnswer, checkRecord, versionNote } from './draftCheckRules'
 import { useCopyReview } from '../copyReview/useCopyReview'
 import { useCopyGestures } from '../copyReview/useCopyGestures'
@@ -205,6 +207,8 @@ export function ChatPane({
   const draft = box.draft
   const [searchRound, setSearchRound] = useState(0)
   const [sendError, setSendError] = useState<string | null>(null)
+  /** items.id=1105: the crisis resources a refused send came back with. */
+  const [refusedCrisis, setRefusedCrisis] = useState<string | null>(null)
   /** items.id=904 (PLAN_904 D3 A): the run plan chooser, open for a send that answered
    *  plan_required (the turn is re-sent once approved) or for a parked run's stop notice
    *  (the run is resumed once approved). */
@@ -358,6 +362,7 @@ export function ChatPane({
   // job, not MiddleZone's.
   useEffect(() => {
     setSendError(null)
+    setRefusedCrisis(null)
     setPlanRequest(null)
     setPlanApproved(null)
     setRunStop(null)
@@ -850,6 +855,7 @@ export function ChatPane({
     const chat = chatTokenRef.current ?? chatReads.begin()
 
     setSendError(null)
+    setRefusedCrisis(null)
     setCrossPersonaCheckError(null)
     followEndRef.current = true
     resolveCrossPersonaConfirmation()
@@ -905,8 +911,14 @@ export function ChatPane({
             confirmed_cross_persona_fact_ids: confirmedFactIds,
           })
           .catch(() => ({ status: 'error' as const, error: 'internal error' }))
+        if (result.status !== 'ok') {
+          // decisions.id=607: shown even when this chat has been left.
+          const { code, crisis } = splitRefusal(result.error)
+          setRefusedCrisis(crisis)
+          result.error = code
+        }
         if (chat.stale) {
-          if (result.status !== 'ok') keep(true)
+          if (result.status !== 'ok' && !savedAnyway(result.error)) keep(true)
           return
         }
         if (result.status === 'ok') {
@@ -923,6 +935,13 @@ export function ChatPane({
             setPlanRequest({ kind: 'send', text })
           } else {
             setSendError(result.error)
+          }
+          // items.id=823 IPC-7 (task 200 F3): the turn was saved; it is shown from
+          // the chat and does not go back to the box.
+          if (savedAnyway(result.error)) {
+            const shown = await commands.listMessages(personaId, contextKey).catch(() => null)
+            if (!chat.stale && shown?.status === 'ok') setMessages(shown.data)
+            return
           }
           // IPC-3: the box was cleared for the send; a refused send puts it
           // back, above anything typed since.
@@ -1028,18 +1047,9 @@ export function ChatPane({
   const messageListRef = useRef<HTMLUListElement>(null)
   const blockTranscriptDrag = useCopyGestures(
     () => messageListRef.current,
-    (text, range, list) => {
-      const touchesMessage = Array.from(
-        list.querySelectorAll<HTMLLIElement>('li[data-message-id]'),
-      ).some((li) => range.intersectsNode(li))
-      if (!touchesMessage) {
-        // Selection touched no message content (pure chrome/whitespace) --
-        // nothing Gate3-relevant to review.
-        void navigator.clipboard.writeText(text)
-        return
-      }
-      runCopyReview(text, 'native')
-    },
+    // The selection may reach past the list (Ctrl+A, the device panel), so there is
+    // no way around the review from here.
+    (text) => runCopyReview(text, 'native'),
   )
 
   // items.id=391 (Jason, 2026-09-02): the transcript never auto-scrolled
@@ -1568,6 +1578,9 @@ export function ChatPane({
                                 : m.content}
                     </span>
                   )}
+                  {m.is_draft && !m.is_error && m.content !== '' && m.id !== liveMessageId && (
+                    <DraftNote />
+                  )}
                   {isIncompleteReply(m) && m.id !== liveMessageId && (
                     <span className="chat-pane__incomplete-note">
                       {m.reply_status === 'cancelled'
@@ -1696,6 +1709,13 @@ export function ChatPane({
           )}
         </div>
       )}
+      {/* items.id=1105 (decisions.id=607): outside the transcript, which an open
+          plan chooser can shrink to nothing. */}
+      {!collapsed && refusedCrisis && (
+        <p role="alert" className="chat-pane__send-error chat-pane__crisis-block">
+          {refusedCrisis}
+        </p>
+      )}
       <CopyReviewModal review={copyReview} />
       <CrossPersonaConfirmModal
         open={pendingCrossPersonaFacts !== null}
@@ -1734,6 +1754,7 @@ export function ChatPane({
           contextKey={contextKey}
         />
       )}
+      {!collapsed && focusId === 'writing-assistant' && <WritingModelOffer focusId={focusId} refused={sendError === 'writing_model_needed'} />}
       <form
         className="chat-pane__input-row"
         onSubmit={(e) => {

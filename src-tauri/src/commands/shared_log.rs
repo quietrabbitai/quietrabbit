@@ -33,8 +33,8 @@ use tauri::State;
 use crate::auth::registry::KeyRegistry;
 use crate::commands::persona::session_user_and_key;
 use crate::commands::shared_log_deck::{
-    self as deck, action_outcome, classify_consent, classify_disclosure, ActionOutcome, Classified,
-    Tag, HISTORY_CLEARED, SEND_EVENTS,
+    self as deck, action_outcome, classify_consent, classify_row, ActionOutcome, Classified, Tag,
+    HISTORY_CLEARED, SEND_EVENTS,
 };
 use crate::persistence::consent_history_purge as deletion;
 use crate::persistence::output_store::{API_SEND_REVIEW_FOCUS_ID, API_SEND_REVIEW_RUN_ID_PREFIX};
@@ -317,7 +317,8 @@ fn accumulate(raw: &SharedLogRaw, f: &Filters<'_>) -> BTreeMap<(String, String),
         if SEND_EVENTS.contains(&a.event_type.as_str()) {
             continue;
         }
-        let Classified::Item { tag, key } = classify_disclosure(&a.event_type, a.override_declined)
+        let Classified::Item { tag, key } =
+            classify_row(&a.event_type, a.override_declined, a.old_copy)
         else {
             continue;
         };
@@ -578,8 +579,11 @@ pub(crate) fn build_items(
         if d.day != day || SEND_EVENTS.contains(&d.event_type.as_str()) {
             continue;
         }
-        let Classified::Item { tag, key } = classify_disclosure(&d.event_type, d.override_declined)
-        else {
+        let Classified::Item { tag, key } = classify_row(
+            &d.event_type,
+            d.override_declined,
+            deck::is_old_copy_action(&d.action_id),
+        ) else {
             continue;
         };
         if let Some(want) = provider_id {
@@ -1002,6 +1006,7 @@ mod tests {
             event_type: ev.into(),
             provider: prov.map(str::to_owned),
             override_declined: false,
+            old_copy: false,
             rows: n,
             shared,
             withheld,
@@ -1970,6 +1975,126 @@ mod tests {
         assert_eq!(items[0].shared[0].text.as_deref(), Some("Job title"));
         assert_eq!(items[0].shared[1].kind, SharedLogLabelKind::Other);
         assert_eq!(items[0].kept_back[0].kind, SharedLogLabelKind::Other);
+    }
+
+    /// items.id=1086 (Jason's rulings of 2026-12-27): one rule for the rows of the old
+    /// Library copy. From f0cf63a until f95c6e3, prepare_clipboard_copy scanned under
+    /// action_id "clipboard-copy-<output id>" and refused a blocked copy. A row of it
+    /// with override_declined = 1 is a hold, with the sentence that fits its event. A
+    /// row of the scan of every finished output (action_id "output-creation") is a
+    /// background check whatever the event, and so is a copy row that refused
+    /// nothing. Every row goes through the real SQL reads: the group's counts, then
+    /// the opened list.
+    #[tokio::test]
+    async fn an_old_copy_refusal_is_kept_back_and_a_creation_scan_row_is_a_background_check() {
+        const REFUSALS: [(&str, &str); 6] = [
+            ("output_scan_full", "held.exportHeld"),
+            ("output_scan_full_legacy", "held.sensitivity"),
+            ("output_scan_timeout", "held.timeout"),
+            ("output_scan_pf_error", "held.pfError"),
+            ("output_scan_pf_unavailable", "held.pfUnavailable"),
+            ("output_scan_too_long", "held.tooLong"),
+        ];
+        let mut c = personal_db().await;
+        let mut rows: Vec<(String, &str, &str, i64)> = Vec::new();
+        for (i, (ev, _)) in REFUSALS.iter().enumerate() {
+            rows.push((format!("clipboard-copy-o{i}"), ev, "c", 1));
+            rows.push(("output-creation".to_owned(), ev, "o", 1));
+        }
+        // Whatever the event: the light scans of the same writer.
+        for ev in ["output_scan_light", "output_scan_light_legacy"] {
+            rows.push(("output-creation".to_owned(), ev, "o", 1));
+        }
+        // A copy that refused nothing.
+        rows.push(("clipboard-copy-o9".to_owned(), "output_scan_full", "c", 0));
+        for (n, (action, ev, _, declined)) in rows.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO disclosure_log
+                 (id, user_id, persona_id, focus_run_id, action_id, routing_tier, provider,
+                  fields_shared, fields_abstracted, fields_withheld, override_declined,
+                  created_at, extra_metadata, execution_tier)
+                 VALUES (?, 'u', 'p', 'r1', ?, 2, NULL, '[]', '{}', '[]', ?,
+                         '2026-11-20T10:00:00+00:00', json_object('event_type', ?), 2)",
+            )
+            .bind(n.to_string())
+            .bind(action)
+            .bind(declined)
+            .bind(*ev)
+            .execute(&mut c)
+            .await
+            .unwrap();
+        }
+        let aggs = read::disclosure_aggregates(&mut c, None, 0).await.unwrap();
+        let details = read::disclosure_details(&mut c, &["r1".into()], 0)
+            .await
+            .unwrap();
+        let raw = SharedLogRaw {
+            aggregates: aggs.events,
+            actions: aggs.actions,
+            consent: vec![],
+            run_focus: HashMap::from([("r1".to_owned(), "writing-assistant".to_owned())]),
+        };
+        let summary = build_summary(&raw, &lookups(), SharedLogWindow::Last30, today(), &NONE);
+        assert_eq!(summary.groups.len(), 1);
+        let g = &summary.groups[0];
+        assert_eq!(
+            g.kept_back, 6,
+            "the six refusals of the old copy, and nothing else"
+        );
+        assert_eq!(
+            g.background, 9,
+            "6 + 2 creation-scan rows and the copy that refused nothing"
+        );
+        let items = build_items(
+            &details,
+            &[],
+            "writing-assistant",
+            "2026-11-20",
+            &HashSet::new(),
+            &lookups(),
+            None,
+        );
+        let mut held: Vec<String> = items
+            .iter()
+            .filter(|i| i.tag == SharedLogTag::KeptBack)
+            .map(|i| i.sentence.clone())
+            .collect();
+        held.sort();
+        let mut want: Vec<String> = REFUSALS.iter().map(|(_, k)| (*k).to_owned()).collect();
+        want.sort();
+        assert_eq!(
+            held, want,
+            "one held item per refusal, with its event's sentence"
+        );
+        let hidden = items
+            .iter()
+            .filter(|i| i.tag == SharedLogTag::Hidden)
+            .count();
+        assert_eq!(hidden, 9);
+        assert_eq!(items.len(), 15);
+        // One event at a time: the copy's row is the hold and the creation scan's is not.
+        for (ev, key) in REFUSALS {
+            let one: Vec<_> = details
+                .iter()
+                .filter(|d| d.event_type == ev && d.override_declined)
+                .cloned()
+                .collect();
+            assert_eq!(one.len(), 2, "{ev}");
+            let its = build_items(
+                &one,
+                &[],
+                "writing-assistant",
+                "2026-11-20",
+                &HashSet::new(),
+                &lookups(),
+                None,
+            );
+            let mut got: Vec<(SharedLogTag, String)> =
+                its.iter().map(|i| (i.tag, i.sentence.clone())).collect();
+            got.sort_by_key(|(t, s)| (format!("{t:?}"), s.clone()));
+            assert_eq!(got[1], (SharedLogTag::KeptBack, key.to_owned()), "{ev}");
+            assert_eq!(got[0].0, SharedLogTag::Hidden, "{ev}");
+        }
     }
 
     // Serialized with the real serde derives, as the IPC layer does.

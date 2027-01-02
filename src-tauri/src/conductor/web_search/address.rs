@@ -4,6 +4,8 @@
 
 use reqwest::Url;
 
+use crate::conductor::privacy::invisible;
+
 /// The longest search text, in characters.
 pub const MAX_QUERY_CHARS: usize = 500;
 
@@ -22,24 +24,18 @@ pub enum QueryError {
 }
 
 /// One line of plain text: control characters and runs of white space become one
-/// space, and the characters that reorder or hide text are removed, so what the
-/// card shows is what is sent.
+/// space, and every character that shows nothing (Default_Ignorable_Code_Point,
+/// items.id=1087 P2) is removed but for a joiner inside a word, so what the card
+/// shows is what is sent, and both checks read it. Saved values pass through here
+/// too, so one with an invisible character in it still matches.
 pub fn normalize(text: &str) -> String {
-    text.chars()
-        .filter(|c| !is_hidden(*c))
+    invisible::remove(text)
+        .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn is_hidden(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
 }
 
 /// `normalize`, then refuse an empty or over-long search.
@@ -151,5 +147,20 @@ mod tests {
         assert_eq!(clean_query(" \n "), Err(QueryError::Empty));
         assert_eq!(clean_query(&"x".repeat(501)), Err(QueryError::TooLong));
         assert!(clean_query(&"\u{e9}".repeat(500)).is_ok());
+    }
+
+    // items.id=1087 P2: every invisible character goes, a joiner inside a word
+    // stays, and a text that still holds one is never the address.
+    #[test]
+    fn invisible_characters_are_removed_and_never_sent() {
+        for c in crate::conductor::privacy::invisible::SAMPLES {
+            let text = format!("a{c} b{c}");
+            assert_eq!(normalize(&text), "a b", "{text:?}");
+            assert_eq!(search_address(&text), Err(QueryError::BadAddress));
+            assert_eq!(clean_query(&format!("{c}")), Err(QueryError::Empty));
+        }
+        let joined = "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645} a\u{200d}b";
+        assert_eq!(normalize(joined), joined);
+        assert!(search_address(joined).is_ok());
     }
 }

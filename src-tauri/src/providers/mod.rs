@@ -16,6 +16,8 @@ pub mod ollama_client;
 pub mod ollama_install;
 pub mod pin_set;
 pub mod plan_inclusion;
+// items.id=1062 B3: the library registry manifest fetch. Nothing calls it yet.
+pub mod registry_manifest;
 pub(crate) mod seeded_address;
 pub mod sse;
 pub mod types;

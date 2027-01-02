@@ -321,6 +321,7 @@ TABLE user_provider_preference
   created_at TEXT notnull=1 pk=0 default=None
   plan_key TEXT notnull=0 pk=0 default=None
   model_id TEXT notnull=0 pk=0 default=None
+  copied_from_scope TEXT notnull=0 pk=0 default=None
 === messages ===
 TABLE chat_binding_targets
   context_key TEXT notnull=1 pk=1 default=None
@@ -362,6 +363,7 @@ TABLE messages
   outbound_content TEXT notnull=0 pk=0 default=None
   kind TEXT notnull=1 pk=0 default=Some("'text'")
   check_json TEXT notnull=0 pk=0 default=None
+  is_draft INTEGER notnull=1 pk=0 default=Some("0")
 TABLE messages_fts
   content  notnull=0 pk=0 default=None
 TABLE messages_fts_config

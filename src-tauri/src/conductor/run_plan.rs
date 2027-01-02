@@ -531,7 +531,34 @@ fn plan_step(
     focus_ceiling: ExternalAccess,
 ) -> PlanStep {
     let effective = effective_access(step, focus_ceiling);
-    let Reach { hosted_allowed, .. } = reach(req, effective);
+    let Reach {
+        local_allowed,
+        hosted_allowed,
+        ..
+    } = reach(req, effective);
+    // items.id=1105: a step with a writing model is planned on it. There is
+    // nothing to choose between, so no other offer, pin or approval.
+    if let (true, Some(model)) = (local_allowed, req.local_model.as_ref()) {
+        return PlanStep {
+            action_id: step.action_id.clone(),
+            display_name: step.display_name.clone(),
+            kind: StepKind::ModelBlock,
+            task_type: req.need.task_type.as_str(),
+            required_bar: req.range.quality_floor.min,
+            worth_paying_bar: req.range.quality_floor.max,
+            destinations: vec![Destination::Local],
+            highest_tier: req.range.highest_tier,
+            hosted_possible: false,
+            answer: ResolverAnswer::Selected {
+                subject: CapabilitySubject::Local,
+                provider_id: String::new(),
+                model_id: model.clone(),
+                cost_tier: CostTier::Local,
+                est_cost_micros: 0,
+            },
+            offers: Vec::new(),
+        };
+    }
     let resolve_for = |candidates: &[Candidate]| {
         resolve_model(&ResolveInput {
             requirement: req,
@@ -816,6 +843,17 @@ pub fn mode_alternatives(
         return Vec::new();
     };
     debug_assert_eq!(q.kind, QuestionKind::Mode);
+    // items.id=1105: another mode keeps this computer's writing model.
+    let writing = def
+        .steps
+        .iter()
+        .filter_map(|s| s.requirement.as_ref()?.local_model.as_deref())
+        .next()
+        .and_then(|m| {
+            crate::conductor::writing_profile::profiles()
+                .iter()
+                .find(|p| p.model_tag == m)
+        });
     let mut out = Vec::new();
     for opt in &q.options {
         if launch.mode.as_deref() == Some(opt.id.as_str()) {
@@ -831,7 +869,8 @@ pub fn mode_alternatives(
             .map_err(|_| "not_computable")
             .and_then(|resolved| {
                 let mut copy = def.clone();
-                run_settings::reexpand(&mut copy, &resolved).map_err(|_| "not_computable")?;
+                run_settings::reexpand(&mut copy, &resolved, writing)
+                    .map_err(|_| "not_computable")?;
                 Ok((copy, resolved))
             });
         let alt = match computed {
@@ -848,7 +887,8 @@ pub fn mode_alternatives(
                     .any(|i| {
                         let s = &copy.steps[i];
                         let req = s.requirement.as_ref().expect("planned rows have one");
-                        reach(req, effective_access(s, focus_ceiling)).hosted_allowed
+                        req.local_model.is_none()
+                            && reach(req, effective_access(s, focus_ceiling)).hosted_allowed
                     });
                 let (kind, reason) = if handoff {
                     (StrategyKind::ManualHandoff, "every_path_is_handoff")

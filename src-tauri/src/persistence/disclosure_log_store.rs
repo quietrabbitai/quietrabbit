@@ -244,15 +244,17 @@ pub async fn write_web_search(
 
 /// One file export row (items.id=1051): the event and the file's name, no folder
 /// and no content. One transaction, so a row never exists without its name.
+/// Returns the row's run id, for [`write_file_export_failed`].
 pub async fn write_file_export(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
     file_name: &str,
-) -> Result<(), PersonalStoreError> {
+) -> Result<String, PersonalStoreError> {
     let mut conn = open_personal_db(user_id, persona_id, key_hex).await?;
     let mut tx = sqlx::Connection::begin(&mut conn).await?;
     let entry = crate::conductor::clipboard_copy::export_entry();
+    let run_id = entry.focus_run_id.clone();
     let id = write_conn(&mut tx, user_id, persona_id, entry).await?;
     sqlx::query("UPDATE disclosure_log SET exported_file_name = ? WHERE id = ?")
         .bind(file_name)
@@ -260,7 +262,21 @@ pub async fn write_file_export(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(run_id)
+}
+
+/// items.id=908 (184-F2): the file of the export `export_run_id` was never
+/// written. A row of its own, so the export row is kept (append-only).
+pub async fn write_file_export_failed(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    export_run_id: &str,
+) -> Result<(), PersonalStoreError> {
+    let entry = crate::conductor::clipboard_copy::export_failed_entry(export_run_id);
+    write_one(user_id, persona_id, key_hex, entry)
+        .await
+        .map(drop)
 }
 
 // ---------------------------------------------------------------------------

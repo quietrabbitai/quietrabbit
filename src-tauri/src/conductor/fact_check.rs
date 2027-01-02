@@ -47,6 +47,10 @@ pub enum FactKind {
     Code,
     Number,
     Name,
+    /// items.id=1105: a word for a day or time the user never named.
+    When,
+    /// items.id=1105: a sentence promising something the user did not.
+    Promise,
 }
 
 /// (day, month, year when the text gave one)
@@ -876,6 +880,69 @@ pub fn missing(draft: &str, given: &[&str]) -> Vec<String> {
             if wanted && !there && !out.contains(&words) {
                 out.push(words);
             }
+        }
+    }
+    out
+}
+
+/// items.id=1105: what a writing profile's draft is also read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unspoken {
+    /// Letters and notes: days and promises.
+    Letter,
+    /// Essays: days only.
+    Essay,
+}
+
+impl Unspoken {
+    /// None for a story, whose days and promises are its own.
+    pub fn for_document_type(id: &str) -> Option<Self> {
+        match id {
+            "creative_story" => None,
+            "essay_section" => Some(Self::Essay),
+            _ => Some(Self::Letter),
+        }
+    }
+}
+
+const WHEN: &str = r"(?i)\b(?:today|yesterday|tonight|this morning|this afternoon|this evening|last night|recently)\b";
+
+/// "I'll" or "I will" and a thing to be done for the reader.
+const PROMISE: &str = r"(?i)\b(?:I['’]ll|I will|we['’]ll|we will)\b[^.!?\n]{0,20}?\b(?:catch up|call|phone|ring|be in touch|get in touch|visit|drop by|drop in|drop off|pop|send|bring|email|write)\b";
+
+/// Any promise of the user's own.
+const THEIR_PROMISE: &str = r"(?i)\b(?:I['’]ll|I will|we['’]ll|we will|I promise)\b";
+
+/// The days and promises of `draft` that nothing the user wrote holds.
+pub fn unspoken(draft: &str, given: &[&str], scope: Unspoken) -> Vec<Finding> {
+    let held = |p: &str| {
+        let p = re(p);
+        given.iter().any(|t| p.is_match(t))
+    };
+    let mut out: Vec<Finding> = Vec::new();
+    let mut add = |kind: FactKind, span: Range<usize>| {
+        let said = draft[span.clone()].to_owned();
+        match out.iter_mut().find(|f| f.said == said) {
+            Some(f) => f.spans.push(span),
+            None => out.push(Finding {
+                kind,
+                said,
+                spans: vec![span],
+                yours: None,
+            }),
+        }
+    };
+    if !held(WHEN) {
+        for m in re(WHEN).find_iter(draft) {
+            add(FactKind::When, m.range());
+        }
+    }
+    if scope == Unspoken::Letter && !held(THEIR_PROMISE) {
+        for m in re(PROMISE).find_iter(draft) {
+            // The whole sentence is what has to go.
+            let around = crate::conductor::fact_check_answer::sentence_around(draft, &m.range());
+            add(FactKind::Promise, around);
         }
     }
     out

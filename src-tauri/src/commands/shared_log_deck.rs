@@ -20,8 +20,17 @@
 //                                   local step is excluded by the tier rule)
 //   gate2_contamination_detected    Hidden (the reply is kept and flagged:
 //                                   executor.rs reply_gate2)
-//   output_scan_full                KeptBack only when override_declined = 1
-//                                   (a blocked export), otherwise Hidden
+//   output_scan_*                   Hidden, with one rule for the old Library copy
+//                                   (items.id=1086, Jason's rulings of 2026-12-27):
+//                                   from f0cf63a until f95c6e3 it scanned under
+//                                   action_id "clipboard-copy-<output id>" and
+//                                   refused a blocked copy, so such a row with
+//                                   override_declined = 1 is KeptBack, with the
+//                                   sentence of its event (classify_row). A row of
+//                                   the scan of every finished output (action_id
+//                                   "output-creation") held nothing back and stays
+//                                   Hidden, whatever the event. No writer of
+//                                   either is left.
 //   output_scan_light, _light_legacy, _pf_error, _pf_unavailable,
 //   _too_long, _full_legacy         Hidden
 //   provenance_cross_persona_omitted  Excluded (written at execution_tier 1)
@@ -55,13 +64,14 @@ pub enum Classified {
 
 /// Written at tier 1, so the tier rule drops them. Kept as an explicit list so the
 /// every-event-has-a-sentence test can tell "excluded on purpose" from "forgotten".
-pub const EXCLUDED_BY_TIER: [&str; 1] = ["provenance_cross_persona_omitted"];
+pub const EXCLUDED_BY_TIER: [&str; 2] = ["provenance_cross_persona_omitted", "word_export_failed"];
 
 /// Every disclosure_log event_type a writer emits (read from the writers and pinned
 /// by a source scan: gate1, gate2, gate3, executor, output_scan, lifecycle).
-pub const DISCLOSURE_EVENTS: [&str; 30] = [
+pub const DISCLOSURE_EVENTS: [&str; 31] = [
     "clipboard_copy",
     "word_export",
+    "word_export_failed",
     "gate1_pass",
     "gate2_contamination_detected",
     "gate3_tier_ceiling_block",
@@ -95,7 +105,56 @@ pub const DISCLOSURE_EVENTS: [&str; 30] = [
 /// The sentence of an unknown or empty event type.
 pub const UNKNOWN_KEY: &str = "bg.unknown";
 
-pub fn classify_disclosure(event_type: &str, override_declined: bool) -> Classified {
+/// The action_id under which the scan of every finished output wrote its rows
+/// (lifecycle.rs output() and fact_check_apply.rs save_version, from items.id=416
+/// until items.id=1086). That scan stored its result and stopped nothing, so its
+/// rows are background checks whatever the event.
+pub const OUTPUT_CREATION_ACTION_ID: &str = "output-creation";
+
+/// The start of the action_id of the old Library copy's scan ("clipboard-copy-<output
+/// id>", prepare_clipboard_copy in commands/library.rs, from f0cf63a until f95c6e3).
+/// It refused a blocked copy. The copy of items.id=1089 writes "clipboard-copy",
+/// with no dash, and its own clipboard_copy event.
+pub const OLD_COPY_ACTION_ID_PREFIX: &str = "clipboard-copy-";
+
+/// True for a row the old Library copy's scan wrote.
+pub fn is_old_copy_action(action_id: &str) -> bool {
+    action_id.starts_with(OLD_COPY_ACTION_ID_PREFIX)
+}
+
+/// The sentence of a copy the old Library copy refused, by the event its scan wrote.
+fn old_copy_refusal(event_type: &str) -> Option<&'static str> {
+    match event_type {
+        "output_scan_full" => Some("held.exportHeld"),
+        "output_scan_full_legacy" => Some("held.sensitivity"),
+        "output_scan_timeout" => Some("held.timeout"),
+        "output_scan_pf_error" => Some("held.pfError"),
+        "output_scan_pf_unavailable" => Some("held.pfUnavailable"),
+        "output_scan_too_long" => Some("held.tooLong"),
+        _ => None,
+    }
+}
+
+/// The placement of a row as the view reads it back (items.id=1086, Jason's rulings
+/// of 2026-12-27): a row of the old Library copy with override_declined = 1 is a hold,
+/// with the sentence of its event. Every other row is placed by classify_disclosure,
+/// where every output_scan_* event is a background check.
+pub fn classify_row(event_type: &str, override_declined: bool, old_copy: bool) -> Classified {
+    if old_copy && override_declined {
+        if let Some(key) = old_copy_refusal(event_type) {
+            return Classified::Item {
+                tag: Tag::KeptBack,
+                key,
+            };
+        }
+    }
+    classify_disclosure(event_type, override_declined)
+}
+
+/// `_override_declined` is read by no placement here since items.id=1086: the one
+/// event it split, output_scan_full, holds only through classify_row. It stays in the
+/// signature so the callers and the rows they read do not change.
+pub fn classify_disclosure(event_type: &str, _override_declined: bool) -> Classified {
     use Tag::*;
     let item = |tag, key| Classified::Item { tag, key };
     match event_type {
@@ -120,7 +179,6 @@ pub fn classify_disclosure(event_type: &str, override_declined: bool) -> Classif
         "gate_timeout" => item(KeptBack, "held.timeout"),
         "gate3_source_spans_unreviewed" => item(KeptBack, "held.spansUnreviewed"),
         "voice_profile_contamination" => item(KeptBack, "held.voiceProfile"),
-        "output_scan_full" if override_declined => item(KeptBack, "held.exportHeld"),
         // Hidden background checks
         "gate2_contamination_detected" => item(Hidden, "bg.replyFlagged"),
         "floor_consent_auto" => item(Hidden, "bg.floorApplied"),
@@ -553,8 +611,58 @@ mod tests {
             tag("gate2_contamination_detected", false),
             Some(Tag::Hidden)
         );
-        assert_eq!(tag("output_scan_full", true), Some(Tag::KeptBack));
+        assert_eq!(tag("output_scan_full", true), Some(Tag::Hidden));
         assert_eq!(tag("output_scan_full", false), Some(Tag::Hidden));
+        // items.id=1086: a refusal of the old Library copy is a hold with its event's
+        // sentence; the same event from the output-creation scan, or a copy row that
+        // refused nothing, is a background check.
+        let row = |ev, declined, action: &str| match classify_row(
+            ev,
+            declined,
+            is_old_copy_action(action),
+        ) {
+            Classified::Item { tag, key } => Some((tag, key)),
+            Classified::Excluded => None,
+        };
+        for (ev, key) in [
+            ("output_scan_full", "held.exportHeld"),
+            ("output_scan_full_legacy", "held.sensitivity"),
+            ("output_scan_timeout", "held.timeout"),
+            ("output_scan_pf_error", "held.pfError"),
+            ("output_scan_pf_unavailable", "held.pfUnavailable"),
+            ("output_scan_too_long", "held.tooLong"),
+        ] {
+            assert_eq!(
+                row(ev, true, "clipboard-copy-o1"),
+                Some((Tag::KeptBack, key)),
+                "{ev}"
+            );
+            assert!(
+                matches!(
+                    row(ev, true, OUTPUT_CREATION_ACTION_ID),
+                    Some((Tag::Hidden, _))
+                ),
+                "{ev}"
+            );
+            assert!(
+                matches!(row(ev, false, "clipboard-copy-o1"), Some((Tag::Hidden, _))),
+                "{ev}"
+            );
+            // The copy of items.id=1089 is not the old copy.
+            assert!(
+                matches!(row(ev, true, "clipboard-copy"), Some((Tag::Hidden, _))),
+                "{ev}"
+            );
+        }
+        for ev in ["output_scan_light", "output_scan_light_legacy"] {
+            assert!(
+                matches!(
+                    row(ev, true, OUTPUT_CREATION_ACTION_ID),
+                    Some((Tag::Hidden, _))
+                ),
+                "{ev}"
+            );
+        }
         assert_eq!(tag("provenance_cross_persona_omitted", false), None);
         assert!(counts_as_send("sent.plain") && !counts_as_send("sent.reapplied"));
     }

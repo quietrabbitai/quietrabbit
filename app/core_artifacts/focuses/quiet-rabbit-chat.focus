@@ -9,6 +9,10 @@ description: >
   Chat with the AI on this computer.
 version: "1.0"
 max_routing_tier: 1
+# items.id=762: the user ceiling a new Persona starts at for this Focus. What
+# seeds is tier_manifest.rs SHIPPED_DEFAULT_USER_CEILINGS; a test holds it equal
+# to this line. The loader does not read this key.
+default_user_ceiling: anonymous_required
 output_types:
   - chat
 suggest_in_focuses:

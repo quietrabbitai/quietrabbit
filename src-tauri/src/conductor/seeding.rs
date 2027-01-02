@@ -1753,6 +1753,7 @@ mod tests {
             },
             class_preference: None,
             rewrites: None,
+            local_model: None,
         });
         assert_eq!(required_names(&[plain, model]), [spec::DOCUMENT_TYPE]);
     }

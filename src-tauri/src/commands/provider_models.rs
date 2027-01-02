@@ -15,7 +15,8 @@
 //     tokens, "70000" = 0.07 USD.
 //   - No credential ever appears in a response.
 //   - ONLY `refresh_available_models` reaches a provider, and only when the
-//     user clicks it, with the user's own saved key. Nothing refreshes by
+//     user clicks it, with the user's own saved key, and only under a live
+//     agreement whose provider terms still match (items.id=1085 W1). Nothing refreshes by
 //     itself, on a timer or at startup (a test scans for any other caller of
 //     the list request).
 //
@@ -559,6 +560,11 @@ pub(crate) async fn refresh_impl(
         .or_else(|| cat.models.first())
         .ok_or_else(|| "refresh_unavailable".to_owned())?;
     let key = key.ok_or_else(|| "missing_api_key".to_owned())?;
+    // items.id=1085 W1: the stored key goes to the provider only under a live
+    // agreement (D3 option (b)) and while its terms still match the newest one
+    // (same rule and code as the key check on save).
+    crate::provider_credentials::flow::refuse_without_agreement(conn, &cat.provider).await?;
+    crate::provider_credentials::flow::refuse_changed_terms(conn, &cat.provider).await?;
 
     let route = HostedRoute::from_rows(&cat.provider, route_model);
     let ctx = build(&route, &key.credential, &key.extra_metadata).map_err(|e| refresh_error(&e))?;

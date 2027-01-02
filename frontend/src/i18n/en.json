@@ -4,6 +4,11 @@
     "body": "What you had saved is still there. Text you had typed and not sent may be lost.",
     "reload": "Reload"
   },
+  "panelError": {
+    "title": "This part of the screen failed to draw.",
+    "body": "The rest of the screen still works. Text typed here and not sent may be lost.",
+    "retry": "Try again"
+  },
   "auth": {
     "createAccount": {
       "heading": "Create your account",
@@ -927,7 +932,8 @@
       "errorNotWaiting": "This search is no longer waiting. Nothing was sent. Ask again to search.",
       "errorRecordFailed": "Quiet Rabbit could not record this search, so it was not sent.",
       "errorTooLong": "This search is too long. Shorten it to 500 characters or fewer.",
-      "errorEmpty": "Type something to search for."
+      "errorEmpty": "Type something to search for.",
+      "keptEdit": "Your edited search, kept here so that you can use it again:"
     },
     "activeBoardPane": {
       "loadError": "Could not load the board: {{message}}",
@@ -1026,6 +1032,8 @@
       "loadingProviders": "Loading providers…",
       "providerError": "Could not load providers: {{message}}",
       "openError": "Could not open pane(s): {{message}}",
+      "inputLost": "Something you typed or clicked did not reach the Cloud Chat page. Check the page before you go on.",
+      "inputLostDismiss": "Dismiss",
       "contentEmptyPrompt": "Select a provider to start a Cloud Chat.",
       "contentCloseButton": "Close this session",
       "popupCloseButton": "Close popup",
@@ -1066,6 +1074,8 @@
   },
   "copyReview": {
     "focusContext": "This came up while copying text from your Library.",
+    "focusContextMyFacts": "You are copying from My Facts.",
+    "focusContextDeviceLibrary": "You are copying from your device library.",
     "ready": "The privacy check is done.",
     "copyNow": "Copy now",
     "removed": "Details you always keep private were replaced with [removed].",
@@ -1357,11 +1367,33 @@
   },
   "errors": {
     "personaLookupUnavailable": "Couldn't check this Persona just now. Try again.",
-    "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it."
+    "writingModelNeeded": "I need the larger writing model before I can write here. Try again once it is ready.",
+    "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it.",
+    "turnSavedNoReply": "Your message was saved, but the reply could not be started. Send a new message to continue."
   },
   "screenErrors": {
     "fileDamaged": "This file is damaged and can't be opened.",
     "somethingWentWrong": "Something went wrong on this computer. Try again.",
     "hiddenWhileDamaged": "Nothing can be shown here while this file is damaged."
+  },
+  "draftNote": {
+    "checkAboutYou": "This draft may add things about you, your reasons or your feelings. Check them before you use it."
+  },
+  "modelDownload": {
+    "facts": "{{name}}. A one-time download of {{size}} GB. Licence: {{licence}}.",
+    "download": "Download",
+    "downloading": "Downloading: {{percent}}%",
+    "cancel": "Cancel",
+    "failed": "The download did not finish.",
+    "tryAgain": "Try again",
+    "noSpace": "There is not enough free space for this download. It needs {{size}} GB."
+  },
+  "writingModelOffer": {
+    "needed": "I need a larger writing model before I can write here. It runs on your computer and everything stays there.",
+    "meanwhile": "Downloading the writing model. I can write here once it is ready. The rest of Quiet Rabbit works as usual.",
+    "ready": "The writing model is ready. You can send your message now.",
+    "turnedOff": "The writing model is turned off. Turn it on and I can write here.",
+    "turnOn": "Turn on",
+    "notTurnedOn": "I couldn't turn it on. Try again."
   }
 }

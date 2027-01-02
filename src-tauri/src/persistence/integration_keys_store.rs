@@ -1214,8 +1214,10 @@ mod tests {
             // is recorded above them, so its version is forgotten too: its
             // statements are all IF NOT EXISTS and re-apply harmlessly. The same
             // for keys_007 (items.id=966), keys_008 (items.id=1061), keys_009
-            // (items.id=637), keys_010 (items.id=1038) and keys_011 (items.id=731,
-            // which adds columns to provider_consent).
+            // (items.id=637), keys_010 (items.id=1038), keys_011 (items.id=731,
+            // which adds columns to provider_consent) and keys_012 (items.id=756), an UPDATE.
+            // keys_013 (items.id=756) adds a column, which cannot be added
+            // twice, so the column is dropped here and re-added by the open.
             for table in [
                 "provider_rate_snapshot",
                 "provider_live_models",
@@ -1226,8 +1228,12 @@ mod tests {
                     .await
                     .unwrap();
             }
+            sqlx::query("ALTER TABLE user_provider_preference DROP COLUMN copied_from_scope")
+                .execute(&mut conn)
+                .await
+                .unwrap();
             sqlx::query(
-                "DELETE FROM schema_version WHERE version IN (3, 4, 5, 6, 7, 8, 9, 10, 11)",
+                "DELETE FROM schema_version WHERE version IN (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)",
             )
             .execute(&mut conn)
             .await

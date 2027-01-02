@@ -183,7 +183,9 @@ where
     let mut rewrites: Vec<Option<String>> = Vec::new();
     for (i, removal) in steps.removals.iter().enumerate() {
         let sentence = steps.sentence_to_reword(&draft.content, i);
-        let reworded = match &draft.local_model {
+        // items.id=1105: a sentence that is itself what has to go is deleted.
+        let whole = removal.said.iter().any(|s| s == removal.sentence.trim());
+        let reworded = match draft.local_model.as_ref().filter(|_| !whole) {
             Some(model) => rewrite(model.clone(), rewrite_prompt(&sentence, &removal.said)).await,
             None => None,
         };
@@ -324,6 +326,7 @@ async fn recheck(
         content,
         notes.as_ref().map(|n| n.content.as_str()),
         &library.texts().collect::<Vec<_>>(),
+        record.unspoken,
     )
     .await
     .map_err(store)?;
@@ -480,8 +483,9 @@ pub async fn forget_draft(chat: &ChatRef<'_>, message_id: &str) -> Result<(), Ap
     Ok(())
 }
 
-/// Saves `content` as the document that supersedes `draft`, scanned as any output
-/// is.
+/// Saves `content` as the document that supersedes `draft`. items.id=1086: no
+/// output scan, as for any finished output (lifecycle.rs output()); the version
+/// reads back as never scanned.
 async fn save_version(
     chat: &ChatRef<'_>,
     draft: &Draft,
@@ -491,22 +495,6 @@ async fn save_version(
     use crate::persistence::output_store::{
         save_output_with_metadata, update_active_document, OutputCreationMetadata,
     };
-    let logger = crate::persistence::disclosure_log_store::SqliteDisclosureLogger::new(
-        chat.user_id,
-        chat.persona_id,
-        crate::auth::registry::unwiped_copy(&zeroize::Zeroizing::new(chat.key_hex.to_owned())),
-    );
-    let scan = crate::conductor::privacy::output_scan::scan_output(
-        &logger,
-        "output-creation",
-        &draft.focus_run_id,
-        content,
-        1,
-        crate::conductor::library_sources::severity_of(&draft.sensitivity),
-        crate::conductor::privacy::output_scan::ScanIntensity::Full,
-    )
-    .await
-    .map_err(store)?;
     save_output_with_metadata(
         chat.user_id,
         chat.persona_id,
@@ -516,7 +504,7 @@ async fn save_version(
         content,
         &draft.sensitivity,
         Some(id),
-        Some(&scan),
+        None,
         &OutputCreationMetadata::default(),
     )
     .await

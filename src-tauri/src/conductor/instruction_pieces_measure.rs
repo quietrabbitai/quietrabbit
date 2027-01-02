@@ -60,6 +60,7 @@ fn record(sender: &str, content: &str) -> MessageRecord {
         outbound_content: None,
         kind: crate::persistence::message_store::KIND_TEXT.to_owned(),
         check_json: None,
+        is_draft: false,
     }
 }
 

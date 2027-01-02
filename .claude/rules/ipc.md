@@ -46,3 +46,37 @@ Tauri event listeners must be explicitly detached on SPA view unmount.
   (finish_login, install_session, accept_invitation).
 - Error text: codes many commands can return get copy in frontend/src/i18n/sharedErrorText.ts,
   and every error render outside the sign-in screens passes through it (its test).
+
+### Crisis lines on a refused send (items.id=1105, decisions.id=607 addendum of 2027-01-01)
+- When the detector fires on the fresh message and the send is refused, or cannot start, for any
+  reason, the person sees crisis::resource_block() with the refusal. send_message, submit_focus_run
+  and send_api_chat_message are each ONLY `crisis::detect` followed by
+  commands/crisis_refusal.rs with_crisis_block() around `<name>_body`. Put new work and new
+  refusals in the body. A test there pins the three commands exactly and that a body has no other
+  caller. A new command that takes a fresh message and starts a run or a reply is built the same way.
+- The error string is `error`, then CRISIS_BLOCK_MARK, then the block. An Ok answer (API Chat's
+  ReviewRequired too) is untouched. Nothing about a detection is logged, stored or evented.
+- The screen calls heldSends.splitRefusal BEFORE it compares or shows an error from these commands.
+  ChatPane shows the block as its own alert outside the scrolling transcript (the open plan chooser
+  can shrink that to nothing), cleared as the next send starts. The collapsed strip does not show it.
+  submit_focus_run and send_api_chat_message have no frontend caller yet: one must split too.
+- answer_typed_draft_check (commands/draft_check.rs), which ChatPane calls before send_message
+  while a draft check is open, runs the detector FIRST and answers Ok(None) when it fires: such a
+  message is never a typed answer, and send_message gives it the handling above.
+
+### Crisis lines on a reply that ends without an answer (decisions.id=607 addendum 2)
+- ONE RULE, in finalize_chat_reply, just before the row is written (so every ending and every arm
+  above it passes): if the text about to stand in the row lacks crisis::resource_block() and the
+  message the reply ANSWERS fires the detector, the block is added, once
+  (crisis_refusal::reply_with_crisis_block). The message is message_store::answered_message, the
+  last user turn saved before the reply row, never the chat's newest: a crash, a resume and the
+  sweep carry no detection of their own. is_error, reply_status and History are as for that ending.
+- A row that is only a park or spend code gets the block IN ITS PLACE: the screen knows such a row
+  by its whole text and hides it.
+- The block in a non-error row is history like any reply text (build_conversation_prompt), as with
+  the flagged replies saved before this. A failure sentence with the block is an error row and is not.
+- A Focus run has no chat row: fail_run and stopped_result send the block on run-status-update
+  (lifecycle emit_ended), only for a run started with the flag (not a resumed one).
+- NOT covered, as no finalize runs: the app closing during a run, and a panic that gets no writer
+  lease or cannot write the failed status.
+

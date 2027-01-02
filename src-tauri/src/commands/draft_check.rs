@@ -29,6 +29,7 @@ pub struct DraftCheckReply {
 
 /// One sentence, on the local model that wrote the draft.
 async fn reword(model: String, prompt: String) -> Option<String> {
+    let num_ctx = crate::conductor::writing_profile::context_for(&model).unwrap_or(4096);
     let request = GenerateRequest {
         provider_id: None,
         model_id: model,
@@ -39,7 +40,9 @@ async fn reword(model: String, prompt: String) -> Option<String> {
         options: Some(GenerateOptions {
             temperature: 0.0,
             top_p: 0.9,
-            num_ctx: 4096,
+            // items.id=1105: the drafting model keeps its own window, so this
+            // call does not make Ollama load it again.
+            num_ctx,
             num_predict: 200,
         }),
     };
@@ -131,6 +134,12 @@ pub async fn answer_typed_draft_check(
     key_registry: State<'_, KeyRegistry>,
     pool: State<'_, sqlx::SqlitePool>,
 ) -> Result<Option<DraftCheckReply>, String> {
+    // items.id=1105 (decisions.id=607): FIRST, before anything that can refuse.
+    // None sends the message on to send_message, which gives it the normal
+    // handling; nothing is saved here and the check stays open.
+    if crate::conductor::crisis::detect(&text) {
+        return Ok(None);
+    }
     let user_id = account(&key_registry).await?;
     crate::auth::session::require_persona_of(&pool, &user_id, &persona_id).await?;
     let key = session_key(&key_registry).await?;

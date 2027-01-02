@@ -87,10 +87,9 @@ use crate::conductor::failure::{
 };
 use crate::conductor::guard;
 use crate::conductor::memory_broker::MemoryBroker;
-use crate::conductor::privacy::output_scan::{scan_output, ScanIntensity};
-use crate::conductor::privacy::types::sensitivity_severity;
 use crate::conductor::privacy::{logger::DisclosureLoggerForRun, PrivacyGateway};
 use crate::conductor::reentry::{self, ReentryError, ReentryPlan};
+use crate::conductor::routing_tier_yaml::RoutingTierYaml;
 use crate::conductor::run_retention::{purge_after_for, CheckpointPark};
 use crate::conductor::store_op;
 use crate::conductor::store_writer::Collection;
@@ -226,6 +225,11 @@ pub enum LifecycleError {
     /// replaces a stored answer.
     #[error("Launch answers: {0}")]
     LaunchAnswers(String),
+    /// items.id=1105 (decisions.id=1017): this computer's writing model is not
+    /// downloaded or is turned off, so the Focus does not draft. Said before any
+    /// model is called and before a plan is built.
+    #[error("{}", crate::conductor::writing_profile::NEEDED_CODE)]
+    WritingModelNeeded,
     /// items.id=897 (decisions.id=948 point 5): a RESUMED run of a Focus that asks a
     /// launch question whose row has no chat. The run has no context_key (a row from before outputs_019, or a run
     /// with no chat), so it cannot read the chat's answers, and the Focus defaults
@@ -262,7 +266,7 @@ struct RawFocusFile {
     display_name: Option<String>,
     description: Option<String>,
     version: Option<serde_json::Value>, // YAML may parse 1.0 as a Number; stringify
-    max_routing_tier: Option<u8>,
+    max_routing_tier: Option<RoutingTierYaml>,
     output_types: Option<Vec<String>>, // conductor-brief (preferred)
     output_type: Option<String>,       // legacy single value — fallback only
     guides: Option<Vec<String>>,       // focus-level; first entry = step default
@@ -316,7 +320,7 @@ struct RawStep {
     display_name: Option<String>,
     guide_id: Option<String>, // overrides focus-level default if present
     task_type: Option<String>,
-    routing_tier: Option<u8>,
+    routing_tier: Option<RoutingTierYaml>,
     // items.id=528 Phase 2: authored directly by the step, decoupled from
     // routing_tier. Absent -> falls back to routing_tier == 3 (see
     // parse_focus_definition's own derivation) for back-compat with every
@@ -372,25 +376,14 @@ fn parse_offset(raw: &str) -> Result<Duration, String> {
     }
 }
 
-/// Converts a .focus YAML file's raw routing_tier/max_routing_tier number
-/// (1, 2, or 3) to ExternalAccess. items.id=529: the only remaining
-/// numeric-literal -> ExternalAccess conversion in the codebase, since
-/// storage is string-native now (ExternalAccess::from_str()) -- this one
-/// exists solely because the .focus YAML authoring surface itself still
-/// uses the raw number (no YAML field-name/format change in this item's
-/// scope; AnonymousPreferred has no YAML-authorable form yet). An out-of-range
-/// value is a LOAD error (items.id=894 B0), not a panic: the same number also
-/// arrives through a shared.db customization row, which is unencrypted data.
-fn external_access_from_routing_tier_yaml(raw: u8) -> Result<ExternalAccess, String> {
-    match raw {
-        1 => Ok(ExternalAccess::LocalOnly),
-        2 => Ok(ExternalAccess::AnonymousRequired),
-        3 => Ok(ExternalAccess::Unrestricted),
-        other => Err(format!(
-            "routing_tier value {other} is not 1, 2 or 3 (.focus authoring does not support \
-             anonymous_preferred)"
-        )),
-    }
+/// Converts a .focus YAML file's raw routing_tier/max_routing_tier (the number
+/// 1, 2 or 3, or since items.id=762 a ceiling name such as
+/// anonymous_preferred; conductor/routing_tier_yaml.rs) to ExternalAccess. An
+/// out-of-range value is a LOAD error (items.id=894 B0), not a panic: the same
+/// value also arrives through a shared.db customization row, which is
+/// unencrypted data, and takes the same parser there (PLAN_762 D2 (a)).
+fn external_access_from_routing_tier_yaml(raw: &RoutingTierYaml) -> Result<ExternalAccess, String> {
+    raw.to_access()
 }
 
 /// Whether a plain local chat reply may be shown as it is written
@@ -462,7 +455,7 @@ struct NormalizedRawStep {
     display_name: Option<String>,
     guide_id: Option<String>,
     task_type: Option<String>,
-    routing_tier: Option<u8>,
+    routing_tier: Option<RoutingTierYaml>,
     requires_user_handoff: Option<bool>,
     step_type: Option<String>,
     output_var: Option<String>,
@@ -517,9 +510,12 @@ fn build_action_definition(
     // derived, not coupled through each other -- see parse_focus_definition's
     // historical comment (git blame) for the full reasoning; unchanged by
     // this extraction.
-    let raw_routing_tier = raw.routing_tier.unwrap_or(1);
-    let requires_user_handoff = raw.requires_user_handoff.unwrap_or(raw_routing_tier == 3);
-    let routing_tier = external_access_from_routing_tier_yaml(raw_routing_tier)
+    let raw_routing_tier = raw.routing_tier.unwrap_or(RoutingTierYaml::Number(1));
+    // items.id=762: "== 3" is now "3 or unrestricted"; the same for every number.
+    let requires_user_handoff = raw
+        .requires_user_handoff
+        .unwrap_or(raw_routing_tier.is_unrestricted());
+    let routing_tier = external_access_from_routing_tier_yaml(&raw_routing_tier)
         .map_err(|e| format!("step '{action_id}': {e}"))?;
     let external_access_override = if routing_tier == ExternalAccess::Unrestricted {
         None
@@ -694,10 +690,12 @@ fn parse_focus_definition(raw: RawFocusFile) -> Result<FocusDefinition, Lifecycl
         }
     }
 
-    let max_routing_tier =
-        external_access_from_routing_tier_yaml(raw.max_routing_tier.unwrap_or(1)).map_err(|e| {
-            LifecycleError::ValidationFailed(format!("Focus '{focus_id}': max_routing_tier: {e}"))
-        })?;
+    let max_routing_tier = external_access_from_routing_tier_yaml(
+        &raw.max_routing_tier.unwrap_or(RoutingTierYaml::Number(1)),
+    )
+    .map_err(|e| {
+        LifecycleError::ValidationFailed(format!("Focus '{focus_id}': max_routing_tier: {e}"))
+    })?;
 
     let collection_posture = match raw.collection_posture.as_deref() {
         None => CollectionPosture::default(),
@@ -762,7 +760,7 @@ struct RawStepFromDb {
     display_name: Option<String>,
     guide_id: Option<String>,
     task_type: Option<String>,
-    routing_tier: Option<u8>,
+    routing_tier: Option<RoutingTierYaml>,
     requires_user_handoff: Option<bool>,
     step_type: Option<String>,
     output_var: Option<String>,
@@ -1051,6 +1049,7 @@ pub(crate) async fn load_focus_definition_from_db(
                                     crate::conductor::model_block::EXTERNAL_MODEL_BLOCKS_ALLOWED,
                                 document_type: None,
                                 envelope_override: None,
+                                registry: None,
                             },
                         )
                         .map_err(fail)?;
@@ -2408,7 +2407,15 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         use crate::conductor::run_settings::{
             reexpand, resolve, saved_settings_patch, LaunchResolution, SavedSettingsContext,
         };
+        use crate::conductor::writing_profile::PassModel;
         let fail = |m: String| LifecycleError::LaunchAnswers(m);
+        // items.id=1105: the wording and the model of this pass, decided together.
+        let profile =
+            match crate::conductor::writing_profile::for_pass(&self.pool, &self.focus_id).await {
+                PassModel::Today => None,
+                PassModel::Profile(p) => Some(p),
+                PassModel::Missing => return Err(LifecycleError::WritingModelNeeded),
+            };
         let registry = crate::conductor::model_block::document_type::registry()
             .map_err(LifecycleError::LaunchAnswers)?;
         let config =
@@ -2471,10 +2478,11 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .map_err(LifecycleError::LaunchAnswers)?,
             None => None,
         };
-        let resolved = resolve(config.as_ref(), &stored, saved.as_ref(), registry)
+        let types = crate::conductor::writing_profile::registry_for(profile).map_err(fail)?;
+        let resolved = resolve(config.as_ref(), &stored, saved.as_ref(), types)
             .map_err(|e| fail(e.to_string()))?;
         let def = self.focus_def.as_mut().expect("load() just set focus_def");
-        reexpand(def, &resolved).map_err(|e| fail(e.to_string()))?;
+        reexpand(def, &resolved, profile).map_err(|e| fail(e.to_string()))?;
         self.launch = resolved.resolution;
         Ok(())
     }
@@ -3974,7 +3982,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// which writes `cancelled` to focus_runs and purges the snapshots. A
     /// streamed reply's partial text was already kept by the executor.
     fn stopped_result(&self) -> RunResult {
-        self.emit_status("cancelled", None);
+        self.emit_ended("cancelled");
         RunResult {
             focus_run_id: self.focus_run_id.clone().unwrap_or_default(),
             status: "cancelled".to_owned(),
@@ -5156,28 +5164,11 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         let sensitivity = self.output_sensitivity().to_owned();
         let output_id = Uuid::new_v4().to_string();
 
-        // items.id=416 (decisions.id=767): Privacy Guardian classification
-        // established once, at creation, rather than deferred to whenever a
-        // later action (e.g. a Library copy) first triggers it -- outputs
-        // are immutable after this point (output_store.rs's own header:
-        // the only later mutation is delete-time content-zeroing), so a
-        // scan computed here can never go stale. execution_tier is the HIGHEST tier
-        // any completed step of the run used (items.id=922: highest_tier_used over the
-        // TaskTrack's routing_tier_used, 1 when no step ran), not the run's ceiling:
-        // the tier is only the disclosure row's execution_tier (scan_output blocks on
-        // the Privacy Filter result and, without it, on severity), and a local pick
-        // under an external ceiling is tier 1.
-        let scan_result = scan_output(
-            &self.privacy_gateway.as_ref().unwrap().logger,
-            "output-creation",
-            &focus_run_id,
-            &final_content,
-            self.task_track.as_ref().map(highest_tier_used).unwrap_or(1),
-            sensitivity_severity(&sensitivity),
-            ScanIntensity::Full,
-        )
-        .await
-        .map_err(|e| LifecycleError::PrivacyScan(e.to_string()))?;
+        // items.id=1086: no privacy scan here any more. The full output scan that
+        // items.id=416 ran on every finished output (decisions.id=767) had no reader
+        // once items.id=498 retired the old Library copy: copying and exporting go
+        // through the copy review, which scans what leaves. The row reads back as
+        // "never scanned" (pg_scan_completed_at NULL); the columns stay, unused.
 
         // items.id=592: the output names the model and task type of the step whose
         // content it is (the last step on the track, as final_content above). A last
@@ -5203,7 +5194,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             &final_content,
             &sensitivity,
             Some(&output_id),
-            Some(&scan_result),
+            None,
             &metadata,
         )
         .await
@@ -5236,6 +5227,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }
         }
 
+        self.mark_the_draft().await;
         self.check_the_draft(&output_id).await;
 
         self._output_id = Some(output_id.clone());
@@ -5254,15 +5246,63 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
         })
     }
 
-    /// The reply of this pass, when it is a Writing Assistant draft that was
-    /// written whole: the last step on the track is one of the voice rows, which
-    /// close every drafting path, handed on unchanged or not.
-    fn written_draft(&self) -> Option<&str> {
+    /// Whether the reply of this pass is a Writing Assistant draft, cut off or
+    /// not: the last step on the track is one of the voice rows, which close
+    /// every drafting path, handed on unchanged or not.
+    fn drafted(&self) -> Option<&crate::conductor::types::TaskStep> {
         if self.focus_id != "writing-assistant" || self.crisis_floor_triggered {
             return None;
         }
         let step = self.task_track.as_ref()?.steps().last()?;
-        (step.action_id.ends_with("_voice") && !step.truncated).then_some(step.content.as_str())
+        step.action_id.ends_with("_voice").then_some(step)
+    }
+
+    /// items.id=1105: the check-this line stands under every draft. Best effort:
+    /// the draft stands either way.
+    async fn mark_the_draft(&self) {
+        let (Some(_), Some(key_hex), Some(run_id)) = (
+            self.drafted(),
+            self.key_hex.as_deref(),
+            self.focus_run_id.as_deref(),
+        ) else {
+            return;
+        };
+        let marked = async {
+            let mut conn = crate::persistence::message_store::open_messages_db(
+                &self.user_id,
+                &self.persona_id,
+                key_hex,
+            )
+            .await?;
+            crate::persistence::message_store::mark_reply_as_draft(&mut conn, run_id).await
+        }
+        .await;
+        if let Err(e) = marked {
+            log::warn!("lifecycle: the reply was not marked as a draft: {e}");
+        }
+    }
+
+    /// The reply of this pass, when it is a Writing Assistant draft that was
+    /// written whole: the last step on the track is one of the voice rows, which
+    /// close every drafting path, handed on unchanged or not.
+    fn written_draft(&self) -> Option<&str> {
+        let step = self.drafted()?;
+        (!step.truncated).then_some(step.content.as_str())
+    }
+
+    /// items.id=1105: what a draft of a writing profile's pass is also read for.
+    /// None on every other pass, and for a story.
+    fn unspoken_scope(&self) -> Option<crate::conductor::fact_check::Unspoken> {
+        let profiled = self.focus_def.as_ref().is_some_and(|d| {
+            d.steps
+                .iter()
+                .filter_map(|s| s.requirement.as_ref())
+                .any(|r| r.local_model.is_some())
+        });
+        let document_type = self.launch.document_type.as_deref()?;
+        profiled
+            .then(|| crate::conductor::fact_check::Unspoken::for_document_type(document_type))
+            .flatten()
     }
 
     /// items.id=908: compare the saved draft with what the user wrote and say in
@@ -5318,6 +5358,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
                 draft,
                 notes.as_ref().map(|n| n.content.as_str()),
                 &library.texts().collect::<Vec<_>>(),
+                self.unspoken_scope(),
             )
             .await
             .map_err(|e| e.to_string())
@@ -5434,7 +5475,17 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             self.purge_snapshots().await;
             self.write_focus_run_record_logged("failed").await;
         }
-        self.emit_status("failed", None);
+        self.emit_ended("failed");
+    }
+
+    /// The status of a run that ends without an answer. items.id=1105
+    /// (decisions.id=607, addendum 2): it carries the crisis resources of a
+    /// flagged run, for a screen with no chat row to read them from.
+    fn emit_ended(&self, status: &str) {
+        let block = self
+            .crisis_floor_triggered
+            .then(crate::conductor::crisis::resource_block);
+        self.emit_status_with_content(status, None, None, block.as_deref());
     }
 
     // =========================================================================
@@ -6538,18 +6589,6 @@ pub(crate) fn steps_name_persona_context(steps: &[ActionDefinition]) -> bool {
     })
 }
 
-/// items.id=922: the highest execution tier any completed step of the run actually used
-/// (`routing_tier_used`: 1 local, 2 external, 3 frontier), clamped to 1..=3, and 1 when no
-/// step has completed. What the output-creation scan logs as its execution_tier.
-pub(crate) fn highest_tier_used(track: &TaskTrack) -> u8 {
-    track
-        .steps()
-        .iter()
-        .map(|s| s.routing_tier_used.clamp(1, 3) as u8)
-        .max()
-        .unwrap_or(1)
-}
-
 /// Gate3 look-ahead: the execution tier of the step after `step_index`, under
 /// `ceiling` (the Focus-level cap).
 ///
@@ -6835,7 +6874,7 @@ mod tests {
             display_name: Some("Quiet Rabbit Chat".to_owned()),
             description: Some("Fast single-step query".to_owned()),
             version: Some(serde_json::Value::String("1.0".to_owned())),
-            max_routing_tier: Some(1),
+            max_routing_tier: Some(RoutingTierYaml::from(1)),
             output_types: Some(vec!["chat".to_owned()]),
             output_type: None,
             guides: Some(vec!["quick-ask-guide".to_owned()]),
@@ -7036,7 +7075,7 @@ mod tests {
                 display_name: Some("Step A".to_owned()),
                 guide_id: None,
                 task_type: Some("general".to_owned()),
-                routing_tier: Some(1),
+                routing_tier: Some(RoutingTierYaml::from(1)),
                 requires_user_handoff: None,
                 step_type: None,
                 output_var: Some("result".to_owned()),
@@ -7144,7 +7183,7 @@ mod tests {
             display_name: Some("Step A".to_owned()),
             guide_id: None,
             task_type: Some("general".to_owned()),
-            routing_tier,
+            routing_tier: routing_tier.map(RoutingTierYaml::from),
             requires_user_handoff,
             step_type: None,
             output_var: Some("result".to_owned()),
@@ -7165,7 +7204,7 @@ mod tests {
             single_step_raw(routing_tier, requires_user_handoff),
         );
         let mut raw = minimal_raw();
-        raw.max_routing_tier = Some(3); // permissive ceiling -- these tests exercise the step's own derivation, not the authorize()-time ceiling check
+        raw.max_routing_tier = Some(RoutingTierYaml::from(3)); // permissive ceiling -- these tests exercise the step's own derivation, not the authorize()-time ceiling check
         raw.steps = Some(steps_map);
         parse_focus_definition(raw).unwrap().steps.remove(0)
     }
@@ -7277,7 +7316,7 @@ mod tests {
             let mut steps_map = IndexMap::new();
             steps_map.insert("step_a".to_owned(), single_step_raw(Some(bad), None));
             let mut raw = minimal_raw();
-            raw.max_routing_tier = Some(3);
+            raw.max_routing_tier = Some(RoutingTierYaml::from(3));
             raw.steps = Some(steps_map);
             match parse_focus_definition(raw) {
                 Err(LifecycleError::ValidationFailed(m)) => {
@@ -7288,7 +7327,7 @@ mod tests {
             }
         }
         let mut raw = minimal_raw();
-        raw.max_routing_tier = Some(9);
+        raw.max_routing_tier = Some(RoutingTierYaml::from(9));
         match parse_focus_definition(raw) {
             Err(LifecycleError::ValidationFailed(m)) => {
                 assert!(m.contains("max_routing_tier"), "{m}")
@@ -8306,7 +8345,7 @@ mod tests {
                 display_name: Some("Step A".to_owned()),
                 guide_id: None,
                 task_type: Some("general".to_owned()),
-                routing_tier: Some(3),
+                routing_tier: Some(RoutingTierYaml::from(3)),
                 requires_user_handoff: None,
                 step_type: None,
                 output_var: Some("result".to_owned()),
@@ -8317,7 +8356,7 @@ mod tests {
             },
         );
         let mut raw = minimal_raw();
-        raw.max_routing_tier = Some(3);
+        raw.max_routing_tier = Some(RoutingTierYaml::from(3));
         raw.steps = Some(steps_map);
         parse_focus_definition(raw).unwrap()
     }
@@ -8468,30 +8507,6 @@ mod tests {
         s
     }
 
-    /// items.id=922: highest_tier_used is the highest tier a completed step used, 1 for an
-    /// empty track, and clamped to 1..=3 (a value out of range cannot leave the scale).
-    #[test]
-    fn the_highest_tier_used_is_the_max_over_completed_steps() {
-        let mut t = TaskTrack::new();
-        assert_eq!(highest_tier_used(&t), 1);
-        t.add_step(tiered("a", 1));
-        assert_eq!(highest_tier_used(&t), 1);
-        t.add_step(tiered("b", 2));
-        t.add_step(tiered("c", 1));
-        assert_eq!(
-            highest_tier_used(&t),
-            2,
-            "a later local step does not lower it"
-        );
-        t.add_step(tiered("d", 3));
-        assert_eq!(highest_tier_used(&t), 3);
-        let mut odd = TaskTrack::new();
-        odd.add_step(tiered("x", 0));
-        assert_eq!(highest_tier_used(&odd), 1);
-        odd.add_step(tiered("y", 9));
-        assert_eq!(highest_tier_used(&odd), 3);
-    }
-
     /// items.id=908: a saved Writing Assistant draft is checked against the user's
     /// words, and only such a draft: not a reply of another Focus or step, a cut
     /// draft, or one that carries the crisis block. In quick mode the notes are
@@ -8614,16 +8629,15 @@ mod tests {
         .await;
     }
 
-    /// items.id=922: the output-creation scan logs the tier the run's steps used, not the
-    /// Focus ceiling. A run whose ceiling is external but whose steps all went local logs
-    /// tier 1; one with an external step logs 2. What the scan blocks is unchanged (a
-    /// separate characterization below pins that it does not read the tier).
+    /// items.id=1086: a finished run is saved without the full output scan. It writes
+    /// no "output-creation" disclosure row, whatever tier its steps used, and its
+    /// output reads back as never scanned.
     #[tokio::test]
-    async fn the_output_scan_logs_the_highest_tier_used_not_the_ceiling() {
+    async fn a_finished_run_is_saved_without_the_output_scan() {
         with_temp_data_root(async {
-            for (steps, expected) in [
-                (vec![tiered("a", 1), tiered("b", 1)], 1u8),
-                (vec![tiered("a", 1), tiered("b", 2), tiered("c", 1)], 2u8),
+            for steps in [
+                vec![tiered("a", 1), tiered("b", 1)],
+                vec![tiered("a", 1), tiered("b", 2), tiered("c", 1)],
             ] {
                 let mut run = tier3_ready_run(false);
                 run._focus_max_permitted_tier = ExternalAccess::AnonymousRequired;
@@ -8649,12 +8663,25 @@ mod tests {
                     .lock()
                     .unwrap()
                     .clone();
-                let scan: Vec<_> = writes
-                    .iter()
-                    .filter(|w| w.action_id == "output-creation")
-                    .collect();
-                assert_eq!(scan.len(), 1, "{writes:?}");
-                assert_eq!(scan[0].execution_tier, expected);
+                assert!(
+                    writes.iter().all(|w| w.action_id != "output-creation"),
+                    "{writes:?}"
+                );
+                let listed = crate::persistence::output_store::list_outputs(
+                    &run.user_id,
+                    &run.persona_id,
+                    CRISIS_TEST_KEY_HEX,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(!listed.is_empty());
+                for o in &listed {
+                    assert_eq!(o.pg_scan_completed_at, None, "saved as never scanned");
+                }
             }
         })
         .await;
@@ -14191,6 +14218,64 @@ mod tests {
                 "manifest entry '{id}' has no bundled .focus file"
             );
         }
+    }
+
+    /// items.id=762 C1: a .focus file can write a tier by name, anonymous_preferred
+    /// included, on the Focus and on a step; a number keeps its meaning beside it.
+    #[test]
+    fn a_focus_file_can_write_routing_tiers_by_name() {
+        let def = parse_focus_text(
+            "id: named-tiers\nmax_routing_tier: anonymous_preferred\nsteps:\n  first:\n    \
+             routing_tier: anonymous_preferred\n    prompt_template: \"x\"\n  second:\n    \
+             routing_tier: 2\n    prompt_template: \"y\"\n",
+        )
+        .unwrap();
+        assert_eq!(def.max_routing_tier, ExternalAccess::AnonymousPreferred);
+        assert_eq!(
+            def.steps[0].routing_tier,
+            ExternalAccess::AnonymousPreferred
+        );
+        assert!(!def.steps[0].requires_user_handoff);
+        assert_eq!(
+            def.steps[0].external_access_override,
+            Some(ExternalAccess::AnonymousPreferred)
+        );
+        assert_eq!(def.steps[1].routing_tier, ExternalAccess::AnonymousRequired);
+
+        let def = parse_focus_text(
+            "id: named-wide\nmax_routing_tier: unrestricted\nsteps:\n  only:\n    \
+             routing_tier: unrestricted\n    prompt_template: \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(def.max_routing_tier, ExternalAccess::Unrestricted);
+        assert!(
+            def.steps[0].requires_user_handoff,
+            "unrestricted keeps the hand-off default of 3"
+        );
+        assert_eq!(def.steps[0].external_access_override, None);
+
+        for bad in ["Anonymous_Preferred", "4", "\"\"", "[2]", "true"] {
+            let r = parse_focus_text(&format!("id: x\nmax_routing_tier: {bad}\n"));
+            assert!(r.is_err(), "{bad} must not load");
+        }
+    }
+
+    /// items.id=762 D2 (a): a composition step's customization JSON takes the same
+    /// parser, names included.
+    #[test]
+    fn a_composition_step_takes_routing_tier_names_too() {
+        let step: RawStepFromDb =
+            serde_json::from_str(r#"{"routing_tier": "anonymous_preferred"}"#).unwrap();
+        assert_eq!(
+            step.routing_tier.unwrap().to_access(),
+            Ok(ExternalAccess::AnonymousPreferred)
+        );
+        let step: RawStepFromDb = serde_json::from_str(r#"{"routing_tier": 3}"#).unwrap();
+        assert_eq!(
+            step.routing_tier.unwrap().to_access(),
+            Ok(ExternalAccess::Unrestricted)
+        );
+        assert!(serde_json::from_str::<RawStepFromDb>(r#"{"routing_tier": 2.0}"#).is_err());
     }
 
     /// Gate3's look-ahead takes the highest tier a guarded next row could have.

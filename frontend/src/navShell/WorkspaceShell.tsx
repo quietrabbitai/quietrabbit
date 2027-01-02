@@ -71,6 +71,7 @@ import { ActiveBoardPane } from './ActiveBoardPane'
 import { HistoryScreen, type HistoryOpenTarget } from './HistoryScreen'
 import { CloudChatAccessPane } from './CloudChatAccessPane'
 import { useDominancePair } from './useDominancePair'
+import { PanelBoundary } from '../ErrorBoundary'
 import type { DockRailId, DominancePairState } from './navShellConfig'
 import './CloudChatCollapsedStrip.css'
 import './NavShell.css'
@@ -152,11 +153,13 @@ export function WorkspaceShell({
               </button>
             </div>
           </div>
-          <ActiveBoardPane
-            userId={userId}
-            dense={boardDensity === 'compact'}
-            activePersonaId={activePersonaId}
-          />
+          <PanelBoundary key="board-boundary">
+            <ActiveBoardPane
+              userId={userId}
+              dense={boardDensity === 'compact'}
+              activePersonaId={activePersonaId}
+            />
+          </PanelBoundary>
         </div>
       ) : (
         <button
@@ -177,8 +180,10 @@ export function WorkspaceShell({
         </button>
       )}
 
+      {/* items.id=696: the key moves to the boundary, so the pane keeps its
+          place among the siblings and is still never unmounted. */}
+      <PanelBoundary key="cloud-chat-access-pane" hidesPanes>
       <CloudChatAccessPane
-        key="cloud-chat-access-pane"
         personaId={activePersonaId}
         onPersonaChange={onActivePersonaIdChange}
         personas={personas}
@@ -194,6 +199,7 @@ export function WorkspaceShell({
         pendingChatSelection={pendingChatSelection}
         onPendingChatSelectionConsumed={() => setPendingChatSelection(null)}
       />
+      </PanelBoundary>
 
       {dominantRail === 'history' ? (
         <div key="history-region" className="workspace-shell__history-region">
@@ -202,6 +208,7 @@ export function WorkspaceShell({
               {t('navShell.library')}
             </span>
           </div>
+          <PanelBoundary key="history-boundary">
           <HistoryScreen
             userId={userId}
             personas={personas}
@@ -214,6 +221,7 @@ export function WorkspaceShell({
             openTarget={pendingHistoryTarget}
             onOpenTargetConsumed={() => setPendingHistoryTarget(null)}
           />
+          </PanelBoundary>
         </div>
       ) : (
         <button

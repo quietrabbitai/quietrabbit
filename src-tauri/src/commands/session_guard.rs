@@ -200,6 +200,7 @@ mod tests {
             let text = std::fs::read_to_string(&path).unwrap();
             let body = fn_text(production_text(&text), name)
                 .unwrap_or_else(|| panic!("registered command {module}::{name} not found"));
+            let body = &crate::test_support::with_wrapped_body(&text, name, body);
             let key = format!("{module}::{name}");
             let listed = SESSION_EXEMPT.iter().any(|e| e.command == key);
             match (checks_session(body), listed) {
@@ -410,6 +411,7 @@ mod tests {
             let path = src_dir().join("commands").join(format!("{m}.rs"));
             let text = std::fs::read_to_string(&path).unwrap();
             let body = fn_text(production_text(&text), &n).unwrap_or("");
+            let body = &crate::test_support::with_wrapped_body(&text, &n, body);
             let sig = &body[..body.find(") ->").unwrap_or(body.len())];
             let takes =
                 arg.is_match(sig) || with_persona.iter().any(|s| sig.contains(&format!(": {s}")));
@@ -568,8 +570,8 @@ mod tests {
             ("commands/consent.rs", 1),
             ("commands/execution.rs", 3),
             ("commands/messages.rs", 2),
-            // items.id=908: the disclosure logger of a new draft version.
-            ("conductor/fact_check_apply.rs", 1),
+            // conductor/fact_check_apply.rs held one for the disclosure logger of a
+            // new draft version's output scan, which items.id=1086 removed.
             ("conductor/scheduled_sweep.rs", 1),
         ];
         let found: Vec<(String, usize)> = production_files()

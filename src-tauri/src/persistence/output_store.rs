@@ -389,10 +389,11 @@ fn row_to_output_record(r: &sqlx::sqlite::SqliteRow) -> Result<OutputRecord, sql
 /// scan (output_scan::scan_output, ScanIntensity::Full) computed by the
 /// caller at creation time and persisted alongside. Nothing reads it back to
 /// decide anything since copying a document goes through the copy review
-/// (items.id=498); items.id=1086 removes this creation-time scan.
-/// lifecycle.rs::output() always passes Some(&result); None is for callers with
-/// no creation-time scan to report, and reads back as "never scanned"
-/// (pg_scan_completed_at NULL), not as scan_result.blocked == false.
+/// (items.id=498), and since items.id=1086 no production caller scans at
+/// creation: lifecycle.rs::output() and fact_check_apply.rs save_version pass
+/// None, which reads back as "never scanned" (pg_scan_completed_at NULL), not as
+/// scan_result.blocked == false. The parameter and the pg_scan_* columns stay
+/// (dropping columns is a migration, decisions.id=924).
 #[allow(clippy::too_many_arguments)] // Explicit architecture boundary; see D6-342/D6-346.
 pub async fn save_output(
     user_id: &str,

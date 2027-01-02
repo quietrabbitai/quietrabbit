@@ -397,6 +397,7 @@ async fn offer_for(
     match run.load().await {
         Ok(()) => {}
         Err(LifecycleError::FocusNotFound(_)) => return Err("invalid_focus_id".to_owned()),
+        Err(e @ LifecycleError::WritingModelNeeded) => return Err(e.to_string()),
         Err(_) => return Err(unavailable("the Focus could not be loaded")),
     }
     run.authorize_checks()

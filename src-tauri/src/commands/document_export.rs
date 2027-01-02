@@ -219,13 +219,21 @@ where
     let key = store_key(key_registry).await?;
 
     // The record comes first: what cannot be recorded does not leave.
-    disclosure_log_store::write_file_export(&user_id, persona_id, &key, &name)
+    let export_run = disclosure_log_store::write_file_export(&user_id, persona_id, &key, &name)
         .await
         .map_err(internal)?;
-    write_file(&path, &bytes).map_err(|e| {
+    if let Err(e) = write_file(&path, &bytes) {
         log::warn!("document export: write failed: {:?}", e.kind());
-        DocumentExportError::WriteFailed
-    })?;
+        // items.id=908 (184-F2): what was never saved is not listed as saved.
+        // If this row cannot be written the export stays listed: the safe side.
+        if let Err(e) =
+            disclosure_log_store::write_file_export_failed(&user_id, persona_id, &key, &export_run)
+                .await
+        {
+            log::warn!("document export: the failed write is not recorded: {e}");
+        }
+        return Err(DocumentExportError::WriteFailed);
+    }
     let marked = output_store::mark_exported(&user_id, persona_id, &key, output_id)
         .await
         .map_err(|e| log::warn!("document export: not marked: {e}"))

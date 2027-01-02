@@ -1633,6 +1633,10 @@ mod tests {
         ("model_install::disable_local_model", SESSION_CHECK_ONLY),
         ("model_install::delete_local_model", SESSION_CHECK_ONLY),
         ("model_install::download_chat_search_model", SESSION_CHECK_ONLY),
+        (
+            "model_install::list_optional_models",
+            "reads shared.db and the computer. Writes no account data",
+        ),
         ("model_install::image_reader_model_status", SESSION_CHECK_ONLY),
         ("model_install::download_image_reader_model", SESSION_CHECK_ONLY),
         ("chat_search::open_chat_search_terms", SESSION_CHECK_ONLY),
@@ -1804,6 +1808,7 @@ mod tests {
             let text = production_text(&text);
             let body = fn_text(text, name)
                 .unwrap_or_else(|| panic!("registered command {module}::{name} not found"));
+            let body = &crate::test_support::with_wrapped_body(text, name, body);
             let sig_end = body.find(" -> ").unwrap_or(body.len());
             if !body[..sig_end].contains("KeyRegistry") {
                 sessionless += 1;
@@ -1888,6 +1893,11 @@ mod tests {
     /// Spawn sites that sit in a function with no lease in sight, each with why
     /// the work they start is safe. Keyed `file::function`.
     const SPAWN_SITE_EXEMPT: &[(&str, &str)] = &[
+        (
+            "commands/consent.rs::held_fact_spans",
+            "items.id=1087: matches rows already read against a text in memory, on \
+             spawn_blocking; the task touches no database, and the command holds its lease",
+        ),
         (
             "commands/ingest.rs::text_file_mirror",
             "decodes bytes already in memory on spawn_blocking; touches no database",

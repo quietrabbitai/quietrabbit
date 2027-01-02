@@ -691,6 +691,7 @@ async fn a_completed_rotation_ends_the_session_and_clears_the_registry() {
     populate_registry(&registry, USER, *fx.dek, 1).await;
     registry
         .set_pending_new_phrase(crate::auth::registry::NewPhraseSlot {
+            user_id: USER.to_owned(),
             entropy: data_key::generate_recovery_entropy().unwrap(),
             confirm_positions: vec![1, 2, 3],
             failed_confirmations: 0,
@@ -704,7 +705,7 @@ async fn a_completed_rotation_ends_the_session_and_clears_the_registry() {
 
     assert!(!registry.is_occupied().await);
     assert!(registry.with_key(|k| k.key_epoch).await.is_none());
-    assert!(registry.with_pending_new_phrase(|_| ()).await.is_none());
+    assert!(registry.take_pending_new_phrase().await.is_none());
     assert_eq!(epoch_guard::resident_epoch(USER), None);
     assert!(crate::auth::writer_gate::is_idle(USER));
     assert!(!epoch_guard::is_rotating_for(USER), "the flag is released");
@@ -4146,3 +4147,6 @@ async fn a_resume_after_the_successor_was_made_makes_no_second_one() {
     fx.resume_with_new_password().await.unwrap();
     assert_eq!(group_state().await, (1, 2, 2));
 }
+
+// handoff 28 task 213: a test that catches a mutation no other test noticed.
+include!("mutation_guard_213_tests.rs");

@@ -386,8 +386,55 @@ async fn the_record_exists_when_the_file_then_fails() {
         env.export_to(&id, None, Some(path)).await,
         Err(DocumentExportError::WriteFailed)
     );
-    assert_eq!(env.records().await.len(), 1);
+    let records = env.records().await;
+    assert_eq!(
+        records.len(),
+        2,
+        "the export row is kept, and a row says it failed"
+    );
+    assert_eq!(records[0].0, "word_export");
+    assert_eq!(records[1].0, "word_export_failed");
     assert_eq!(env.stamped(&id).await, ("draft".to_owned(), false));
+}
+
+/// items.id=908 (184-F2): What QR shared lists a saved file, and not one whose
+/// write failed.
+#[tokio::test]
+async fn a_file_that_was_never_written_is_not_listed_as_saved() {
+    let env = Env::new().await;
+    let id = env.document("Text.").await;
+    let failed = env.root.path().join("no such folder").join("Lost.docx");
+    assert_eq!(
+        env.export_to(&id, None, Some(failed)).await,
+        Err(DocumentExportError::WriteFailed)
+    );
+    env.export_to(&id, None, Some(env.folder().join("Kept.docx")))
+        .await
+        .unwrap();
+
+    let raw = crate::persistence::shared_log_read::load_raw(USER, PERSONA, &env.key(), None, 0)
+        .await
+        .unwrap();
+    let listed: Vec<&str> = raw
+        .aggregates
+        .iter()
+        .map(|a| a.event_type.as_str())
+        .collect();
+    assert_eq!(listed, vec!["word_export"], "one saved file is listed");
+    let mut conn = crate::persistence::personal_store::open_personal_db(USER, PERSONA, &env.key())
+        .await
+        .unwrap();
+    // Both exports' runs, as a caller might ask for them.
+    let runs: Vec<String> = sqlx::query_scalar("SELECT DISTINCT focus_run_id FROM disclosure_log")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(runs.len(), 2);
+    let details = crate::persistence::shared_log_read::disclosure_details(&mut conn, &runs, 0)
+        .await
+        .unwrap();
+    let names: Vec<Option<String>> = details.iter().map(|d| d.file_name.clone()).collect();
+    assert_eq!(names, vec![Some("Kept.docx".to_owned())]);
 }
 
 #[tokio::test]

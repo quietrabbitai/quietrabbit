@@ -180,6 +180,24 @@
   background: var(--surface);
 }
 
+/* items.id=1105: the crisis resources: every line, in the text colour. It does
+ * not give way to the transcript or the plan chooser; only in a very short window
+ * does it scroll. */
+.chat-pane__crisis-block {
+  flex: 0 0 auto;
+  max-height: 60%;
+  overflow-y: auto;
+  margin: 0;
+  text-align: left;
+  white-space: pre-wrap;
+  color: var(--text);
+}
+
+.chat-pane__crisis-block:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+
 /* items.id=501 slice 2: "Copy last response" -- an outlined secondary
  * button on its own row under the input, existing tokens only. Sits inside
  * the compact floor's bordered card too (the card has no top divider for
@@ -267,6 +285,9 @@
 }
 
 .chat-pane__collapsed-snippet {
+  /* items.id=1087: saved text, not selectable (copyReview/savedTextScan.test.ts). */
+  -webkit-user-select: none;
+  user-select: none;
   flex: 1;
   min-width: 0;
   overflow: hidden;
