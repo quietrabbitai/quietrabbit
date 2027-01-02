@@ -14,6 +14,12 @@ pub mod conductor;
 pub mod core_limit;
 pub mod data_dir_mode;
 pub mod doc_parse;
+// items.id=838: the macOS parse child's memory cap (the global allocator of the
+// macOS binary); its arithmetic is tested on every OS.
+pub mod doc_parse_alloc;
+// items.id=838: the Windows parse child's Job Object.
+#[cfg(windows)]
+pub mod doc_parse_windows;
 pub mod docx_export;
 pub mod exit_deadline;
 pub mod final_failure;

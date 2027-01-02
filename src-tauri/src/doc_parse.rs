@@ -10,23 +10,33 @@
 // logging, CEF, Tokio, Tauri, the key registry or any database, and does
 // nothing unless the process was started in parse mode.
 //
-// Protocol: argv = [exe, PARSE_ARG, "pdf" | "docx"]; the document bytes arrive
+// Protocol: argv = [exe, PARSE_ARG, "pdf" | "docx", MEMORY_CAP_ARG, <bytes>]
+// (the cap is read on macOS only); the document bytes arrive
 // on stdin and nothing else does (no key, no path, no secrets); the extracted
 // text leaves on stdout. The exit status says what happened: EXIT_OK (text,
 // possibly empty), EXIT_PARSE_ERROR (the parser refused or panicked on the
 // file), EXIT_IO, EXIT_USAGE. A kill by signal (the memory limit's abort,
 // SIGXCPU, a stack overflow) is the parent's to read.
 //
-// PARENT SIDE (Linux). `extract_in_child` spawns the child with the limits of
-// `ParseLimits` applied to the CHILD only: RLIMIT_AS, RLIMIT_CPU, no core dump,
-// every inherited descriptor above stderr marked close-on-exec, an empty
-// environment (except LD_LIBRARY_PATH, which the loader needs), its own process
-// group, and a wall-clock kill of that group on timeout, oversize output,
-// error and cancellation. The child is always waited for. The limits are set
-// by the parent, never by the child: a parser that is out of control cannot be
-// trusted to limit itself. Windows and macOS limits are items.id=838; they
-// replace `apply_child_limits` and the process-group handling, not the shape of
-// `extract_in_child`.
+// PARENT SIDE. `extract_in_child` spawns the child with the limits of
+// `ParseLimits` applied to the CHILD only, an empty environment (except what
+// the loader needs), and a wall-clock kill on timeout, oversize output, error
+// and cancellation. The child is always waited for.
+//   - Linux (items.id=837): RLIMIT_AS, RLIMIT_CPU, no core dump, every
+//     inherited descriptor above stderr marked close-on-exec, its own process
+//     group, killed as a group.
+//   - Windows (items.id=838, doc_parse_windows.rs): created suspended, put
+//     into a Job Object with memory, CPU, one-process and kill-on-close
+//     limits, and only then resumed and sent the bytes.
+//   - macOS (items.id=838, doc_parse_alloc.rs): RLIMIT_CPU, no core dump, the
+//     descriptors and the process group as on Linux. macOS does not enforce
+//     RLIMIT_AS, so the memory cap is the child's capped allocator, armed from
+//     argv before stdin is read; a child started without a cap refuses.
+// The limits are set by the parent wherever the OS lets it (Linux, Windows,
+// and the CPU limit on macOS): a parser that is out of control cannot be
+// trusted to limit itself. The macOS allocator is the one exception, and it is
+// armed before any document byte is read. A limit that cannot be set refuses
+// the file: no path parses unlimited.
 
 use std::io::{Read, Write};
 
@@ -34,6 +44,11 @@ use thiserror::Error;
 
 /// argv[1] of a parse-mode invocation. Anything else starts the real app.
 pub const PARSE_ARG: &str = "--qr-parse-document";
+
+/// argv[3] of a parse-mode invocation, followed by the memory cap in bytes
+/// (items.id=838). The parent always sends it; the macOS child arms its
+/// capped allocator with it and refuses to parse without it.
+pub const MEMORY_CAP_ARG: &str = "--qr-memory-cap";
 
 /// The child reads at most this many bytes from stdin (the same 100 MiB as
 /// commands::ingest's MAX_INGEST_BYTES, which is what the parent sends).
@@ -154,13 +169,45 @@ pub fn dispatch_parse_mode() {
     let kind = args
         .next()
         .and_then(|a| a.to_str().and_then(DocumentKind::from_arg));
-    let code = match kind {
-        Some(kind) => run_child(kind),
-        None => EXIT_USAGE,
+    let cap = memory_cap_from(args);
+    let code = match (kind, arm_memory_cap(cap)) {
+        (Some(kind), true) => run_child(kind),
+        _ => EXIT_USAGE,
     };
     // SAFETY: _exit only terminates the process; stdout was flushed by
     // run_child and nothing here depends on destructors or atexit handlers.
     unsafe { libc::_exit(code) }
+}
+
+/// The cap after MEMORY_CAP_ARG, if the rest of argv is exactly that pair.
+fn memory_cap_from(mut rest: impl Iterator<Item = std::ffi::OsString>) -> Option<u64> {
+    let flag = rest.next()?;
+    let value = rest.next()?;
+    if flag != MEMORY_CAP_ARG || rest.next().is_some() {
+        return None;
+    }
+    value.to_str()?.parse().ok().filter(|cap| *cap > 0)
+}
+
+/// macOS: arms the capped allocator before stdin is read; without a cap the
+/// child must not parse (items.id=838). Elsewhere the parent's OS limits hold
+/// the memory and the cap is not needed.
+fn arm_memory_cap(cap: Option<u64>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        match cap.and_then(|c| usize::try_from(c).ok()) {
+            Some(cap) => {
+                crate::doc_parse_alloc::ALLOCATOR.arm(cap);
+                true
+            }
+            None => false,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cap;
+        true
+    }
 }
 
 fn run_child(kind: DocumentKind) -> i32 {
@@ -190,13 +237,15 @@ fn run_child(kind: DocumentKind) -> i32 {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use isolated::{extract_in_child, interpret, ParseCommand, ParseFailure, ParseLimits};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod isolated {
     use std::ffi::OsString;
+    #[cfg(unix)]
     use std::io;
+    #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
     use std::path::PathBuf;
     use std::process::{ExitStatus, Stdio};
@@ -206,15 +255,18 @@ mod isolated {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::process::{Child, Command};
 
-    use super::{DocumentKind, EXIT_OK, PARSE_ARG};
+    use super::{DocumentKind, EXIT_OK, MEMORY_CAP_ARG, PARSE_ARG};
 
     /// Limits on one child. Memory is the headline requirement (a timeout alone
     /// does not bound it); the wall clock and the CPU limit are belt and braces.
     #[derive(Debug, Clone, Copy)]
     pub struct ParseLimits {
-        /// RLIMIT_AS, bytes of address space.
+        /// Linux: RLIMIT_AS, bytes of address space. Windows: the job's
+        /// committed-memory limit. macOS: the child allocator's cap on live
+        /// heap bytes (items.id=838).
         pub memory_bytes: u64,
-        /// RLIMIT_CPU soft limit in seconds (the hard limit is 2 s later).
+        /// RLIMIT_CPU soft limit in seconds (the hard limit is 2 s later), or
+        /// the job's per-process user-time limit on Windows.
         pub cpu_secs: u64,
         /// Wall clock for the whole exchange: spawn, stdin, parse, stdout, exit.
         pub wall: Duration,
@@ -255,11 +307,19 @@ mod isolated {
     }
 
     impl ParseCommand {
-        /// This executable in parse mode for `kind`. `/proc/self/exe` rather
-        /// than `current_exe()`: it still works after an update replaced the
-        /// file on disk (current_exe would then carry a " (deleted)" suffix).
+        /// This executable in parse mode for `kind`. On Linux `/proc/self/exe`
+        /// rather than `current_exe()`: it still works after an update
+        /// replaced the file on disk (current_exe would then carry a
+        /// " (deleted)" suffix). Elsewhere `current_exe()`; if it fails the
+        /// empty path fails to spawn, and the file is refused.
+        #[cfg(target_os = "linux")]
         pub fn this_executable(kind: DocumentKind) -> Self {
             Self::executable(PathBuf::from("/proc/self/exe"), kind)
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub fn this_executable(kind: DocumentKind) -> Self {
+            Self::executable(std::env::current_exe().unwrap_or_default(), kind)
         }
 
         /// The given executable in parse mode for `kind`.
@@ -289,10 +349,15 @@ mod isolated {
         Signal(i32),
         #[error("the extracted text is not valid UTF-8")]
         NotUtf8,
+        /// A limit could not be set (items.id=838): the child was killed
+        /// before it ran, and the file is refused.
+        #[error("the parser's limits could not be set: {0}")]
+        Limit(String),
     }
 
     /// The exit status and stdout of a finished child as text or a failure.
     pub fn interpret(status: ExitStatus, stdout: Vec<u8>) -> Result<String, ParseFailure> {
+        #[cfg(unix)]
         if let Some(signal) = status.signal() {
             return Err(ParseFailure::Signal(signal));
         }
@@ -309,11 +374,23 @@ mod isolated {
     /// being dropped (a cancelled command), the child's process group is killed.
     /// `Child::id` is None once the child was reaped, which is exactly when
     /// signalling its group id would no longer be safe.
-    struct ChildGuard(Child);
+    struct ChildGuard {
+        child: Child,
+        /// Windows: the child's job. Dropping it kills the child
+        /// (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).
+        #[cfg(windows)]
+        job: crate::doc_parse_windows::ParseJob,
+    }
 
     impl ChildGuard {
+        #[cfg(windows)]
         fn kill_group(&self) {
-            if let Some(pid) = self.0.id() {
+            self.job.terminate();
+        }
+
+        #[cfg(unix)]
+        fn kill_group(&self) {
+            if let Some(pid) = self.child.id() {
                 // SAFETY: killpg only sends a signal. The child is its own
                 // group leader (process_group(0)) and has not been reaped (id()
                 // is Some), so the group id cannot belong to anything else.
@@ -340,33 +417,22 @@ mod isolated {
     ) -> Result<String, ParseFailure> {
         let mut cmd = Command::new(&command.program);
         cmd.args(&command.args)
-            // Nothing from the app's environment, secrets included. The dynamic
-            // loader still needs LD_LIBRARY_PATH where the build relies on it
-            // (cargo's test runs find libcef through it, CI finds sqlcipher).
+            // The macOS child's memory cap; ignored elsewhere (items.id=838).
+            .arg(MEMORY_CAP_ARG)
+            .arg(limits.memory_bytes.to_string())
+            // Nothing from the app's environment, secrets included, except what
+            // the loader needs (loader_environment).
             .env_clear()
-            .current_dir("/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .process_group(0)
             .kill_on_drop(true);
-        if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
-            cmd.env("LD_LIBRARY_PATH", path);
+        for (name, value) in loader_environment() {
+            cmd.env(name, value);
         }
-        let (memory, cpu) = (limits.memory_bytes, limits.cpu_secs);
-        // SAFETY: the closure runs between fork and exec and only calls
-        // async-signal-safe functions (setrlimit, close_range, fcntl,
-        // getrlimit); it does not allocate.
-        unsafe {
-            cmd.pre_exec(move || apply_child_limits(memory, cpu));
-        }
-
-        let mut guard = ChildGuard(
-            cmd.spawn()
-                .map_err(|e| ParseFailure::Spawn(e.to_string()))?,
-        );
-        let stdin = guard.0.stdin.take();
-        let stdout = guard.0.stdout.take();
+        let mut guard = spawn_limited(cmd, &limits)?;
+        let stdin = guard.child.stdin.take();
+        let stdout = guard.child.stdout.take();
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             return Err(ParseFailure::Io("child pipes missing".to_owned()));
         };
@@ -383,7 +449,7 @@ mod isolated {
             let ((), text) = tokio::join!(feed, drain);
             let text = text?;
             let status = guard
-                .0
+                .child
                 .wait()
                 .await
                 .map_err(|e| ParseFailure::Io(e.to_string()))?;
@@ -397,9 +463,69 @@ mod isolated {
             // Not reaped on these paths unless the exchange got to wait(), in
             // which case id() is None and there is nothing to signal.
             guard.kill_group();
-            let _ = tokio::time::timeout(Duration::from_secs(2), guard.0.wait()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), guard.child.wait()).await;
         }
         result
+    }
+
+    /// The variables the dynamic loader needs, from the app's environment:
+    /// Linux LD_LIBRARY_PATH (cargo's test runs find libcef through it, CI
+    /// finds sqlcipher), macOS its DYLD_ counterparts, Windows SystemRoot.
+    fn loader_environment() -> Vec<(&'static str, OsString)> {
+        #[cfg(target_os = "linux")]
+        const NAMES: &[&str] = &["LD_LIBRARY_PATH"];
+        #[cfg(target_os = "macos")]
+        const NAMES: &[&str] = &["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"];
+        #[cfg(windows)]
+        const NAMES: &[&str] = &["SystemRoot"];
+        NAMES
+            .iter()
+            .filter_map(|n| std::env::var_os(n).map(|v| (*n, v)))
+            .collect()
+    }
+
+    /// Unix: the limits are set in the child between fork and exec; a limit
+    /// that cannot be set fails the exec, and so the spawn.
+    #[cfg(unix)]
+    fn spawn_limited(mut cmd: Command, limits: &ParseLimits) -> Result<ChildGuard, ParseFailure> {
+        cmd.current_dir("/").process_group(0);
+        let (memory, cpu) = (limits.memory_bytes, limits.cpu_secs);
+        // SAFETY: the closure runs between fork and exec and only calls
+        // async-signal-safe functions (setrlimit, close_range, fcntl,
+        // getrlimit); it does not allocate.
+        unsafe {
+            cmd.pre_exec(move || apply_child_limits(memory, cpu));
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| ParseFailure::Spawn(e.to_string()))?;
+        Ok(ChildGuard { child })
+    }
+
+    /// Windows (items.id=838): the job first, then the child created
+    /// suspended, put into the job, and only then resumed. Any failure kills
+    /// the child before it runs.
+    #[cfg(windows)]
+    fn spawn_limited(mut cmd: Command, limits: &ParseLimits) -> Result<ChildGuard, ParseFailure> {
+        use crate::doc_parse_windows::{self as win, ParseJob};
+        let job = ParseJob::new(limits.memory_bytes, limits.cpu_secs)
+            .map_err(|e| ParseFailure::Limit(e.to_string()))?;
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.current_dir(root);
+        }
+        cmd.creation_flags(win::CREATE_SUSPENDED | win::CREATE_NO_WINDOW);
+        let child = cmd
+            .spawn()
+            .map_err(|e| ParseFailure::Spawn(e.to_string()))?;
+        // The guard owns the job from here: an early return kills the child.
+        let guard = ChildGuard { child, job };
+        let (Some(handle), Some(pid)) = (guard.child.raw_handle(), guard.child.id()) else {
+            return Err(ParseFailure::Limit("the child has no handle".to_owned()));
+        };
+        // SAFETY: the handle is the child's own, open while the guard holds it.
+        unsafe { guard.job.assign(handle) }.map_err(|e| ParseFailure::Limit(e.to_string()))?;
+        win::resume(pid).map_err(|e| ParseFailure::Limit(e.to_string()))?;
+        Ok(guard)
     }
 
     /// Reads all of `reader`, failing as soon as more than `cap` bytes arrive.
@@ -419,13 +545,21 @@ mod isolated {
         Ok(buf)
     }
 
+    #[cfg(target_os = "linux")]
     const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
     /// Descriptors the fallback loop walks at most.
+    #[cfg(unix)]
     const FD_FALLBACK_CEILING: libc::rlim_t = 1 << 20;
 
-    /// Runs in the child between fork and exec.
+    /// Runs in the child between fork and exec. macOS does not enforce
+    /// RLIMIT_AS, so there the memory cap is the child's allocator
+    /// (doc_parse_alloc.rs), armed from MEMORY_CAP_ARG.
+    #[cfg(unix)]
     fn apply_child_limits(memory_bytes: u64, cpu_secs: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
         set_limit(libc::RLIMIT_AS as libc::c_int, memory_bytes, memory_bytes)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = memory_bytes;
         set_limit(libc::RLIMIT_CPU as libc::c_int, cpu_secs, cpu_secs + 2)?;
         // A crashed or memory-killed child must not leave a core file holding
         // the document (CI allows cores up to 2 GiB).
@@ -434,6 +568,7 @@ mod isolated {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn set_limit(resource: libc::c_int, soft: u64, hard: u64) -> io::Result<()> {
         let limit = libc::rlimit {
             rlim_cur: soft as libc::rlim_t,
@@ -452,19 +587,24 @@ mod isolated {
     /// close: std reports an exec failure to the parent through a private
     /// close-on-exec pipe, and closing that pipe here would turn a spawn error
     /// into a child that dies with SIGABRT.
+    #[cfg(unix)]
     fn mark_fds_close_on_exec() {
         // SAFETY: plain syscalls on integers; no memory is shared.
         unsafe {
-            let done = libc::syscall(
-                libc::SYS_close_range,
-                3 as libc::c_uint,
-                libc::c_uint::MAX,
-                CLOSE_RANGE_CLOEXEC,
-            );
-            if done == 0 {
-                return;
+            #[cfg(target_os = "linux")]
+            {
+                let done = libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    CLOSE_RANGE_CLOEXEC,
+                );
+                if done == 0 {
+                    return;
+                }
             }
-            // ENOSYS before Linux 5.9, EINVAL on 5.9-5.10 (no CLOEXEC flag).
+            // ENOSYS before Linux 5.9, EINVAL on 5.9-5.10 (no CLOEXEC flag);
+            // macOS has no close_range.
             let mut nofile = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
@@ -479,7 +619,7 @@ mod isolated {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     mod tests {
         use super::*;
         use std::os::unix::process::ExitStatusExt;
@@ -570,5 +710,44 @@ mod readable_text_tests {
         ] {
             assert!(!has_no_readable_text(some), "{some:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cap_arg_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn rest(args: &[&str]) -> impl Iterator<Item = OsString> {
+        args.iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// items.id=838: the macOS child arms its cap from exactly this pair, and
+    /// refuses anything else.
+    #[test]
+    fn the_cap_is_read_only_from_exactly_the_flag_and_a_positive_number() {
+        assert_eq!(
+            memory_cap_from(rest(&[MEMORY_CAP_ARG, "2147483648"])),
+            Some(2_147_483_648)
+        );
+        for bad in [
+            &[][..],
+            &[MEMORY_CAP_ARG][..],
+            &[MEMORY_CAP_ARG, "0"][..],
+            &[MEMORY_CAP_ARG, "-1"][..],
+            &[MEMORY_CAP_ARG, "2GiB"][..],
+            &["--other", "5"][..],
+            &[MEMORY_CAP_ARG, "5", "extra"][..],
+        ] {
+            assert_eq!(memory_cap_from(rest(bad)), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_cap_only_macos_refuses() {
+        assert_eq!(arm_memory_cap(None), !cfg!(target_os = "macos"));
     }
 }
