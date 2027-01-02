@@ -139,12 +139,12 @@ personal_note; see "Writing Assistant"); every other mechanism case is a fixture
   get_focus_tool_panels and get_document_settings (above). Error codes,
   each with a placeholder key launch.error.<code> in en.json that a test requires: persona_not_found,
   invalid_focus_id, invalid_context_key, no_launch_config, unknown_question, question_not_asked,
-  invalid_answer, invalid_run_change, one_time_chat, launch_unavailable. The keys are in the orphan
-  allowlist of styleAndI18nConsistency.test.ts until items.id=902 shows them. No screen is built.
+  invalid_answer, invalid_run_change, one_time_chat, launch_unavailable. The
+  one place that shows them is focusScreen/launchErrorText.ts (a test reads ERROR_CODES).
 - SECTION BY SECTION (rider of 2026-12-25 on items.id=902): the Writing Assistant's `high` is no choice
   for a type written to a recipient (needs_recipient: letters, the email, the note).
   LaunchConfig::mode_for_type is the one rule. A submit that asks for it is invalid_answer; a stored
   one (the type changed after) gives the question's default, in the run and in get_launch_state.
   `open_length` cannot carry this rule: the writing model's wording has it false for every type.
 - NOT BUILT: saved adjustments and custom document types (items.id=905), a per-row mode selector, the
-  generic launch screen (items.id=902).
+  designed launch screen (items.id=902; what opens today: focus-screen.md).

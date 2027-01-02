@@ -1180,6 +1180,15 @@
       "handoff_state_unavailable": "Couldn't check where your hand-off stands. Try again in a moment."
     }
   },
+  "focusScreen": {
+    "start": "Start",
+    "tryAgain": "Try again",
+    "title": "{{focus}} · {{choice}}",
+    "change": "Change",
+    "changeLabel": "Change what you are writing",
+    "close": "Close {{focus}}",
+    "closeUnnamed": "Close"
+  },
   "launch": {
     "error": {
       "persona_not_found": "This persona is not available.",

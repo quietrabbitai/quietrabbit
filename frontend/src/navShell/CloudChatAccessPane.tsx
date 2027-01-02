@@ -42,7 +42,10 @@ import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { commands, type PopupOpenedPayload, type ChatInfo, type PaneRectFraction, type PersonaInfo } from '../bindings'
 import { ChatPane } from '../chat/ChatPane'
-import { focusOfChat } from '../focusScreen/focusChat'
+import { PLAIN_CHAT_FOCUS_ID } from '../chat/plainChat'
+import { chosenLabel, focusChatView, focusOfChat, storedAnswer } from '../focusScreen/focusChat'
+import { FocusSetUp, FocusSetUpError } from '../focusScreen/FocusSetUp'
+import { useFocusChat } from '../focusScreen/useFocusChat'
 import { ChatHistoryList } from '../chat/ChatHistoryList'
 import { PersonaBox } from './persona/PersonaBox'
 import { autoSelectStep, firstUseName } from './firstPersona'
@@ -202,6 +205,29 @@ export function CloudChatAccessPane({
     reclaimChat,
     markCloudChatReady,
   } = useDominancePair(pair, onUpdatePair)
+
+  // items.id=902: the chat's Focus and its set-up question. Both keys name a chat,
+  // so neither carries over to another one.
+  const chatKey = shownChat?.context_key ?? ''
+  const focusId = focusOfChat(shownChat)
+  const focus = useFocusChat(personaId, chatKey, focusId)
+  const [freshKey, setFreshKey] = useState<string | null>(null)
+  const [changingKey, setChangingKey] = useState<string | null>(null)
+  const focusView = focusChatView(focus.phase, {
+    fresh: freshKey === chatKey,
+    changing: changingKey === chatKey,
+    oneTime: focus.state?.one_time_chat ?? false,
+  })
+  const focusLabel = focus.state === null ? null : chosenLabel(focus.question, focus.state)
+  const chatCollapsed = floor || dominant === 'cloudChat'
+  // After "Chat", Close or Start the keyboard goes on to the message box, unless the
+  // person has gone to another region: focusing the collapsed box would expand it.
+  const toBoxKeyRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (toBoxKeyRef.current !== chatKey || focusView.blocked) return
+    toBoxKeyRef.current = null
+    if (!chatCollapsed) document.getElementById(`chat-pane-input-${chatKey}`)?.focus()
+  }, [chatKey, focusView.blocked, chatCollapsed])
 
   // items.id=1093: panes whose page was not loaded (left-over site data could
   // not be cleared first). Such a pane is not drawn, so the message in its
@@ -642,11 +668,17 @@ export function CloudChatAccessPane({
     setActiveChat(chat)
   }, [])
 
-  /** items.id=1079: a new chat for the current Persona. The one left is in
-   *  History once it has a reply. */
-  const handleNewChat = useCallback(() => {
-    if (personaId) setActiveChat(createUnsentChat(personaId))
-  }, [personaId])
+  /** items.id=1079: a new chat for the current Persona, in the Focus picked
+   *  (items.id=902). The one left is in History once it has a reply. */
+  const handleNewChat = useCallback(
+    (newFocusId: string) => {
+      if (!personaId) return
+      const chat = createUnsentChat(personaId, newFocusId)
+      if (newFocusId === PLAIN_CHAT_FOCUS_ID) toBoxKeyRef.current = chat.context_key
+      setActiveChat(chat)
+    },
+    [personaId],
+  )
 
   // items.id=404: History's "resume this chat" row-action lands here --
   // WorkspaceShell sets pendingChatSelection and dominantRail='chat' in
@@ -738,13 +770,45 @@ export function CloudChatAccessPane({
         {!floor && dominant === 'chat' && (
           <div className="cloud-chat-access-pane__section-header">
             <span className="cloud-chat-access-pane__section-header-name">
-              {personaId
-                ? t('navShell.cloudChatAccessPane.qrBannerName')
-                : t('navShell.content.cloudChatUnavailable')}
+              {!personaId
+                ? t('navShell.content.cloudChatUnavailable')
+                : focus.phase === 'plain'
+                  ? t('navShell.cloudChatAccessPane.qrBannerName')
+                  : focusLabel === null
+                    ? focus.name
+                    : t('focusScreen.title', {
+                        focus: focus.name,
+                        choice: focusLabel,
+                      })}
             </span>
             <div className="cloud-chat-access-pane__section-header-controls">
+              {focusView.change && focus.question !== null && (
+                <button
+                  type="button"
+                  className="chat-history-list__toggle"
+                  aria-label={t('focusScreen.changeLabel')}
+                  onClick={() => setChangingKey(chatKey)}
+                >
+                  {t('focusScreen.change')}
+                </button>
+              )}
+              {personaId && focus.phase !== 'plain' && (
+                <button
+                  type="button"
+                  className="chat-history-list__toggle"
+                  onClick={() => handleNewChat(PLAIN_CHAT_FOCUS_ID)}
+                >
+                  {focus.name === null
+                    ? t('focusScreen.closeUnnamed')
+                    : t('focusScreen.close', { focus: focus.name })}
+                </button>
+              )}
               {personaId && (
-                <button type="button" className="chat-history-list__toggle" onClick={handleNewChat}>
+                <button
+                  type="button"
+                  className="chat-history-list__toggle"
+                  onClick={() => handleNewChat(PLAIN_CHAT_FOCUS_ID)}
+                >
                   {t('navShell.cloudChatAccessPane.newChatButton')}
                 </button>
               )}
@@ -793,15 +857,45 @@ export function CloudChatAccessPane({
             // render even when personaId is null (the persona-picker's
             // "pick your first Persona" case), which this branch by
             // definition never is.
+            //
+            // items.id=902: never hidden or keyed by chat: it holds refused texts,
+            // crisis resources and the copy review's window.
             <ChatPane
-              contextKey={shownChat?.context_key ?? ''}
+              contextKey={chatKey}
               userId={requireCurrentUserId()}
               personaId={personaId}
-              focusId={focusOfChat(shownChat)}
-              collapsed={floor || dominant === 'cloudChat'}
+              focusId={focusId}
+              collapsed={chatCollapsed}
               onExpand={floor ? onFloorExpand : reclaimChatAndPromote}
               onCopyModalOpenChange={setCopyModalOpen}
               firstUseName={firstUseName(personas, personaId)}
+              focusName={focus.name}
+              sendBlocked={focusView.blocked}
+              onFresh={setFreshKey}
+              setUp={
+                focusView.card === 'question' && focus.question !== null && focus.state !== null ? (
+                  <FocusSetUp
+                    key={chatKey}
+                    personaId={personaId}
+                    contextKey={chatKey}
+                    focusId={focusId}
+                    question={focus.question}
+                    current={storedAnswer(focus.question, focus.state)}
+                    takeFocus={freshKey === chatKey}
+                    onAnswered={(state) => {
+                      focus.answered(state)
+                      setChangingKey(null)
+                      toBoxKeyRef.current = chatKey
+                    }}
+                    onOneTime={() => {
+                      setChangingKey(null)
+                      focus.load()
+                    }}
+                  />
+                ) : focusView.card === 'error' && focus.error !== null ? (
+                  <FocusSetUpError error={focus.error} onRetry={focus.load} />
+                ) : null
+              }
             />
           ) : floor ? (
             // items.id=391 (Jason, 2026-09-02, second pass): "compressed"

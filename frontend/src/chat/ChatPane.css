@@ -313,6 +313,10 @@
   flex-shrink: 0;
 }
 
+.chat-pane__input-row[hidden] {
+  display: none;
+}
+
 /* items.id=391 (tenth pass): the collapsed card's own outer border
  * (above) plus .collapsed-strip's own border-bottom already draw the
  * divider between the two rows -- this rule's border-top would double

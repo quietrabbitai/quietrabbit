@@ -1,0 +1,37 @@
+.focus-set-up {
+  padding: 10px 12px;
+  text-align: left;
+  color: var(--text);
+}
+
+.focus-set-up__question {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 10px;
+  padding: 0;
+  border: none;
+}
+
+.focus-set-up__question legend {
+  margin-bottom: 8px;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.focus-set-up__option {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.focus-set-up__hint {
+  display: block;
+  font-size: 12px;
+  color: var(--text-muted);
+}

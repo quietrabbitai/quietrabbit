@@ -121,6 +121,7 @@ const NO_SAVED_TEXT = [
   'cloudChatAccess/PopupHitLayer.tsx',
   'copyReview/CopyReviewModal.tsx',
   'copyReview/CopyReviewNotice.tsx',
+  'focusScreen/FocusSetUp.tsx', // a shipped question and its options
   'focusTools/FocusToolsSlot.tsx',
   'library/BroughtIntoView.tsx',
   'library/ExportPanel.tsx',
