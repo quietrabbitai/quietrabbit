@@ -139,6 +139,7 @@ const NO_SAVED_TEXT = [
   'navShell/PersonaHub.tsx',
   'navShell/PhraseReminder.tsx',
   'navShell/WorkspaceShell.tsx',
+  'navShell/YourFocuses.tsx', // Focus names
   'runPlan/PlanApprovedChip.tsx',
   'runPlan/RunStopNotice.tsx',
   'runPlan/StrategyChooser.tsx',

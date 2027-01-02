@@ -16,12 +16,10 @@
 // only thing that ever did) -- see navShellConfig.ts's own header comment
 // for the full reasoning and what got deleted vs. what didn't.
 //
-// PersonaHub.tsx and FocusSettingsPane.tsx themselves are UNTOUCHED, just
-// unimported here now -- their disposition is items.id=400's scope, not
-// this item's. Concrete consequence: there is currently no UI path to
-// view a Persona's Focus list at all. Flagged in this item's session
-// handoff, confirmed acceptable by Jason for this build (temporary, until
-// items.id=400's chain lands) -- not silently absorbed or worked around.
+// PersonaHub.tsx itself is UNTOUCHED, just unimported here now -- its
+// disposition is items.id=400's scope, not this item's. A Persona's Focuses
+// and their one setting are reached in the Library rail (YourFocuses.tsx,
+// items.id=580 with 400, decisions.id=1052).
 
 import { useEffect, useState } from 'react'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'

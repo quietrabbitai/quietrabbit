@@ -46,6 +46,13 @@ pub fn search_allowed(ceiling: Option<ExternalAccess>) -> bool {
     matches!(ceiling, Some(c) if c != ExternalAccess::LocalOnly)
 }
 
+/// The two values FOCUS_ID's setting can take, strictest first: searches are not
+/// offered, or they are. The Focus's own model always runs on this computer, so this
+/// is all its stored value decides (items.id=580 with 400). Held to search_allowed by
+/// a test.
+pub const OFFER_VALUES: [ExternalAccess; 2] =
+    [ExternalAccess::LocalOnly, ExternalAccess::AnonymousRequired];
+
 /// The check of one drafted or edited search, as the card it becomes.
 pub async fn card_for(
     query: &str,

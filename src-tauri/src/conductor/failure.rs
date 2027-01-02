@@ -737,8 +737,8 @@ impl FailureHandler {
         // false here, so name the setting instead.
         let plain_language = if self.external_access != ExternalAccess::LocalOnly {
             concat!(
-                "The local AI isn't responding, and this Focus's 'Maximum permitted tier' ",
-                "setting doesn't allow the hosted provider you chose. Please try again.",
+                "The local AI isn't responding, and the setting 'Where this Focus can send ",
+                "things' doesn't allow the hosted provider you chose. Please try again.",
             )
         } else {
             concat!(
@@ -1642,8 +1642,8 @@ mod tests {
         assert_eq!(r.failure_mode.as_deref(), Some("F1"));
         assert_eq!(
             r.plain_language,
-            "The local AI isn't responding, and this Focus's 'Maximum permitted tier' \
-             setting doesn't allow the hosted provider you chose. Please try again."
+            "The local AI isn't responding, and the setting 'Where this Focus can send \
+             things' doesn't allow the hosted provider you chose. Please try again."
         );
     }
 

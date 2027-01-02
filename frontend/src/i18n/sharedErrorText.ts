@@ -18,6 +18,7 @@ export const SHARED_ERROR_CODES = [
   'friction_gate_nonce_invalid',
   'writing_model_needed',
   'turn_saved_no_reply',
+  'focus_limit_unavailable',
 ] as const
 
 export function sharedErrorText(t: TFunction, message: string): string {
@@ -28,6 +29,8 @@ export function sharedErrorText(t: TFunction, message: string): string {
       return t('errors.frictionGateNonceInvalid')
     case 'turn_saved_no_reply':
       return t('errors.turnSavedNoReply')
+    case 'focus_limit_unavailable':
+      return t('errors.focusLimitUnavailable')
     case 'draft_check_failed':
       return t('navShell.chat.draftCheck.failed')
     case 'draft_check_partly':

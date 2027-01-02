@@ -1,0 +1,73 @@
+/* YourFocuses.tsx, FocusSettingsPane.tsx and FocusSettingsControls.tsx
+ * (items.id=580 with 400). Same convention as HistoryScreen.css: consumes
+ * index.css's custom properties, declares no colors of its own. */
+
+.your-focuses {
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.your-focuses__title {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.your-focuses__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.your-focuses__row {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.your-focuses__row:hover {
+  background: var(--surface-hover);
+}
+
+.focus-settings-pane {
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+.focus-settings-pane h2 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0 0 8px;
+}
+
+.focus-settings-controls label {
+  display: block;
+  margin-bottom: 4px;
+}
+
+/* The longest choice is a sentence: it may not widen the column. */
+.focus-settings-controls select {
+  width: 100%;
+  max-width: 480px;
+  margin-bottom: 8px;
+  font: inherit;
+}
+
+.focus-settings-controls__gate-confirm {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+}

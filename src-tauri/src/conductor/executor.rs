@@ -1974,8 +1974,8 @@ fn missing_provider_error(
             plain_language: format!(
                 "This Focus is set to use only providers that don't require an account, \
                  so it can't use your hosted provider ({provider_name}). To use it, change \
-                 this Focus's 'Maximum permitted tier' setting to allow providers that \
-                 require an account. You can change this in Settings."
+                 'Where this Focus can send things' to allow providers that require an \
+                 account. You'll find it in the Library, under Your Focuses."
             ),
         },
         None => ConductorError::MissingQrHostedConfig {
@@ -5159,9 +5159,9 @@ mod tests {
                 assert_eq!(
                     plain_language,
                     "This Focus is set to use only providers that don't require an account, \
-                     so it can't use your hosted provider (Fixture Host). To use it, change this \
-                     Focus's 'Maximum permitted tier' setting to allow providers that \
-                     require an account. You can change this in Settings."
+                     so it can't use your hosted provider (Fixture Host). To use it, change \
+                     'Where this Focus can send things' to allow providers that require an \
+                     account. You'll find it in the Library, under Your Focuses."
                 );
                 // Plain language only: no internal tier numbers.
                 assert!(!plain_language.contains("Tier 1"));

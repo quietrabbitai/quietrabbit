@@ -1463,19 +1463,13 @@ pub async fn load_focus_definition(
         // bundled file (a composition-authored one) is not cross-checked. A
         // bundled file that cannot be read or parsed fails the load rather
         // than silently skipping the check.
-        if let Some(path) = find_shipped_focus_file(focus_id) {
-            let text = tokio::fs::read_to_string(&path).await?;
-            let shipped = parse_focus_text(&text)?;
-            focus_def.max_routing_tier =
-                ExternalAccess::min(focus_def.max_routing_tier, shipped.max_routing_tier);
-        }
         // items.id=878: and the bundled tier manifest (conductor::tier_manifest),
         // which also covers a database-only shipped Focus that has no .focus
         // file to compare against. A focus_id with no manifest entry is held to
         // the most restrictive tier. Strictest of the three wins.
-        focus_def.max_routing_tier = crate::conductor::tier_manifest::apply_manifest(
-            &focus_def.focus_id,
+        focus_def.max_routing_tier = ExternalAccess::min(
             focus_def.max_routing_tier,
+            shipped_focus_limit(focus_id).await?,
         );
         for step in &focus_def.steps {
             let errors = validate_step(step);
@@ -1588,6 +1582,28 @@ fn find_shipped_focus_file(focus_id: &str) -> Option<PathBuf> {
         .map(|root| root.join(&filename))
         .find(|candidate| candidate.exists());
     found
+}
+
+/// The Focus's OWN limit, which no setting of the user lifts: the stricter of the
+/// tier manifest and the shipped .focus file, when one exists. load_focus_definition
+/// holds the database row to it, and the Focus's settings screen offers no model choice
+/// above it (items.id=580 with 400). A shipped file that cannot be read is an error.
+pub async fn shipped_focus_limit(focus_id: &str) -> Result<ExternalAccess, LifecycleError> {
+    let shipped = match find_shipped_focus_file(focus_id) {
+        Some(path) => Some(tokio::fs::read_to_string(&path).await?),
+        None => None,
+    };
+    limit_from(focus_id, shipped.as_deref())
+}
+
+fn limit_from(focus_id: &str, shipped: Option<&str>) -> Result<ExternalAccess, LifecycleError> {
+    let file = match shipped {
+        Some(text) => parse_focus_text(text)?.max_routing_tier,
+        None => ExternalAccess::Unrestricted,
+    };
+    Ok(crate::conductor::tier_manifest::apply_manifest(
+        focus_id, file,
+    ))
 }
 
 fn find_focus_file(focus_id: &str) -> Result<PathBuf, LifecycleError> {
@@ -14023,6 +14039,31 @@ mod tests {
                 "manifest entry '{id}' has no bundled .focus file"
             );
         }
+    }
+
+    /// items.id=580 with 400: the limit is the stricter of the manifest and the shipped
+    /// file, whichever that is, and a damaged file is an error, never a wider limit.
+    #[test]
+    fn a_focus_own_limit_is_the_stricter_of_manifest_and_file() {
+        let file = |tier: &str| {
+            format!(
+                "id: x\nmax_routing_tier: {tier}\nsteps:\n  a:\n    routing_tier: 1\n    \
+                 prompt_template: \"x\"\n"
+            )
+        };
+        let limit = |id: &str, tier: &str| limit_from(id, Some(&file(tier))).unwrap();
+        use ExternalAccess::{AnonymousRequired, LocalOnly};
+        assert_eq!(
+            limit("writing-assistant", "unrestricted"),
+            AnonymousRequired
+        );
+        assert_eq!(limit("writing-assistant", "local_only"), LocalOnly);
+        assert_eq!(limit("not-shipped", "unrestricted"), LocalOnly);
+        assert_eq!(
+            limit_from("writing-assistant", None).unwrap(),
+            AnonymousRequired
+        );
+        assert!(limit_from("writing-assistant", Some("steps: [")).is_err());
     }
 
     /// items.id=762 C1: a .focus file can write a tier by name, anonymous_preferred
