@@ -5,12 +5,14 @@
 
 // '../bindings.ts' with the extension: see frictionGateDetail.ts on TS2835.
 import type { ChatInfo } from '../bindings.ts'
+import { PLAIN_CHAT_FOCUS_ID } from '../chat/plainChat.ts'
 import { keepActiveChatForPersona } from './keepActiveChatForPersona.ts'
 
 /** items.id=546: a fresh "chat-{uuid}" context_key held locally. No `chats`
  *  row exists until the first send under that key (chat_store::
- *  ensure_chat_and_bump_activity). */
-export function createUnsentChat(personaId: string): ChatInfo {
+ *  ensure_chat_and_bump_activity). items.id=902: in `focusId`, as the row will
+ *  say it: null for the plain chat. */
+export function createUnsentChat(personaId: string, focusId: string = PLAIN_CHAT_FOCUS_ID): ChatInfo {
   const id = crypto.randomUUID()
   const now = new Date().toISOString()
   return {
@@ -24,7 +26,7 @@ export function createUnsentChat(personaId: string): ChatInfo {
     kind: 'qr',
     provider_id: null,
     model_id: null,
-    focus_id: null,
+    focus_id: focusId === PLAIN_CHAT_FOCUS_ID ? null : focusId,
   }
 }
 

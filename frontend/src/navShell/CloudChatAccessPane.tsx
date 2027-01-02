@@ -42,7 +42,7 @@ import { useTranslation } from 'react-i18next'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { commands, type PopupOpenedPayload, type ChatInfo, type PaneRectFraction, type PersonaInfo } from '../bindings'
 import { ChatPane } from '../chat/ChatPane'
-import { PLAIN_CHAT_FOCUS_ID } from '../chat/plainChat'
+import { focusOfChat } from '../focusScreen/focusChat'
 import { ChatHistoryList } from '../chat/ChatHistoryList'
 import { PersonaBox } from './persona/PersonaBox'
 import { autoSelectStep, firstUseName } from './firstPersona'
@@ -797,7 +797,7 @@ export function CloudChatAccessPane({
               contextKey={shownChat?.context_key ?? ''}
               userId={requireCurrentUserId()}
               personaId={personaId}
-              focusId={PLAIN_CHAT_FOCUS_ID}
+              focusId={focusOfChat(shownChat)}
               collapsed={floor || dominant === 'cloudChat'}
               onExpand={floor ? onFloorExpand : reclaimChatAndPromote}
               onCopyModalOpenChange={setCopyModalOpen}
