@@ -46,9 +46,6 @@ const PRE_EXISTING_ORPHAN_CLASSES: string[] = [
   'pg-modal__section', // PrivacyGuardianModal.tsx: no matching selector in PrivacyGuardianModal.css
   'pg-modal__section-label', // same
   'pg-modal__remember-for-persona', // same
-  'focus-settings-controls', // FocusSettingsControls.tsx has no FocusSettingsControls.css
-  'focus-settings-controls__gate-confirm', // same
-  'focus-settings-pane', // FocusSettingsPane.tsx has no FocusSettingsPane.css
   'history-screen__chat-history', // ChatHistoryAction wraps its list in this class; no CSS rule defines it
   'persona-hub', // PersonaHub.tsx has no PersonaHub.css
   'persona-hub__focus-list', // same

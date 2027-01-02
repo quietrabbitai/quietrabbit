@@ -49,6 +49,10 @@
 // NavShell.tsx now. Concrete, user-visible consequence: there is currently
 // no UI path to view a Persona's Focus list at all (flagged in this item's
 // session handoff, not silently absorbed).
+//
+// items.id=580 with 400 (decisions.id=1052): FocusSettingsPane is reachable
+// again, from the "Your Focuses" list in the Library rail (YourFocuses.tsx).
+// PersonaHub.tsx still waits for items.id=400.
 
 /** One of the peer rails, exactly one dominant (fills the majority of
  *  the screen) at a time -- see WorkspaceShell.tsx. Direct generalization

@@ -1,8 +1,14 @@
-// items.id=321 / decisions.id=729 -- control for raising a Focus's
-// privacy_tier / max_permitted_tier, used by the Focus settings screen
-// (FocusSettingsPane). items.id=501 slice 3 removed the second, inline
-// "ceilingOnly" use (the Raise-ceiling affordance of the retired per-reply
-// review) along with its `mode` and `suggestedMaxPermittedTier` props.
+// items.id=321 / decisions.id=729 -- the one setting of a Focus a person can
+// change: where it can send things (max_permitted_tier), used by the Focus
+// settings screen (FocusSettingsPane, opened from YourFocuses). items.id=501
+// slice 3 removed the second, inline "ceilingOnly" use (the Raise-ceiling
+// affordance of the retired per-reply review) along with its `mode` and
+// `suggestedMaxPermittedTier` props.
+//
+// items.id=580 with 400 (decisions.id=1052 point 2): the "Privacy tier" control
+// is not shown until items.id=446 settles what it means, and a save sends null
+// for it, so a value nobody can see is never written. The confirmation still
+// names it if the backend ever says it would loosen.
 //
 // items.id=533: FrictionGateDetail and its parser moved to
 // ./frictionGateDetail.ts (a non-JSX module, importable by a plain Node
@@ -16,7 +22,7 @@
 // items.id=533: privacy_tier fields retyped the same way, to the 3-value
 // PrivacyPreference enum (red/yellow/green).
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   commands,
@@ -27,8 +33,6 @@ import {
 } from '../bindings'
 import { parseFrictionGateDetail, type FrictionGateDetail } from './frictionGateDetail.ts'
 import { sharedErrorText } from '../i18n/sharedErrorText.ts'
-
-const PRIVACY_TIER_VALUES: PrivacyPreference[] = ['red', 'yellow', 'green']
 
 // items.id=533: labels re-keyed from the old navShell.focusSettings.tier${n}Label
 // dynamic-key form to one key per variant (tierRedLabel/tierYellowLabel/
@@ -93,10 +97,6 @@ export function FocusSettingsControls({
 }: FocusSettingsControlsProps) {
   const { t } = useTranslation()
   const [settings, setSettings] = useState<FocusInfo | null>(null)
-  // items.id=533: default 'yellow' -- the practical equivalent of the old
-  // numeric default (2). Overwritten immediately once real settings load
-  // (see the effect below), same as the old numeric default was.
-  const [draftPrivacyTier, setDraftPrivacyTier] = useState<PrivacyPreference>('yellow')
   // items.id=448: default 'anonymous_required' -- the practical equivalent
   // of the old numeric default (2), via ExternalAccess::from_legacy_tier's
   // own 2->AnonymousRequired mapping. Overwritten immediately once real
@@ -107,6 +107,7 @@ export function FocusSettingsControls({
   const [loadError, setLoadError] = useState<string | null>(null)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
   const [pendingGate, setPendingGate] = useState<FrictionGateDetail | null>(null)
   const [pendingRequest, setPendingRequest] = useState<UpdateFocusSettingsRequest | null>(null)
 
@@ -114,11 +115,11 @@ export function FocusSettingsControls({
     let cancelled = false
     setSettings(null)
     setLoadError(null)
+    setSaved(false)
     commands.getFocusSettings(personaId, focusId).then((result) => {
       if (cancelled) return
       if (result.status === 'ok') {
         setSettings(result.data)
-        setDraftPrivacyTier(result.data.privacy_tier)
         setDraftMaxPermittedTier(result.data.max_permitted_tier)
       } else {
         setLoadError(result.error)
@@ -129,14 +130,26 @@ export function FocusSettingsControls({
     }
   }, [userId, personaId, focusId])
 
+  // The question takes the focus when it opens; its answer gives it back to the
+  // setting (the buttons that had it are gone or disabled by then).
+  const gateRef = useRef<HTMLDivElement>(null)
+  const selectRef = useRef<HTMLSelectElement>(null)
+  const asking = pendingGate !== null
+  const asked = useRef(false)
+  useEffect(() => {
+    if (asking) gateRef.current?.focus()
+    else if (asked.current) selectRef.current?.focus()
+    asked.current = asking
+  }, [asking])
+
   const applyResult = useCallback(
     (info: FocusInfo) => {
       setSettings(info)
-      setDraftPrivacyTier(info.privacy_tier)
       setDraftMaxPermittedTier(info.max_permitted_tier)
       setPendingGate(null)
       setPendingRequest(null)
       setSaveError(null)
+      setSaved(true)
       onSaved?.(info)
     },
     [onSaved],
@@ -148,7 +161,7 @@ export function FocusSettingsControls({
       focus_id: focusId,
       context_flow: null,
       library_visibility: null,
-      privacy_tier: draftPrivacyTier,
+      privacy_tier: null,
       max_permitted_tier: draftMaxPermittedTier,
       focus_profile: null,
     }
@@ -197,10 +210,7 @@ export function FocusSettingsControls({
         // revert the draft to the last-known-saved values.
         setPendingGate(null)
         setPendingRequest(null)
-        if (settings) {
-          setDraftPrivacyTier(settings.privacy_tier)
-          setDraftMaxPermittedTier(settings.max_permitted_tier)
-        }
+        if (settings) setDraftMaxPermittedTier(settings.max_permitted_tier)
       })
   }
 
@@ -211,34 +221,25 @@ export function FocusSettingsControls({
     return <p>{t('navShell.focusSettings.loading')}</p>
   }
 
-  const privacyTierId = `focus-settings-privacy-tier-${personaId}-${focusId}`
   const maxPermittedTierId = `focus-settings-max-permitted-tier-${personaId}-${focusId}`
+  const gateHeadingId = `focus-settings-gate-${personaId}-${focusId}`
 
   return (
     <div className="focus-settings-controls">
-      <div>
-        <label htmlFor={privacyTierId}>{t('navShell.focusSettings.privacyTierLabel')}</label>
-        <select
-          id={privacyTierId}
-          value={draftPrivacyTier}
-          onChange={(event) => setDraftPrivacyTier(event.target.value as PrivacyPreference)}
-        >
-          {PRIVACY_TIER_VALUES.map((tier) => (
-            <option key={tier} value={tier}>
-              {t(privacyTierLabelKey(tier))}
-            </option>
-          ))}
-        </select>
-      </div>
-
       <div>
         <label htmlFor={maxPermittedTierId}>
           {t('navShell.focusSettings.maxPermittedTierLabel')}
         </label>
         <select
+          ref={selectRef}
           id={maxPermittedTierId}
           value={draftMaxPermittedTier}
-          onChange={(event) => setDraftMaxPermittedTier(event.target.value as ExternalAccess)}
+          // What the open question names is what its answer applies.
+          disabled={saving || asking}
+          onChange={(event) => {
+            setDraftMaxPermittedTier(event.target.value as ExternalAccess)
+            setSaved(false)
+          }}
         >
           {MAX_PERMITTED_TIER_VALUES.map((tier) => (
             <option key={tier} value={tier}>
@@ -246,19 +247,32 @@ export function FocusSettingsControls({
             </option>
           ))}
         </select>
+        <p className="focus-settings-controls__note">{t('navShell.focusSettings.ownLimitNote')}</p>
       </div>
 
-      <button type="button" onClick={handleSave} disabled={saving}>
+      <button
+        type="button"
+        onClick={handleSave}
+        disabled={saving || asking || draftMaxPermittedTier === settings.max_permitted_tier}
+      >
         {t('navShell.focusSettings.saveButton')}
       </button>
+      {/* <output> has role="status"; it stays mounted so that it is announced. */}
+      <output>{saved && t('navShell.focusSettings.saved')}</output>
 
       {saveError && (
         <p role="alert">{t('navShell.focusSettings.saveError', { message: sharedErrorText(t, saveError) })}</p>
       )}
 
       {pendingGate && (
-        <div role="alertdialog" className="focus-settings-controls__gate-confirm">
-          <p>{t('navShell.focusSettings.gateConfirmHeading')}</p>
+        <div
+          ref={gateRef}
+          role="alertdialog"
+          aria-labelledby={gateHeadingId}
+          tabIndex={-1}
+          className="focus-settings-controls__gate-confirm"
+        >
+          <p id={gateHeadingId}>{t('navShell.focusSettings.gateConfirmHeading')}</p>
           <ul>
             {pendingGate.privacy_would_loosen && (
               <li>

@@ -560,6 +560,8 @@ mod tests {
 
     // handoff 28 task 213: a test that catches a mutation no other test noticed.
     include!("mutation_guard_213_persona_tests.rs");
+    // items.id=580 with 400: the one setting behind the "Your Focuses" list.
+    include!("your_focuses_tests.rs");
     use crate::persistence::output_store;
     use crate::test_support::{mock_app_with_registry, populate_registry, ENV_MUTEX};
     use tauri::Manager;

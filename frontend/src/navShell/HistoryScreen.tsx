@@ -2,8 +2,8 @@
 // reworking items.id=404's row-stack + action-pane History screen into a
 // flat, always-visible button frame: PersonaPillRow (Library's own
 // local-filter variant, per decisions.id=833) at top, then Documents /
-// Facts / Chat History / What QR shared (items.id=957) / User Info / Group Info
-// as sibling buttons,
+// Facts / Chat History / What QR shared (items.id=957) / Your Focuses (items.id=580)
+// / User Info / Group Info as sibling buttons,
 // Documents pre-selected on entry. The row is flex-wrap, so a sixth button wraps to
 // a second row at a narrow width instead of overflowing. The file/component/prop names
 // (HistoryScreen, HistoryScreenProps, HistoryOpenTarget) are deliberately
@@ -41,6 +41,7 @@ import { ChatSearch } from './ChatSearch'
 import { openAtMessage } from '../chat/openAtMessage'
 import { MyFactsView } from './MyFactsView'
 import { SharedLogView } from './SharedLogView'
+import { YourFocuses } from './YourFocuses'
 import { PersonaPillRow } from './persona/PersonaPillRow'
 import { usePersonaLocalFilter } from './persona/usePersonaLocalFilter'
 import '../chat/ChatHistoryList.css'
@@ -82,7 +83,7 @@ export interface HistoryScreenProps {
   onOpenTargetConsumed: () => void
 }
 
-type LibraryView = 'documents' | 'facts' | 'chatHistory' | 'shared' | 'userInfo' | 'groupInfo'
+type LibraryView = 'documents' | 'facts' | 'chatHistory' | 'shared' | 'focuses' | 'userInfo' | 'groupInfo'
 
 export function HistoryScreen({
   userId,
@@ -188,6 +189,14 @@ export function HistoryScreen({
         <button
           type="button"
           className="history-screen__view-button"
+          data-selected={view === 'focuses' ? '' : undefined}
+          onClick={() => setView('focuses')}
+        >
+          {t('navShell.history.yourFocusesAction')}
+        </button>
+        <button
+          type="button"
+          className="history-screen__view-button"
           data-selected={view === 'userInfo' ? '' : undefined}
           onClick={() => setView('userInfo')}
         >
@@ -249,6 +258,12 @@ export function HistoryScreen({
               }
               personaColor={personas.find((p) => p.id === libraryFilter)?.color ?? null}
             />
+          ))}
+        {view === 'focuses' &&
+          (libraryFilter === null ? (
+            <p className="history-screen__notice">{t('navShell.history.noPersonaSelected')}</p>
+          ) : (
+            <YourFocuses key={libraryFilter} userId={userId} personaId={libraryFilter} />
           ))}
         {view === 'userInfo' && (
           <p>{sessionDisplayName ?? t('navShell.history.userRowLabel')}</p>
