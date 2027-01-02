@@ -1,0 +1,16 @@
+{
+  "models": [
+    { "tag": "llama3.2:3b", "num_ctx": 4096 },
+    { "tag": "llama3.1:8b", "num_ctx": 8192 },
+    { "tag": "qwen2.5:7b", "num_ctx": 8192 }
+  ],
+  "roles": {
+    "internal": "llama3.2:3b",
+    "chat": "llama3.1:8b",
+    "code": "qwen2.5:7b",
+    "writing": "card8"
+  },
+  "judges": ["llama3.1:8b", "qwen2.5:7b"],
+  "startup_evaluation": ["llama3.2:3b", "llama3.1:8b", "qwen2.5:7b"],
+  "web_search_calibrated": ["llama3.1:8b"]
+}

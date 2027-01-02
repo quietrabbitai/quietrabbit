@@ -20,7 +20,7 @@
 // needs an entry here; `seeded_local_model_rows_match_the_curated_set` fails
 // the build when they drift in either direction. items.id=578 (curating more
 // models) adds one line here per model. This list is deliberately NOT
-// `evaluation::RELEASE_1_MODELS`: that is an evaluation list, and tying the
+// `evaluation::release_1_models()`: that is an evaluation list, and tying the
 // trust boundary to it would widen the boundary whenever a model is added
 // for evaluation.
 

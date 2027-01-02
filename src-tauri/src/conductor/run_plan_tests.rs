@@ -1253,7 +1253,7 @@ fn no_model_or_provider_id_is_named_in_the_plan() {
         .map(|t| (*t).to_owned())
         .collect();
     ids.extend(
-        crate::providers::evaluation::RELEASE_1_MODELS
+        crate::providers::evaluation::release_1_models()
             .iter()
             .map(|t| (*t).to_owned()),
     );
