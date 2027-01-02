@@ -709,6 +709,11 @@ fn fit_from_size(profile: &HardwareProfile, size_bytes: u64) -> Option<Fit> {
     (profile.ram_mb >= need_mb).then_some(Fit::Slow)
 }
 
+/// How a model of this file size would run here, estimated (EstimatedFromSize).
+pub fn band_from_size(profile: &HardwareProfile, size_bytes: u64) -> RunsWellBand {
+    band_of_fit(fit_from_size(profile, size_bytes))
+}
+
 /// See the section comment. `speeds` is by model name in lower case.
 pub fn runs_well(
     profile: &HardwareProfile,
@@ -733,7 +738,7 @@ pub fn runs_well(
                     name.clone(),
                     true,
                     (
-                        band_of_fit(fit_from_size(profile, *size_bytes)),
+                        band_from_size(profile, *size_bytes),
                         RunsWellBasis::EstimatedFromSize,
                     ),
                 ),

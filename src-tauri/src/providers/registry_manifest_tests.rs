@@ -570,13 +570,13 @@ fn the_manifest_is_the_only_request() {
     }
 }
 
-/// B4 is the first caller, and it is a click (items.id=1062). Until then,
-/// nothing outside this module and its declaration names it.
+/// The preview command is the only caller, and it is a click (items.id=1062):
+/// no other module names the client, and nothing in the app calls the command.
 #[test]
-fn nothing_calls_the_registry_yet() {
+fn only_the_preview_calls_the_registry() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut stack = vec![root];
-    let mut callers = Vec::new();
+    let (mut callers, mut previews) = (Vec::new(), Vec::new());
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
@@ -588,18 +588,23 @@ fn nothing_calls_the_registry_yet() {
                 continue;
             }
             let file = path.file_name().unwrap().to_string_lossy().into_owned();
-            if file.starts_with("registry_manifest") {
+            if file.starts_with("registry_manifest") || file.ends_with("_tests.rs") {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            let named = text.contains("registry_manifest") || text.contains("RegistryClient");
-            let declaration = path.ends_with("providers/mod.rs")
-                && text.matches("registry_manifest").count() == 1
-                && text.contains("pub mod registry_manifest;");
-            if named && !declaration {
-                callers.push(path.display().to_string());
+            if text.contains("RegistryClient") || text.contains("registry_manifest::") {
+                callers.push(file.clone());
+            }
+            if text.contains("preview_library_model") {
+                previews.push(file);
             }
         }
     }
-    assert!(callers.is_empty(), "callers before B4: {callers:?}");
+    previews.sort();
+    assert_eq!(callers, ["library_model_preview.rs"]);
+    assert_eq!(
+        previews,
+        ["ipc.rs", "library_model_preview.rs", "writer_gate.rs"],
+        "the definition, its registration and the lease list"
+    );
 }

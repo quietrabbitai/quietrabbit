@@ -2,9 +2,9 @@
 //
 // Reads a model's manifest from Ollama's official library registry, for the
 // preview a user sees before adding a library model (items.id=1062 B3,
-// decisions.id=1001 D7). NOTHING CALLS THIS YET: B4 (the preview command) is
-// the first caller, and it runs only when the user clicks Add model, never in
-// the background. `nothing_calls_the_registry_yet` below pins that until B4.
+// decisions.id=1001 D7). THE ONLY CALLER is that preview
+// (commands/library_model_preview.rs), which runs when the user clicks Add
+// model, never in the background; `only_the_preview_calls_the_registry` pins it.
 //
 // THE REQUEST. One HTTPS GET to
 //   https://registry.ollama.ai/v2/library/<name>/manifests/<tag>

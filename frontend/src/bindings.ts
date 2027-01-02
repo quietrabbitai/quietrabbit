@@ -1098,6 +1098,16 @@ export const commands = {
 	 */
 	removeChatSearchModel: () => typedError<null, string>(__TAURI_INVOKE("remove_chat_search_model")),
 	/**
+	 *  The preview of the library model the user typed. Called by a click on Add
+	 *  model and by nothing else (see the top of this file).
+	 */
+	previewLibraryModel: (name: string) => typedError<LibraryModelPreview, string>(__TAURI_INVOKE("preview_library_model", { name })),
+	/**
+	 *  Opens the model's page on ollama.com in the default browser. The screen
+	 *  gives a name, never an address.
+	 */
+	openLibraryModelPage: (name: string) => typedError<null, string>(__TAURI_INVOKE("open_library_model_page", { name })),
+	/**
 	 *  The optional models and where each stands. A screen about one Focus picks
 	 *  its own out of the list.
 	 */
@@ -2760,6 +2770,23 @@ export type LaunchState = {
 	 *  apply. (Answers stored before the latch still apply.)
 	 */
 	defaults_apply: boolean,
+};
+
+export type LibraryModelPreview = {
+	/**  `name:tag`, as it would be added. */
+	name: string,
+	/**  Its page on ollama.com. open_library_model_page opens it. */
+	page_url: string,
+	/**  Decimal megabytes, small enough for a screen's numbers. */
+	download_megabytes: number,
+	/**  Free where the models are kept. None when it could not be read. */
+	free_megabytes: number | null,
+	enough_space: boolean | null,
+	/**
+	 *  Estimated from the file size alone (decisions.id=1001 D3, provisional).
+	 *  "too_large" is a warning: the user decides.
+	 */
+	runs: RunsWellBand,
 };
 
 export type LimitDto = {

@@ -80,6 +80,7 @@ pub mod ingest;
 pub mod key_rotation;
 pub mod launch;
 pub mod library;
+pub mod library_model_preview;
 pub mod messages;
 pub mod model_install;
 pub mod model_updates;
