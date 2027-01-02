@@ -1449,7 +1449,7 @@ async fn the_profile_puts_every_model_row_on_its_model() {
                 assert!(!models(&with).is_empty());
                 assert!(models(&with)
                     .iter()
-                    .all(|m| m.as_deref() == Some("gemma4:12b")));
+                    .all(|m| m.as_deref() == Some("gemma4:12b-it-q4_K_M")));
                 let (without, _) = wa_for(&p, mode, &t.id).await;
                 assert!(models(&without).iter().all(Option::is_none));
             }
@@ -1646,7 +1646,7 @@ async fn every_mode_and_type_plans_on_the_writing_model() {
                 for step in &plan.steps {
                     assert!(
                         matches!(&step.answer, ResolverAnswer::Selected { model_id, .. }
-                            if model_id == "gemma4:12b"),
+                            if model_id == "gemma4:12b-it-q4_K_M"),
                         "{at} {}: {:?}",
                         step.action_id,
                         step.answer

@@ -248,6 +248,9 @@ one-document raise are built, audited and read, but can send nothing out until 9
 - block_data/document_types_card8.json is the TESTED file, byte for byte (a test pins its sha256).
   Changing a character needs a new test round. document_types.json keeps today's wording.
 - The provider row (shared_061) has focus_eligible 0, so the resolver never considers the model.
+- THE NAME (items.id=1105): gemma4:12b-it-q4_K_M, because gemma4:12b gives a Mac with an Apple chip
+  another build than the pinned one. The row id stays 'ollama:gemma4:12b': it is a key, never sent to
+  Ollama. Never make a model name out of a row id.
 - Profile drafts only: British spelling by a closed word list (conductor/british.rs), and the draft
   check also asks about a day word the user never gave (not in stories) and an unasked promise
   (letters and notes) (fact_check::unspoken). Flags, never silent edits.

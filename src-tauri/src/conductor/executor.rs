@@ -9517,7 +9517,7 @@ mod tests {
                 // service: with its own model, or an ordinary one.
                 let req = own_model.then(|| {
                     let mut req = local_req();
-                    req.local_model = Some("gemma4:12b".to_owned());
+                    req.local_model = Some("gemma4:12b-it-q4_K_M".to_owned());
                     req
                 });
                 let ctx = resolved_ctx(req, ExternalAccess::LocalOnly, None, "Write it.");
@@ -13233,7 +13233,7 @@ mod tests {
         with_temp_shared_db(|pool| async move {
             install_local_models(&pool).await;
             let mut req = local_req();
-            req.local_model = Some("gemma4:12b".to_owned());
+            req.local_model = Some("gemma4:12b-it-q4_K_M".to_owned());
             let mut ctx = resolved_ctx(
                 Some(req.clone()),
                 ExternalAccess::LocalOnly,
@@ -13249,7 +13249,7 @@ mod tests {
                 .await
                 .map_err(|e| format!("{e:?}"))
                 .unwrap();
-            assert_eq!(sel.selected.model_id, "gemma4:12b");
+            assert_eq!(sel.selected.model_id, "gemma4:12b-it-q4_K_M");
             assert!(sel.fallbacks.is_empty());
         })
         .await;

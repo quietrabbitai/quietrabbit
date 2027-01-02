@@ -807,6 +807,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/shared_062.sql"),
     },
     SchemaFile {
+        prefix: "shared",
+        version: 63,
+        sql: include_str!("../../schema/shared_063.sql"),
+    },
+    SchemaFile {
         prefix: "tier3_cookies",
         version: 1,
         sql: include_str!("../../schema/tier3_cookies_001.sql"),
@@ -3197,15 +3202,15 @@ mod tests {
             .await
             .expect("shared migration chain must apply cleanly on a fresh db");
         assert_eq!(
-            applied, 61,
-            "expected all sixty-one shared schema versions to apply"
+            applied, 62,
+            "expected all sixty-two shared schema versions to apply"
         );
 
         let version: (i64,) = sqlx::query_as("SELECT MAX(version) FROM schema_version")
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(version.0, 62);
+        assert_eq!(version.0, 63);
     }
 
     /// items.id=708 / items.id=703 / items.id=724: shared_026.sql and
@@ -3801,8 +3806,8 @@ mod tests {
             .expect("drift-healing run must succeed");
 
         assert_eq!(
-            applied, 60,
-            "shared v2 through v62 should count as newly applied from a stale v1 database"
+            applied, 61,
+            "shared v2 through v63 should count as newly applied from a stale v1 database"
         );
 
         // items.id=427: shared_013.sql drops tier3_providers (generalized
@@ -5222,7 +5227,10 @@ mod tests {
                 .await
                 .unwrap();
         let versions: Vec<i64> = versions.into_iter().map(|v| v.0).collect();
-        assert_eq!(versions, (1..=58).chain([60, 61, 62]).collect::<Vec<i64>>());
+        assert_eq!(
+            versions,
+            (1..=58).chain([60, 61, 62, 63]).collect::<Vec<i64>>()
+        );
         let description: String =
             sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 8")
                 .fetch_one(&mut conn)
@@ -6182,6 +6190,42 @@ mod tests {
     /// first read. It reaches a database at 044, the CHECKs refuse an unknown bar
     /// and a subject and provider that disagree, a second run changes nothing, and
     /// a row a catalog later improved is not reset by running the file again.
+    /// items.id=1105: the writing model's row takes the new name and keeps its
+    /// id, its install flag and the user's choice. No other row changes.
+    #[tokio::test]
+    async fn shared_063_renames_the_writing_model_and_keeps_the_rest_of_its_row() {
+        async fn rows(conn: &mut SqliteConnection) -> Vec<(String, String, i64, i64)> {
+            sqlx::query_as(
+                "SELECT id, local_model_tag, installed, qr_disabled_by_user FROM providers \
+                 WHERE provider_type = 'local_model' ORDER BY id",
+            )
+            .fetch_all(conn)
+            .await
+            .unwrap()
+        }
+        let mut conn = make_test_conn().await;
+        bootstrap_lock_table(&mut conn).await.unwrap();
+        apply_versions_up_to(&mut conn, "shared", 62).await;
+        sqlx::query(
+            "UPDATE providers SET installed = 1, qr_disabled_by_user = 1, \
+             local_model_digest = 'd' WHERE id = 'ollama:gemma4:12b'",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let mut want = rows(&mut conn).await;
+        let writing = want
+            .iter_mut()
+            .find(|r| r.0 == "ollama:gemma4:12b")
+            .expect("the row of shared_061");
+        assert_eq!(writing.1, "gemma4:12b");
+        writing.1 = "gemma4:12b-it-q4_K_M".to_owned();
+
+        assert_eq!(run_migrations(&mut conn, "shared", None).await.unwrap(), 1);
+        assert_eq!(rows(&mut conn).await, want);
+        assert_eq!(run_migrations(&mut conn, "shared", None).await.unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn shared_045_applies_to_a_database_at_044_and_is_safe_to_run_again() {
         let mut conn = make_test_conn().await;

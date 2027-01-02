@@ -1372,7 +1372,7 @@ mod tests {
         assert!(!models(&run).is_empty());
         assert!(models(&run)
             .iter()
-            .all(|m| m.as_deref() == Some("gemma4:12b")));
+            .all(|m| m.as_deref() == Some("gemma4:12b-it-q4_K_M")));
         for step in &run.focus_def.as_ref().unwrap().steps {
             assert!(!step.prompt_template.contains("{sender_details}"));
             assert!(!step.prompt_template.contains("{writer_context}"));

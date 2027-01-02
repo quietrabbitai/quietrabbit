@@ -735,7 +735,7 @@ async fn on_a_capable_computer_the_preview_follows_the_writing_model() {
     let got = asked.0.lock().unwrap().clone();
     assert_eq!(got.len(), 2);
     for ((model, step), id) in got.iter().zip(["personal_note", "cover_letter"]) {
-        assert_eq!(model, "gemma4:12b", "{id}");
+        assert_eq!(model, "gemma4:12b-it-q4_K_M", "{id}");
         let tested = card8().document_type(id).unwrap();
         assert!(
             step.prompt_template.contains(tested.format_note.as_str()),

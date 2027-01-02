@@ -66,7 +66,29 @@ fn the_profile_names_a_model_that_is_curated_and_pinned() {
     let p = profile();
     assert!(curated::is_curated_local_model_tag(&p.model_tag));
     assert!(curated::pinned_digest(&p.model_tag).is_some());
-    assert_eq!(p.provider_id, format!("ollama:{}", p.model_tag));
+}
+
+/// The profile's row in shared.db carries the profile's model name: the download
+/// pulls the row's name, the run asks for the profile's.
+#[tokio::test]
+async fn the_profiles_row_names_the_profiles_model() {
+    use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions};
+    let mut conn = SqliteConnectOptions::new()
+        .filename(":memory:")
+        .connect()
+        .await
+        .unwrap();
+    crate::persistence::migrations::run_migrations(&mut conn, "shared", None)
+        .await
+        .unwrap();
+    for p in profiles() {
+        let tag: String = sqlx::query_scalar("SELECT local_model_tag FROM providers WHERE id = ?")
+            .bind(&p.provider_id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(tag, p.model_tag);
+    }
 }
 
 #[test]

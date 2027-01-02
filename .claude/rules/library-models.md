@@ -30,7 +30,9 @@ pull, preview, listing, removal of the blob and any screen (items.id=1062 to 106
 ### The pin set (providers/pin_set.rs)
 - pin_for(tag) is what every pin check asks. A compiled pin wins: a name the app has a pin
   for, in any spelling, never reads a user row, and only the app's own spelling has a pin.
-  SEARCH_MODEL_TAG is such a name although the parser accepts it.
+  SEARCH_MODEL_TAG is such a name although the parser accepts it. So is the earlier name of a
+  renamed model (curated_models::RENAMED_MODELS): it has no pin at all, and no account's row is
+  read for it, because the start-up pass may remove that name from the disk.
 - The signed-in account's pins are one process holder. commands/auth.rs install_session
   reads them after the key is in the registry. KeyRegistry clear() and replace() empty it
   under the slot lock, and only KeyRegistry::open_user_pins (same lock) gives the ticket a
