@@ -472,22 +472,6 @@ pub(crate) async fn finalize_chat_reply(
     // A streamed reply's shown text was kept above; with no text the reply row
     // is only marked stopped, so the chat can say it did not finish.
     let stopped = matches!(result, Ok(r) if r.status == "cancelled");
-    if stopped && !kept_partial {
-        if let Err(e) = message_store::set_reply_outcome(
-            user_id,
-            persona_id,
-            key_hex,
-            run_id,
-            message_store::ReplyStatus::Cancelled,
-            None,
-        )
-        .await
-        {
-            log::warn!(
-                "finalize_chat_reply: could not mark the stopped reply of run {run_id}: {e}"
-            );
-        }
-    }
 
     // items.id=1080 (decisions.id=883): words the chat already holds were
     // shown. A later failure never replaces them with its own text.
@@ -557,10 +541,8 @@ pub(crate) async fn finalize_chat_reply(
     // So it is worked out again from the message this reply answers. Nothing of
     // it is logged or stored beyond the block in the row.
     let left = content.as_deref().unwrap_or(&msg.content);
-    let with_block = match message_store::answered_message(user_id, persona_id, key_hex, &msg.id)
-        .await
-    {
-        Ok(answered) => answered.and_then(|a| crisis_refusal::reply_with_crisis_block(left, &a)),
+    let with_block = match with_answered_block(user_id, persona_id, key_hex, &msg.id, left).await {
+        Ok(text) => text,
         Err(e) => {
             log::warn!("finalize_chat_reply: could not read what run {run_id} answered: {e}");
             None
@@ -585,6 +567,25 @@ pub(crate) async fn finalize_chat_reply(
             // so it reloads what is stored instead of waiting on the bubble.
             emit_content_ready(app_handle, run_id, &msg.id);
             return ReplyOutcome::WriteFailed;
+        }
+    }
+
+    // items.id=1105: after the crisis lines, so an ending cut short between the two
+    // writes leaves the lines, or a row that the next sign-in still takes up.
+    if stopped && !kept_partial {
+        if let Err(e) = message_store::set_reply_outcome(
+            user_id,
+            persona_id,
+            key_hex,
+            run_id,
+            message_store::ReplyStatus::Cancelled,
+            None,
+        )
+        .await
+        {
+            log::warn!(
+                "finalize_chat_reply: could not mark the stopped reply of run {run_id}: {e}"
+            );
         }
     }
 
@@ -671,6 +672,113 @@ pub(crate) async fn finalize_chat_reply(
     emit_content_ready(app_handle, run_id, &msg.id);
 
     outcome
+}
+
+/// items.id=1105 (decisions.id=607, addendum 2): the replies the whole app was
+/// closed in. Nothing finalised them, so their rows are still empty. At the next
+/// sign-in, after the demote, each goes through finalize_chat_reply as a run that
+/// ended without an answer: the one rule shows a saved answer, or writes the
+/// ordinary failure text, and adds the crisis lines when the message it answers
+/// fires the detector. Returns how many it took up; a write that fails reports
+/// itself.
+///
+/// Chosen by the row, not by the run's status alone: a run's last status is
+/// written before its reply is, so the app can close between the two
+/// (lifecycle::cut_off_ending). A reply of this process is never taken: while one
+/// is alive the rest waits for the next sign-in. Its lease ends after its ending,
+/// and the row is read again after that check.
+///
+/// Which rows are taken up, the count and the lines logged here never depend on
+/// the detector. Best effort: a reply that cannot be read or written stays for the
+/// next sign-in. `stop` is asked before each one (the caller's session may end).
+pub(crate) async fn finish_cut_off_replies(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    stop: impl Fn() -> bool,
+) -> Result<u64, String> {
+    use crate::conductor::lifecycle::{cut_off_ending, cut_off_runs};
+    let wait = || stop() || crate::auth::writer_gate::counts(user_id).visible() > 0;
+    let empty = message_store::runs_with_an_empty_reply(user_id, persona_id, key_hex)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut finished = 0;
+    for run_id in empty {
+        if wait() {
+            return Ok(finished);
+        }
+        match message_store::find_assistant_message_by_focus_run_id(
+            user_id, persona_id, key_hex, &run_id,
+        )
+        .await
+        {
+            Ok(Some(row)) if row.content.is_empty() => {}
+            Ok(_) => continue,
+            Err(e) => {
+                log::warn!("finish_cut_off_replies: the reply of run {run_id} is unreadable: {e}");
+                continue;
+            }
+        }
+        let ending = match cut_off_ending(user_id, persona_id, key_hex, &run_id).await {
+            Ok(Some(ending)) => ending,
+            Ok(None) => continue,
+            Err(e) => {
+                log::warn!("finish_cut_off_replies: run {run_id} is unreadable: {e}");
+                continue;
+            }
+        };
+        finished += 1;
+        finalize_chat_reply(user_id, persona_id, key_hex, &run_id, &ending, None).await;
+    }
+
+    // A reply that shows words, or that was stopped before any, may have missed
+    // the crisis lines: the app can close between that write and the ending. It is
+    // not finished again, only given the lines. Silent, also when it fails: a log
+    // line here would tell what the detector found. The next sign-in tries again.
+    for run_id in cut_off_runs(user_id, persona_id, key_hex)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        if wait() {
+            break;
+        }
+        let Ok(Some(row)) = message_store::find_assistant_message_by_focus_run_id(
+            user_id, persona_id, key_hex, &run_id,
+        )
+        .await
+        else {
+            continue;
+        };
+        let shown =
+            !row.content.is_empty() || row.reply_status == message_store::ReplyStatus::Cancelled;
+        if row.is_error || !shown {
+            continue;
+        }
+        let left = &row.content;
+        if let Ok(Some(text)) =
+            with_answered_block(user_id, persona_id, key_hex, &row.id, left).await
+        {
+            let _ = message_store::update_message_content(
+                user_id, persona_id, key_hex, &row.id, &text, false,
+            )
+            .await;
+        }
+    }
+    Ok(finished)
+}
+
+/// `left` with the crisis lines, when the message that the reply `message_id`
+/// answers fires the detector and `left` does not hold them yet.
+async fn with_answered_block(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    message_id: &str,
+    left: &str,
+) -> Result<Option<String>, message_store::MessageStoreError> {
+    let answered =
+        message_store::answered_message(user_id, persona_id, key_hex, message_id).await?;
+    Ok(answered.and_then(|a| crisis_refusal::reply_with_crisis_block(left, &a)))
 }
 
 /// The last event of every finalisation that found its reply row (items.id=651

@@ -296,6 +296,9 @@ deleted before that, and removals that failed or were cut off.
   never gets there, so the login recovery task files it right after the demote:
   lifecycle::cut_off_chat_keys (chats of `paused` runs; the demote is the only writer of `paused`),
   then chat_store::file_unlisted_chats. A reply that failed while the app ran stays unlisted.
+- Then commands::messages::finish_cut_off_replies gives the reply rows that are still empty their
+  ending, through finalize_chat_reply (items.id=1105; ipc.md, "Crisis lines on a reply that ends
+  without an answer"). It waits for the next login while a reply or run of the user is alive.
 - The same pass files the old unnamed chat "tier3-access-{persona_id}" once it holds a reply. The pane
   no longer uses that key (navShell/unsentChat.ts chatForPersona); opened from History it goes on, and
   ensure_chat_and_bump_activity moves its row up. It makes no row for such a key.

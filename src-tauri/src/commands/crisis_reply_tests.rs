@@ -2,9 +2,11 @@
 // answer, through finalize_chat_reply on real stores.
 
 use crate::commands::execution::{PanicCleanup, PanickedRun};
-use crate::commands::messages::{finalize_chat_reply, ReplyOutcome, GENERIC_FAILURE_MESSAGE};
+use crate::commands::messages::{
+    finalize_chat_reply, finish_cut_off_replies, ReplyOutcome, GENERIC_FAILURE_MESSAGE,
+};
 use crate::conductor::crisis;
-use crate::conductor::lifecycle::{LifecycleError, RunResult};
+use crate::conductor::lifecycle::{demote_interrupted_runs, LifecycleError, RunResult};
 use crate::persistence::message_store::{self, MessageRecord, ReplyStatus};
 use crate::persistence::{output_store, path_segment};
 
@@ -75,6 +77,11 @@ async fn save_output(run: &str, content: &str) {
     output_store::test_seed_focus_run(USER, PERSONA, KEY, run, "quiet-rabbit-chat")
         .await
         .expect("run");
+    add_output(run, content).await;
+}
+
+/// The saved output of a run that exists.
+async fn add_output(run: &str, content: &str) {
     output_store::save_output_with_metadata(
         USER,
         PERSONA,
@@ -395,5 +402,266 @@ fn a_failed_and_a_stopped_run_send_the_block_with_their_status() {
         let body = &source[source.find(function).expect(function)..];
         let body = &body[..body.find("\n    }\n").expect("end")];
         assert!(body.contains(call), "{function}");
+    }
+}
+
+// -- the whole app closes during a reply ------------------------------------------
+
+/// A reply row and its run, which an earlier process left at `status`.
+async fn left_at(run: &str, status: &str, message: &str) {
+    let chat = turn(run, message).await;
+    output_store::test_seed_focus_run(USER, PERSONA, KEY, run, "quiet-rabbit-chat")
+        .await
+        .expect("run");
+    change_run(run, "context_key", &chat).await;
+    let yesterday = chrono::Utc::now() - chrono::Duration::days(1);
+    change_run(run, "started_at", &yesterday.to_rfc3339()).await;
+    change_run(run, "status", status).await;
+}
+
+async fn change_run(run: &str, column: &str, value: &str) {
+    let mut conn = output_store::open_outputs_db(USER, PERSONA, KEY)
+        .await
+        .expect("outputs");
+    sqlx::query(&format!("UPDATE focus_runs SET {column} = ? WHERE id = ?"))
+        .bind(value)
+        .bind(run)
+        .execute(&mut conn)
+        .await
+        .expect("change");
+}
+
+/// What the sign-in does with the runs: the demote, then the replies.
+async fn sign_in() -> u64 {
+    demote_interrupted_runs(USER, PERSONA, KEY)
+        .await
+        .expect("demote");
+    finish_cut_off_replies(USER, PERSONA, KEY, || false)
+        .await
+        .expect("finish")
+}
+
+/// Two sign-ins: the first finishes `finished` replies, the second none, and the
+/// row is the same after both.
+async fn two_sign_ins(
+    run: &str,
+    finished: u64,
+    fires: bool,
+    today: &str,
+    is_error: bool,
+    status: ReplyStatus,
+) {
+    for expected in [finished, 0] {
+        assert_eq!(sign_in().await, expected, "{run}");
+        check_row(run, fires, today, is_error, status).await;
+    }
+}
+
+/// Ending 5: the app closes. The empty row gets the ordinary failure text at the
+/// next sign-in, and the block for a firing message. `paused` is a run that an
+/// earlier sign-in, or an earlier version, did not finish; `failed` one that the
+/// app closed in between its last status and its reply.
+#[tokio::test]
+async fn a_reply_the_app_closed_in_is_finished_at_the_next_sign_in() {
+    let _env = env().await;
+    for status in ["running", "initializing", "paused", "failed"] {
+        for (tag, fires, message) in TURNS {
+            let run = format!("closed-{status}-{tag}");
+            left_at(&run, status, message).await;
+            let text = GENERIC_FAILURE_MESSAGE;
+            two_sign_ins(&run, 1, fires, text, true, ReplyStatus::Complete).await;
+        }
+    }
+}
+
+/// A parked run waits for an answer: its row is not touched, whatever the message.
+#[tokio::test]
+async fn a_parked_runs_reply_is_left_alone() {
+    let _env = env().await;
+    for status in ["awaiting_user", "awaiting_schedule"] {
+        for (tag, _, message) in TURNS {
+            let run = format!("parked-{status}-{tag}");
+            left_at(&run, status, message).await;
+            two_sign_ins(&run, 0, false, "", false, ReplyStatus::Complete).await;
+        }
+    }
+}
+
+/// The app closed after the answer was saved and before the reply was: the answer
+/// is shown, not a failure.
+#[tokio::test]
+async fn an_answer_that_was_saved_is_shown() {
+    let _env = env().await;
+    for status in [
+        "running",
+        "awaiting_feedback",
+        "awaiting_extract_confirm",
+        "complete",
+    ] {
+        for (tag, fires, message) in TURNS {
+            let run = format!("saved-{status}-{tag}");
+            left_at(&run, status, message).await;
+            add_output(&run, "An answer.").await;
+            two_sign_ins(&run, 1, fires, "An answer.", false, ReplyStatus::Complete).await;
+        }
+    }
+}
+
+/// A finished run with no answer, or with an empty one, has nothing to show.
+#[tokio::test]
+async fn a_finished_run_with_nothing_to_show_is_left_alone() {
+    let _env = env().await;
+    left_at("nothing", "complete", FIRES).await;
+    two_sign_ins("nothing", 0, false, "", false, ReplyStatus::Complete).await;
+    left_at("blank", "paused", FIRES).await;
+    add_output("blank", "").await;
+    two_sign_ins("blank", 0, false, "", false, ReplyStatus::Complete).await;
+}
+
+/// A run the person cancelled, or whose chat they archived, is marked stopped; one
+/// that expired says that it failed.
+#[tokio::test]
+async fn a_cancelled_runs_reply_says_how_it_ended() {
+    let _env = env().await;
+    for (tag, fires, message) in TURNS {
+        let person = format!("person-{tag}");
+        left_at(&person, "cancelled", message).await;
+        two_sign_ins(&person, 1, fires, "", false, ReplyStatus::Cancelled).await;
+        let archived = format!("archived-{tag}");
+        left_at(&archived, "cancelled", message).await;
+        change_run(&archived, "notes", r#"{"cancel_reason":"chat archived"}"#).await;
+        two_sign_ins(&archived, 1, fires, "", false, ReplyStatus::Cancelled).await;
+        let sweep = format!("sweep-{tag}");
+        left_at(&sweep, "cancelled", message).await;
+        change_run(
+            &sweep,
+            "notes",
+            r#"{"cancel_reason":"expired while waiting"}"#,
+        )
+        .await;
+        let text = GENERIC_FAILURE_MESSAGE;
+        two_sign_ins(&sweep, 1, fires, text, true, ReplyStatus::Complete).await;
+    }
+}
+
+/// Words already shown stay, and a stopped reply stays stopped: neither is
+/// finished again. A missing block is added, also by a later sign-in than the one
+/// that found the run.
+#[tokio::test]
+async fn words_shown_before_the_app_closed_stay() {
+    let _env = env().await;
+    for status in ["running", "paused"] {
+        for (tag, fires, message) in TURNS {
+            let words = format!("words-{status}-{tag}");
+            left_at(&words, status, message).await;
+            shown(&words, ReplyStatus::Complete, WORDS).await;
+            two_sign_ins(&words, 0, fires, WORDS, false, ReplyStatus::Complete).await;
+            let stopped = format!("stopped-{status}-{tag}");
+            left_at(&stopped, status, message).await;
+            shown(&stopped, ReplyStatus::Cancelled, "").await;
+            two_sign_ins(&stopped, 0, fires, "", false, ReplyStatus::Cancelled).await;
+        }
+    }
+}
+
+/// A reply of this process finishes itself. While one is alive, and when the
+/// caller's session has ended, nothing is touched; the next sign-in does it.
+#[tokio::test]
+async fn nothing_is_finished_beside_a_live_reply_or_after_the_session() {
+    let _env = env().await;
+    left_at("late", "failed", FIRES).await;
+    left_at("late-words", "paused", FIRES).await;
+    shown("late-words", ReplyStatus::Complete, WORDS).await;
+    let untouched = || async {
+        check_row("late", false, "", false, ReplyStatus::Complete).await;
+        check_row("late-words", false, WORDS, false, ReplyStatus::Complete).await;
+    };
+    let live = crate::auth::writer_gate::acquire(USER, crate::auth::writer_gate::Kind::Reply)
+        .expect("a live reply");
+    assert_eq!(sign_in().await, 0);
+    untouched().await;
+    drop(live);
+    let ended = finish_cut_off_replies(USER, PERSONA, KEY, || true).await;
+    assert_eq!(ended, Ok(0));
+    untouched().await;
+    assert_eq!(sign_in().await, 1);
+    let text = GENERIC_FAILURE_MESSAGE;
+    check_row("late", true, text, true, ReplyStatus::Complete).await;
+    check_row("late-words", true, WORDS, false, ReplyStatus::Complete).await;
+}
+
+/// A reply that cannot be written stays empty and unmarked, so a later sign-in
+/// takes it up again. The count is the same for every message.
+#[tokio::test]
+async fn a_reply_that_could_not_be_written_is_tried_again() {
+    let _env = env().await;
+    for status in ["paused", "cancelled"] {
+        let run = format!("full-{status}");
+        left_at(&run, status, FIRES).await;
+        let mut conn = message_store::open_messages_db(USER, PERSONA, KEY)
+            .await
+            .expect("messages");
+        sqlx::query(
+            "CREATE TRIGGER full BEFORE UPDATE OF content ON messages
+             BEGIN SELECT RAISE(FAIL, 'no room'); END",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("trigger");
+        assert_eq!(sign_in().await, 1);
+        check_row(&run, false, "", false, ReplyStatus::Complete).await;
+        sqlx::query("DROP TRIGGER full")
+            .execute(&mut conn)
+            .await
+            .expect("drop");
+        drop(conn);
+        let (text, is_error, ended) = match status {
+            "paused" => (GENERIC_FAILURE_MESSAGE, true, ReplyStatus::Complete),
+            _ => ("", false, ReplyStatus::Cancelled),
+        };
+        two_sign_ins(&run, 1, true, text, is_error, ended).await;
+    }
+}
+
+/// The runs cannot be read: the sign-in goes on, and a later one finishes them.
+#[tokio::test]
+async fn a_reply_whose_run_could_not_be_read_is_tried_again() {
+    let _env = env().await;
+    left_at("again", "paused", FIRES).await;
+    let mut conn = output_store::open_outputs_db(USER, PERSONA, KEY)
+        .await
+        .expect("outputs");
+    sqlx::query("ALTER TABLE focus_runs RENAME COLUMN status TO away")
+        .execute(&mut conn)
+        .await
+        .expect("hide the status");
+    let failed = finish_cut_off_replies(USER, PERSONA, KEY, || false).await;
+    assert!(failed.is_err());
+    check_row("again", false, "", false, ReplyStatus::Complete).await;
+    sqlx::query("ALTER TABLE focus_runs RENAME COLUMN away TO status")
+        .execute(&mut conn)
+        .await
+        .expect("bring it back");
+    drop(conn);
+    assert_eq!(sign_in().await, 1);
+    let text = GENERIC_FAILURE_MESSAGE;
+    check_row("again", true, text, true, ReplyStatus::Complete).await;
+}
+
+/// Nothing this step logs or counts may tell what the detector found, so the
+/// write that only a firing message causes is silent.
+#[test]
+fn the_step_says_nothing_about_a_detection() {
+    let source = include_str!("messages.rs");
+    let step = source
+        .split("pub(crate) async fn finish_cut_off_replies(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("the function");
+    let (_, lines_only) = step
+        .split_once("for run_id in cut_off_runs(")
+        .expect("the second loop");
+    for word in ["log::", "report(", "finished +="] {
+        assert!(!lines_only.contains(word), "{word}");
     }
 }
