@@ -1,0 +1,35 @@
+{
+  "_comment": "items.id=905 series C (task 202): one fixed, invented sample brief per shipped document type, for the local preview of a type's settings. No user data. Sender and context values are keyed by field; the preview renders only the fields the previewed type receives.",
+  "samples": {
+    "rma_letter": {
+      "brief": "What: ask to return a kettle that stopped heating after two weeks.\nTo: the customer service team of Brightline Home.\nPoints: order 4471-B; bought on 3 March; the light comes on but the water stays cold; a refund or a replacement.",
+      "sender": { "name": "Alex Morgan", "address": "12 Elm Row, Fairview", "email": "alex@example.invalid", "phone": "555 0100", "date": "10 March" },
+      "context": {}
+    },
+    "complaint_email": {
+      "brief": "What: complain that a delivery arrived a week late and damaged.\nTo: Parcel Line support.\nPoints: tracking PL-2208; the box was crushed; the lamp inside is cracked; ask for a refund of the delivery charge.",
+      "sender": { "name": "Alex Morgan", "address": "12 Elm Row, Fairview", "email": "alex@example.invalid", "phone": "555 0100", "date": "10 March" },
+      "context": {}
+    },
+    "personal_note": {
+      "brief": "What: thank a neighbour for watering the plants during a holiday.\nTo: Sam, next door.\nPoints: away for ten days; every plant is alive; a jar of jam as thanks.",
+      "sender": { "name": "Alex Morgan", "address": "12 Elm Row, Fairview", "email": "alex@example.invalid", "phone": "555 0100", "date": "10 March" },
+      "context": {}
+    },
+    "cover_letter": {
+      "brief": "What: apply for the post of library assistant.\nTo: the hiring team of Fairview Public Library.\nPoints: three years on a bookshop counter; runs a reading group; available from April.",
+      "sender": { "name": "Alex Morgan", "address": "12 Elm Row, Fairview", "email": "alex@example.invalid", "phone": "555 0100", "date": "10 March" },
+      "context": { "job_title": "Bookshop assistant", "employer": "Corner Books" }
+    },
+    "essay_section": {
+      "brief": "What: the opening section of an essay on why towns plant trees along streets.\nTo: a general reader.\nPoints: shade in summer; less rain run-off; streets people want to walk.",
+      "sender": {},
+      "context": {}
+    },
+    "creative_story": {
+      "brief": "What: a very short story about a lighthouse keeper who finds a letter in a bottle.\nTo: a general reader.\nPoints: a calm night; the letter is addressed to the keeper; a gentle ending.",
+      "sender": {},
+      "context": {}
+    }
+  }
+}

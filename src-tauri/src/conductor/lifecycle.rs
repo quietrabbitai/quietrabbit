@@ -386,6 +386,34 @@ fn external_access_from_routing_tier_yaml(raw: &RoutingTierYaml) -> Result<Exter
     raw.to_access()
 }
 
+/// items.id=1064 P3, Jason's D2 (b) of 2027-01-01: whether the local call of step
+/// `index` should keep its model loaded for the run's next model step. True only
+/// when that next step asks for the same model: the same local model set by the
+/// pass (items.id=1105), or, when neither step has one, the same requirement (need,
+/// range and class), which the resolver answers with the same model. A run's last
+/// model step, or one followed by a step of another model, keeps nothing loaded.
+pub(crate) fn next_model_step_is_the_same(steps: &[ActionDefinition], index: usize) -> bool {
+    let Some(this) = steps.get(index).and_then(|s| s.requirement.as_ref()) else {
+        return false;
+    };
+    let Some(next) = steps
+        .iter()
+        .skip(index + 1)
+        .find_map(|s| s.requirement.as_ref())
+    else {
+        return false;
+    };
+    match (&this.local_model, &next.local_model) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => {
+            this.need == next.need
+                && this.range == next.range
+                && this.class_preference == next.class_preference
+        }
+        _ => false,
+    }
+}
+
 /// Whether a plain local chat reply may be shown as it is written
 /// (items.id=1080): one plain generate step that stays on the device, whose text
 /// nothing rewrites, holds back or adds to before it is the reply. Decided by
@@ -1357,39 +1385,6 @@ fn parse_optional_trigger(
         anchor_field,
         offset,
     }))
-}
-
-/// The (action_id, content) pairs the Phase 5 extraction pass reads
-/// (extract_candidates). A block step's content is the block's own advisory
-/// verdict, not conversation, so it is left out (items.id=129).
-///
-/// items.id=886 (decisions.id=939 section 3): a TAINTED step is left out too,
-/// one whose prompt named a bound name (session or case content) or, through
-/// the closure in conductor::taint, a variable derived from one. Case symptoms,
-/// device configuration and the like must not come back out of the generic
-/// extraction as "facts about the user".
-pub(crate) fn extraction_step_outputs(
-    task_track: &TaskTrack,
-    focus_def: &FocusDefinition,
-) -> Vec<(String, String)> {
-    let tainted = crate::conductor::taint::taint_closure(
-        &focus_def.steps,
-        &row_output_vars(&focus_def.steps),
-        crate::conductor::declared_inputs::bound_names(),
-    )
-    .actions;
-    task_track
-        .steps()
-        .iter()
-        .filter(|s| {
-            !focus_def
-                .steps
-                .iter()
-                .any(|d| d.action_id == s.action_id && d.block_stable_id.is_some())
-        })
-        .filter(|s| !tainted.contains(&s.action_id))
-        .map(|s| (s.action_id.clone(), s.content.clone()))
-        .collect()
 }
 
 /// Parse the text of a `.focus` file into a FocusDefinition. The one place
@@ -2405,7 +2400,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     /// pre-latch answers (reads are not latch-gated) and otherwise uses the defaults.
     async fn apply_launch_settings(&mut self) -> Result<(), LifecycleError> {
         use crate::conductor::run_settings::{
-            reexpand, resolve, saved_settings_patch, LaunchResolution, SavedSettingsContext,
+            persona_layers, reexpand, resolve_with_custom, LaunchResolution, SavedSettingsContext,
         };
         use crate::conductor::writing_profile::PassModel;
         let fail = |m: String| LifecycleError::LaunchAnswers(m);
@@ -2462,25 +2457,30 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             .map_err(|e| fail(e.to_string()))?,
             None => Default::default(),
         };
-        // Layer 2, the read seam (nothing stores saved adjustments until items.id=905).
-        let selected_type =
-            crate::conductor::run_settings::selected_document_type(config.as_ref(), &stored);
-        let saved = match &selected_type {
-            Some(t) => saved_settings_patch(
-                &SavedSettingsContext {
-                    user_id: &self.user_id,
-                    persona_id: &self.persona_id,
-                    key_hex: self.key_hex.as_deref().unwrap_or(""),
-                },
-                t,
-            )
-            .await
-            .map_err(LifecycleError::LaunchAnswers)?,
-            None => None,
-        };
+        // items.id=905: the Persona's custom type the chat chose, else layer 2 (the
+        // saved adjustment of the selected shipped type).
+        let (saved, custom) = persona_layers(
+            &SavedSettingsContext {
+                user_id: &self.user_id,
+                persona_id: &self.persona_id,
+                key_hex: self.key_hex.as_deref().unwrap_or(""),
+            },
+            config.as_ref(),
+            &stored,
+        )
+        .await
+        .map_err(LifecycleError::LaunchAnswers)?;
+        // items.id=1105: the shipped types in the wording of this pass's profile
+        // (join of handoff 29: 905's custom types resolve against the same set).
         let types = crate::conductor::writing_profile::registry_for(profile).map_err(fail)?;
-        let resolved = resolve(config.as_ref(), &stored, saved.as_ref(), types)
-            .map_err(|e| fail(e.to_string()))?;
+        let resolved = resolve_with_custom(
+            config.as_ref(),
+            &stored,
+            saved.as_ref(),
+            types,
+            custom.as_ref(),
+        )
+        .map_err(|e| fail(e.to_string()))?;
         let def = self.focus_def.as_mut().expect("load() just set focus_def");
         reexpand(def, &resolved, profile).map_err(|e| fail(e.to_string()))?;
         self.launch = resolved.resolution;
@@ -4629,6 +4629,10 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             }),
             stop: self.lease.as_ref().map(|l| l.stop_token().clone()),
             paid_stop: self.lease.as_ref().map(|l| l.paid_stop_token().clone()),
+            keep_model_loaded: self
+                .focus_def
+                .as_ref()
+                .is_some_and(|d| next_model_step_is_the_same(&d.steps, step_index)),
             bound: self.chat_binding.clone(),
             store_tokens: self.store_tokens.clone(),
             plan: self.plan.clone(),
@@ -5581,7 +5585,7 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
     }
 
     /// Phase 4 EXECUTE onward: run remaining steps from `self.current_step`,
-    /// then Phase 5 OUTPUT, the extraction pass, and cleanup.
+    /// then Phase 5 OUTPUT and cleanup.
     ///
     /// Split out of execute_full_inner() (items.id=245) so resume_execution()
     /// (below) can share this tail without re-running initialize() --
@@ -5597,163 +5601,12 @@ impl<L: DisclosureLoggerForRun> FocusRun<L> {
             return Ok(early_result);
         }
 
-        // Capture step outputs while task_track is still live.
-        // cleanup() later releases task_track, so extraction input
-        // must be captured before output() completes.
-        let step_outputs: Vec<(String, String)> = match (&self.task_track, &self.focus_def) {
-            (Some(tt), Some(fd)) => extraction_step_outputs(tt, fd),
-            _ => Vec::new(),
-        };
-
-        // Phase 5 OUTPUT -- runs unconditionally before the extract pass.
-        // output() saves content, writes run_history, and sets status='awaiting_feedback'.
-        // If candidates found below, cleanup("awaiting_extract_confirm") overwrites that.
-        // If no candidates, cleanup("complete") overwrites to 'complete'.
-        // Either way, output content is correctly saved before parking or completion.
         let output_result = self.output().await?;
 
-        // items.id=888 (F8): the extraction pass is OFF until items.id=38 builds the
-        // screen that confirms its candidates (EXTRACT_CONFIRM_SCREEN_BUILT). Nothing of
-        // the pass runs: no personal.db read, no model call, no candidate, no park.
-        if !crate::conductor::extract::EXTRACT_CONFIRM_SCREEN_BUILT {
-            self.cleanup("complete").await;
-            return Ok(output_result);
-        }
-
-        // items.id=914 (decisions.id=940 ruling 4, decisions.id=944 point 2): a focus_level
-        // Focus skips the generic extraction pass; its close-ticket pass is its only
-        // batch-confirm trigger. Posture only (never the consent row), a missing definition
-        // counts as focus_level, and nothing of the pass has run: no personal.db read, no
-        // model call, no candidate, no park. This holds when the constant above flips.
-        if !crate::conductor::extract::extraction_pass_applies(
-            crate::conductor::extract::EXTRACT_CONFIRM_SCREEN_BUILT,
-            self.focus_def.as_ref().map(|d| d.collection_posture),
-        ) {
-            self.cleanup("complete").await;
-            return Ok(output_result);
-        }
-
-        // Build excluded fields: focus field_requirements + existing personal.db field names.
-        // Field names only -- values never leave the PersonalTrack boundary.
-        // Deduplicated via HashSet to avoid redundant model prompt context.
-        let excluded_fields: Vec<String> = {
-            use crate::persistence::personal_store::list_personal_fields;
-            use std::collections::HashSet;
-
-            let key_hex = self.key_hex.as_deref().ok_or(LifecycleError::NoKey)?;
-
-            let focus_fields: Vec<String> = self
-                .focus_def
-                .as_ref()
-                .map(|fd| {
-                    fd.steps
-                        .iter()
-                        .flat_map(|s| s.field_requirements.keys().cloned())
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let existing: Vec<String> =
-                list_personal_fields(&self.user_id, &self.persona_id, key_hex, None, None)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|f| f.field_name)
-                    .collect();
-
-            focus_fields
-                .into_iter()
-                .chain(existing)
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect()
-        };
-
-        let ollama = crate::providers::ollama_client::OllamaClient::new();
-        let candidates = crate::conductor::extract::extract_candidates(
-            &step_outputs,
-            &excluded_fields,
-            &ollama,
-            crate::conductor::extract::SOURCE_CONDUCTOR_BATCH,
-        )
-        .await;
-
-        if !candidates.is_empty() {
-            // Invariant: focus_run_id must be set by AUTHORIZE before we reach here.
-            let focus_run_id = self.focus_run_id.clone().ok_or_else(|| {
-                LifecycleError::ValidationFailed(
-                    "focus_run_id missing during extraction pass".to_owned(),
-                )
-            })?;
-            let key_hex = self.key_hex.clone().ok_or(LifecycleError::NoKey)?;
-
-            // Persist candidates to outputs.db.
-            // INVARIANT: persist_candidates() returns ids in the same order as
-            // the input candidates slice. zip() below relies on this ordering.
-            // If persist_candidates() is ever refactored to batch or reorder,
-            // update it to return Vec<(i64, ExtractCandidate)> instead.
-            let persisted_ids = crate::conductor::extract::persist_candidates(
-                &self.user_id,
-                &self.persona_id,
-                &key_hex,
-                &focus_run_id,
-                &candidates,
-            )
-            .await
-            .map_err(LifecycleError::Database)?;
-
-            // Build IPC payload and emit push event.
-            use crate::conductor::privacy::types::ExtractedCandidate as IpcCandidate;
-            let ipc_candidates: Vec<IpcCandidate> = candidates
-                .iter()
-                .zip(persisted_ids.iter())
-                .map(|(c, &id)| IpcCandidate {
-                    candidate_id: id,
-                    field_name: c.field_name.clone(),
-                    extracted_value: c.extracted_value.clone(),
-                    sensitivity: c.sensitivity.clone(),
-                    reason: c.reason.clone(),
-                    confidence: c.confidence,
-                    warn_flag: c.warn_flag,
-                    source: Some(c.source.clone()),
-                })
-                .collect();
-
-            if let Some(handle) = &self.app_handle {
-                use tauri::Emitter;
-                let payload = serde_json::json!({
-                    "run_id": focus_run_id,
-                    "focus_id": self.focus_id,
-                    "candidates": serde_json::to_value(&ipc_candidates)
-                        .unwrap_or(serde_json::json!([])),
-                });
-                if let Err(e) = handle.emit("extract_confirm_request", &payload) {
-                    log::warn!("lifecycle: emit extract_confirm_request failed: {e}");
-                }
-            }
-
-            // Park the run -- frontend must call submit_extract_confirm to resume.
-            // cleanup("awaiting_extract_confirm") overwrites 'awaiting_feedback' to
-            // 'awaiting_extract_confirm', releases tracks, and preserves snapshots
-            // (not in the purge set). Output content and run_history already saved.
-            // submit_extract_confirm will set status='complete' when decisions are written.
-            self.cleanup("awaiting_extract_confirm").await;
-
-            return Ok(RunResult {
-                focus_run_id,
-                status: "awaiting_extract_confirm".to_owned(),
-                output_id: output_result.output_id,
-                output_content: output_result.output_content,
-                failure: None,
-                // Forward, don't recompute -- output() (above) already ran
-                // and already decided this; output_content already has the
-                // block appended, this just carries the structured signal
-                // through too.
-                crisis_resource_block: output_result.crisis_resource_block,
-            });
-        }
-
-        // No candidates -- output already saved. cleanup("complete") overwrites
+        // items.id=263 (decisions.id=1014 addendum 2026-12-26 (g)): the run-end
+        // extraction pass is removed, not corrected. A run never reads its own
+        // replies for facts; the fact engine (conductor::facts) reads the user's own
+        // words only. Output is saved above; cleanup("complete") overwrites
         // 'awaiting_feedback' to 'complete' and purges snapshots.
         self.cleanup("complete").await;
         Ok(output_result)
@@ -13418,54 +13271,6 @@ mod tests {
         .await;
     }
 
-    #[test]
-    fn block_steps_are_absent_from_the_extraction_input() {
-        let mut def = single_tier3_step_focus_def();
-        let mut plain_a = def.steps[0].clone();
-        plain_a.action_id = "draft_writing".to_owned();
-        let mut plain_b = def.steps[0].clone();
-        plain_b.action_id = "voice_transform".to_owned();
-        def.steps = vec![plain_a, hand_built_cb06_step(), plain_b];
-
-        let mut tt = TaskTrack::new();
-        tt.add_step(draft_step("the draft"));
-        tt.add_step(TaskStep {
-            action_id: "quality_check".to_owned(),
-            output_var: Some("quality_verdict".to_owned()),
-            content: "Quality check (advisory): passed.".to_owned(),
-            sensitivity_severity: 1,
-            routing_tier_used: 1,
-            personal_flagged: false,
-            audit_unavailable: false,
-            truncated: false,
-            producer: None,
-        });
-        tt.add_step(TaskStep {
-            action_id: "voice_transform".to_owned(),
-            output_var: Some("final_output".to_owned()),
-            content: "the refined draft".to_owned(),
-            sensitivity_severity: 1,
-            routing_tier_used: 1,
-            personal_flagged: false,
-            audit_unavailable: false,
-            truncated: false,
-            producer: None,
-        });
-
-        let out = extraction_step_outputs(&tt, &def);
-        assert_eq!(
-            out,
-            vec![
-                ("draft_writing".to_owned(), "the draft".to_owned()),
-                ("voice_transform".to_owned(), "the refined draft".to_owned()),
-            ]
-        );
-        // With no block step in the Focus, nothing is filtered.
-        let mut plain_def = single_tier3_step_focus_def();
-        plain_def.steps[0].action_id = "quality_check".to_owned();
-        assert_eq!(extraction_step_outputs(&tt, &plain_def).len(), 3);
-    }
-
     #[tokio::test]
     async fn block_step_with_no_handler_is_a_validation_error_not_a_panic() {
         with_temp_data_root(async {
@@ -14711,98 +14516,6 @@ mod tests {
             truncated: false,
             producer: None,
         }
-    }
-
-    /// Direct taint: a step whose template names a bound name is dropped from
-    /// the extraction input, and so is nothing else.
-    #[test]
-    fn extraction_drops_a_step_that_names_a_bound_name() {
-        let mut def = single_tier3_step_focus_def();
-        def.steps = vec![
-            local_step("clean", "{user_input}", Some("c")),
-            local_step("direct", "{case_context}", Some("d")),
-        ];
-        let mut tt = TaskTrack::new();
-        tt.add_step(recorded("clean", Some("c"), "clean content"));
-        tt.add_step(recorded("direct", Some("d"), "CASE CONTENT"));
-        assert_eq!(
-            extraction_step_outputs(&tt, &def),
-            vec![("clean".to_owned(), "clean content".to_owned())]
-        );
-    }
-
-    /// Transitive taint: a step naming a tainted variable is dropped, through
-    /// any number of hops, whatever the row order, and so is a step that names
-    /// {previous_output} after a tainted row.
-    #[test]
-    fn extraction_drops_steps_that_name_a_tainted_variable_transitively() {
-        let mut def = single_tier3_step_focus_def();
-        def.steps = vec![
-            local_step("hop3", "polish {v2}", Some("v3")),
-            local_step("root", "{locked_intent}", Some("v1")),
-            local_step("hop2", "summarise {v1}", Some("v2")),
-            local_step("carry", "{previous_output}", Some("v4")),
-            local_step("clean", "{user_input}", Some("c")),
-        ];
-        let mut tt = TaskTrack::new();
-        for (id, out) in [
-            ("root", "v1"),
-            ("hop2", "v2"),
-            ("hop3", "v3"),
-            ("carry", "v4"),
-            ("clean", "c"),
-        ] {
-            tt.add_step(recorded(id, Some(out), &format!("{id} content")));
-        }
-        assert_eq!(
-            extraction_step_outputs(&tt, &def),
-            vec![("clean".to_owned(), "clean content".to_owned())]
-        );
-    }
-
-    /// items.id=387: in a Focus with a handoff_ingest row, a step that names
-    /// {user_input} (the window that carries the pasted reply) is left out of
-    /// extraction, and so is a step that names its output. The same steps in a
-    /// Focus without the return row are read as before.
-    #[test]
-    fn extraction_drops_user_input_steps_only_in_a_focus_with_a_hand_off_return() {
-        let ingest = writer_step(
-            "ingest",
-            "handoff_ingest",
-            Some("draft_ref"),
-            serde_json::Value::Null,
-            Some(("handoff_pending", "present", None)),
-        );
-        let mut def = single_tier3_step_focus_def();
-        def.steps = vec![
-            ingest,
-            local_step("chat", "answer {user_input}", Some("a")),
-            local_step("polish", "polish {a}", Some("b")),
-            local_step("plain", "no names", Some("c")),
-        ];
-        let mut tt = TaskTrack::new();
-        for (id, out) in [("chat", "a"), ("polish", "b"), ("plain", "c")] {
-            tt.add_step(recorded(id, Some(out), &format!("{id} content")));
-        }
-        assert_eq!(
-            extraction_step_outputs(&tt, &def),
-            vec![("plain".to_owned(), "plain content".to_owned())]
-        );
-        def.steps.remove(0);
-        assert_eq!(extraction_step_outputs(&tt, &def).len(), 3);
-    }
-
-    #[test]
-    fn extraction_is_unchanged_when_no_step_names_a_bound_name() {
-        let mut def = single_tier3_step_focus_def();
-        def.steps = vec![
-            local_step("a", "{user_input} {persona_context}", Some("v1")),
-            local_step("b", "{v1} {previous_output}", Some("v2")),
-        ];
-        let mut tt = TaskTrack::new();
-        tt.add_step(recorded("a", Some("v1"), "one"));
-        tt.add_step(recorded("b", Some("v2"), "two"));
-        assert_eq!(extraction_step_outputs(&tt, &def).len(), 2);
     }
 
     /// A Focus with a guard on a bound name and two exclusive block rows.
@@ -16683,11 +16396,6 @@ steps:
             );
             // A block row emits nothing live: the starter arrives as the reply.
             assert!(run.emitted_for_test.lock().unwrap().is_empty());
-            // And it is never read by extraction.
-            let def = run.focus_def.clone().unwrap();
-            assert!(extraction_step_outputs(track, &def)
-                .iter()
-                .all(|(id, _)| id != "offer"));
         })
         .await;
     }
@@ -16961,7 +16669,6 @@ steps:
                     "offer"
                 )
             );
-            assert!(extraction_step_outputs(run1.task_track.as_ref().unwrap(), &def).is_empty());
 
             // PASS 2, return: the paste is the next turn. `ack` is the reply, `take`
             // ingests the paste and clears the hand-off.
@@ -21665,22 +21372,12 @@ steps:
         .await;
     }
 
-    /// items.id=888 (F8): the extraction pass is OFF until items.id=38 builds the screen
-    /// that confirms its candidates. Nothing in the frontend answers the confirm, so a
-    /// run that found a candidate parked for good with its candidates. items.id=38 flips
-    /// this constant, and this test with it.
+    /// items.id=263 (decisions.id=1014 addendum 2026-12-26 (g)): the run-end
+    /// extraction pass is gone. execute_and_finish saves the output and completes
+    /// the run; none of the pass's parts (a read of saved fields, a model call, a
+    /// candidate write, the confirm event, the park) is left in it.
     #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn the_extraction_pass_is_off_until_the_confirm_screen_exists() {
-        assert!(!crate::conductor::extract::EXTRACT_CONFIRM_SCREEN_BUILT);
-    }
-
-    /// items.id=888 (F8): while the constant is false execute_and_finish skips the WHOLE
-    /// pass: the check comes after output() and before anything the pass does (the
-    /// personal.db read of existing field names, the model call, the candidate write,
-    /// the park), and the skip completes the run.
-    #[test]
-    fn execute_and_finish_checks_the_flag_before_any_part_of_the_pass() {
+    fn execute_and_finish_holds_no_run_end_extraction_pass() {
         let source = include_str!("lifecycle.rs");
         let production = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
         let start = production
@@ -21689,62 +21386,26 @@ steps:
         let body = &production[start..];
         let body = &body[..body.find("\n    }\n").unwrap()];
         let output = body.find("self.output().await?").expect("output()");
-        let flag = body
-            .find("if !crate::conductor::extract::EXTRACT_CONFIRM_SCREEN_BUILT {")
-            .expect("the flag check");
-        assert!(output < flag, "the reply is saved first");
+        let done = body
+            .find("self.cleanup(\"complete\").await;")
+            .expect("completes");
+        assert!(output < done, "the reply is saved first");
         for part in [
             "list_personal_fields",
             "extract_candidates(",
             "persist_candidates(",
             "extract_confirm_request",
-            "self.cleanup(\"awaiting_extract_confirm\")",
+            "awaiting_extract_confirm",
+            "EXTRACT_CONFIRM_SCREEN_BUILT",
+            "OllamaClient",
+            "step_outputs",
         ] {
-            let at = body.find(part).unwrap_or_else(|| panic!("{part}"));
-            assert!(flag < at, "{part} comes after the flag check");
+            assert!(
+                !body.contains(part),
+                "{part} is still in execute_and_finish"
+            );
         }
-        let skip = &body[flag..];
-        let skip = &skip[..skip.find("\n        }\n").unwrap()];
-        assert!(skip.contains("self.cleanup(\"complete\").await;"), "{skip}");
-        assert!(skip.contains("return Ok(output_result);"), "{skip}");
-    }
-
-    /// items.id=914: the posture skip is a SECOND block after the constant's block,
-    /// before every part of the pass, and it is posture-only (no consent read).
-    #[test]
-    fn execute_and_finish_skips_a_focus_level_focus_before_any_part_of_the_pass() {
-        let source = include_str!("lifecycle.rs");
-        let production = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
-        let start = production
-            .find("async fn execute_and_finish(&mut self)")
-            .unwrap();
-        let body = &production[start..];
-        let body = &body[..body.find("\n    }\n").unwrap()];
-        let flag = body
-            .find("if !crate::conductor::extract::EXTRACT_CONFIRM_SCREEN_BUILT {")
-            .expect("the flag check");
-        let posture = body
-            .find("if !crate::conductor::extract::extraction_pass_applies(")
-            .expect("the posture check");
-        assert!(flag < posture, "the constant's block stays first");
-        assert!(body.contains("self.focus_def.as_ref().map(|d| d.collection_posture)"));
-        for part in [
-            "list_personal_fields",
-            "extract_candidates(",
-            "persist_candidates(",
-            "extract_confirm_request",
-            "self.cleanup(\"awaiting_extract_confirm\")",
-        ] {
-            let at = body.find(part).unwrap_or_else(|| panic!("{part}"));
-            assert!(posture < at, "{part} comes after the posture check");
-        }
-        let skip = &body[posture..];
-        let skip = &skip[..skip.find("\n        }\n").unwrap()];
-        assert!(skip.contains("self.cleanup(\"complete\").await;"), "{skip}");
-        assert!(skip.contains("return Ok(output_result);"), "{skip}");
-        // Posture only: the decision never consults the consent state.
-        let decision = &body[posture..posture + skip.len()];
-        assert!(!decision.contains("consent"), "{decision}");
+        assert!(!production.contains("fn extraction_step_outputs("));
     }
 
     #[tokio::test]

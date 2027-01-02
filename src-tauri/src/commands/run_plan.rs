@@ -74,6 +74,7 @@ use crate::conductor::plan_approval::{
     ApprovalError, Home, HomeKind, PLAN_CEILING_MAX_MICROS,
 };
 use crate::conductor::plan_memory::{ChatScope, OfferError, OfferOwner, PlanMemory};
+use crate::conductor::run_duration::{self, RunDuration};
 use crate::conductor::run_plan::{
     bar_str, destination_str, Offer, OfferStanding, OfferStrategy, Pin, PlanStep, ResolverAnswer,
     RunPlan,
@@ -200,6 +201,47 @@ pub struct RunPlanView {
     pub steps: Vec<PlanStepView>,
     pub strategies: Vec<StrategyView>,
     pub alternatives: Vec<ModeAlternativeView>,
+    /// How long the run may take, from the user's measured speeds (items.id=1064 P2).
+    pub duration: RunDurationView,
+}
+
+/// conductor::run_duration's answer for the plan with no pins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct RunDurationView {
+    /// measured, not_measured_yet or no_model_step.
+    pub status: String,
+    /// Whole seconds, the low end rounded down and the high end up. None unless measured.
+    pub low_seconds: Option<u32>,
+    pub high_seconds: Option<u32>,
+    /// Reachable steps with no measured speed (status not_measured_yet).
+    pub not_measured_steps: u32,
+}
+
+fn duration_view(d: RunDuration) -> RunDurationView {
+    let secs = |ms: u64, up: bool| {
+        let s = if up { ms.div_ceil(1000) } else { ms / 1000 };
+        u32::try_from(s).unwrap_or(u32::MAX)
+    };
+    match d {
+        RunDuration::Range { low_ms, high_ms } => RunDurationView {
+            status: "measured".to_owned(),
+            low_seconds: Some(secs(low_ms, false)),
+            high_seconds: Some(secs(high_ms, true)),
+            not_measured_steps: 0,
+        },
+        RunDuration::NotMeasuredYet { steps } => RunDurationView {
+            status: "not_measured_yet".to_owned(),
+            low_seconds: None,
+            high_seconds: None,
+            not_measured_steps: u32::try_from(steps).unwrap_or(u32::MAX),
+        },
+        RunDuration::NoModelStep => RunDurationView {
+            status: "no_model_step".to_owned(),
+            low_seconds: None,
+            high_seconds: None,
+            not_measured_steps: 0,
+        },
+    }
 }
 
 /// One explicit choice of the user, as sent and as stored.
@@ -515,7 +557,12 @@ fn step_view(s: &PlanStep) -> PlanStepView {
     }
 }
 
-fn plan_view(plan: &RunPlan, approved: bool, plan_token: Option<String>) -> RunPlanView {
+fn plan_view(
+    plan: &RunPlan,
+    approved: bool,
+    plan_token: Option<String>,
+    duration: RunDuration,
+) -> RunPlanView {
     RunPlanView {
         focus_id: plan.focus_id.clone(),
         digest: plan.digest.clone(),
@@ -545,6 +592,7 @@ fn plan_view(plan: &RunPlan, approved: bool, plan_token: Option<String>) -> RunP
                 reason: a.reason.to_owned(),
             })
             .collect(),
+        duration: duration_view(duration),
     }
 }
 
@@ -653,7 +701,12 @@ pub(crate) async fn get_run_plan_for_session(
                 .map_err(|_| unavailable("the offer could not be registered"))?,
         ),
     };
-    Ok(plan_view(&plan, approved, token))
+    // items.id=1064 P2: the user's own speeds, read here so the plan stays pure.
+    let speeds = run_duration::speeds_by_name(
+        crate::providers::model_speed::read_all(env.user_id, env.key_hex).await,
+    );
+    let duration = run_duration::estimate(&plan, &[], &speeds);
+    Ok(plan_view(&plan, approved, token, duration))
 }
 
 // ---------------------------------------------------------------------------

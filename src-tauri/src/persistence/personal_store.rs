@@ -523,10 +523,11 @@ pub async fn save_personal_field(
     }
 
     if field_value.len() < MIN_MATCH_LENGTH && sensitivity_severity >= 3 {
+        // Never the field name: a label the user typed or a fact the engine found
+        // (items.id=263) is the user's own words (task 228).
         log::warn!(
-            "short-field write: field='{}' sensitivity='{}' len={}. \
+            "short-field write: sensitivity='{}' len={}. \
              Gate2 cannot detect short values in model responses.",
-            field_name,
             sensitivity,
             field_value.len()
         );

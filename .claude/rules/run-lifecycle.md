@@ -124,13 +124,12 @@ and store sweeps" below.
   - write_checkpoint_for returns the new snapshot id.
   - Checked with the claim: the step review's needs_resume auto-resume (at most 2, stepReview.ts; a repeat
     loses and takes resume_failed), Try again (ChatPane), lateReplyRecovery (reads status only).
-- THE EXTRACTION FLAG (F8). conductor/extract.rs EXTRACT_CONFIRM_SCREEN_BUILT = false, pinned by a test:
-  execute_and_finish skips the WHOLE pass after output() (no personal.db read, no model call, no
-  candidate, no park) and completes the run. items.id=38 flips it with its confirm screen.
-  items.id=914 adds a second block right after it: extraction_pass_applies(built, posture) skips the
-  pass for a focus_level (or missing-definition) Focus even once the constant is true; see "Collection
-  consent". resume_run's
-  replay branch and submit_extract_confirm are unchanged. awaiting_extract_confirm keeps no input
+- NO RUN-END EXTRACTION PASS (items.id=263, decisions.id=1014 addendum 2026-12-26 (g)). The
+  switched-off pass (EXTRACT_CONFIRM_SCREEN_BUILT, extraction_pass_applies, extract_candidates,
+  extraction_step_outputs) is removed, not corrected: execute_and_finish saves the output and completes
+  the run, and a source test pins that none of the pass's parts is in it. Facts are proposed by
+  conductor::facts from the user's own words. resume_run's replay branch and submit_extract_confirm
+  are unchanged for a row an older build parked. awaiting_extract_confirm keeps no input
   (USER_INPUT_CLEARED_STATUSES).
 - THE POST-OUTPUT SWEEP (F8). run_retention::POST_OUTPUT_STATUSES = awaiting_extract_confirm,
   awaiting_feedback (disjoint from RESUMABLE_STATUSES and PARKED_STATUSES, pinned).

@@ -53,7 +53,9 @@ pull, preview, listing, removal of the blob and any screen (items.id=1062 to 106
   remove_conn is the only reset; it also deletes that model's speed, and only for an added
   model (a curated model's speed stays).
 - model_speed holds curated and added models. samples_json is at most 4096 characters; its
-  shape is items.id=1064's.
+  shape is items.id=1064's (providers/model_speed.rs: version 1, the last 20 calls, five
+  numbers each; anything else reads as no samples). The executor adds a sample after each
+  finished local step (8 reply tokens or more), best effort, in one BEGIN IMMEDIATE.
 - Never a row of shared.db providers. No command yet: a writer must hold a writer lease.
 - Key rotation and restore re-key the file whole. Moving Day does not carry these rows
   (its payload is Personas only). A damaged keys database set aside loses the pins, and an

@@ -160,6 +160,7 @@ fn command_builder() -> Builder<tauri::Wry> {
         commands::system::get_capability_profile,
         commands::system::get_hardware_profile,
         commands::system::get_provider_recommendation,
+        commands::system::get_local_models_runs_well,
         commands::system::release_primary_selection,
         commands::privacy_model::retry_privacy_model_setup,
         // Group 13 -- Cloud Chat pane lifecycle & provider catalog
@@ -253,6 +254,8 @@ fn command_builder() -> Builder<tauri::Wry> {
         // decisions.id=875, spec Part 8d-8e)
         commands::provider_spend::get_provider_disclosure,
         commands::provider_spend::record_provider_consent,
+        commands::model_updates::list_model_updates,
+        commands::model_updates::respond_model_update,
         commands::provider_spend::set_limit,
         commands::provider_spend::list_limits,
         commands::provider_spend::get_usage_summary,
@@ -382,6 +385,17 @@ fn command_builder() -> Builder<tauri::Wry> {
         commands::web_search::answer_web_search,
         commands::web_search::edit_web_search,
         commands::web_search::dismiss_web_search,
+        // Group 44 -- Document-type settings: the Persona's saved adjustments per
+        // document type, layer 2 of a run's settings (items.id=905 series A)
+        commands::document_types::get_document_type_settings,
+        commands::document_types::save_document_type_adjustment,
+        commands::document_types::clear_document_type_adjustment,
+        commands::document_types::list_custom_document_types,
+        commands::document_types::create_custom_document_type,
+        commands::document_types::rename_custom_document_type,
+        commands::document_types::delete_custom_document_type,
+        commands::document_types::create_custom_type_from_output,
+        commands::document_types::preview_document_type,
     ])
 }
 

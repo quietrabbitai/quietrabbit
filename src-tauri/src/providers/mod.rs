@@ -10,6 +10,7 @@ pub mod library_model_name;
 pub mod local_model_reconcile;
 #[cfg(test)]
 pub(crate) mod loopback_test_server;
+pub mod model_speed;
 #[cfg(test)]
 mod ocr_eval;
 pub mod ollama_client;

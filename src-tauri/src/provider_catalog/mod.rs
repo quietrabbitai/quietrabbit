@@ -92,6 +92,10 @@ pub mod codes {
     pub const REJECT_RELEASE_ONLY_CHANGED: &str = "catalog.reject.release_only_changed";
     pub const REJECT_REQUIRED_OPTIONS_CHANGED: &str = "catalog.reject.required_options_changed";
     pub const REJECT_UNEXPLAINED_CONSENT_CHANGE: &str = "catalog.reject.unexplained_consent_change";
+    /// items.id=1085 U5: a `replaces` that names no older model of the same
+    /// provider, names the model itself, gives one model two live successors,
+    /// or makes a loop.
+    pub const REJECT_REPLACES: &str = "catalog.reject.replaces";
 
     pub const SKIP_PRICE_OLDER: &str = "catalog.skip.price_older_than_current";
     pub const SKIP_CONTEXT_OLDER: &str = "catalog.skip.context_older_than_current";

@@ -85,7 +85,11 @@ pub enum FactProvenance {
 /// Map `entity_facts.source` to its provenance, or None for any other value.
 pub fn provenance_of(source: &str) -> Option<FactProvenance> {
     match source {
-        "user_confirmed" | "ipc" | "extract_confirm" => Some(FactProvenance::YouConfirmed),
+        // items.id=263 U2: high_sensitivity_consent is a found high-risk detail the
+        // user said yes to saving (decisions.id=1012 point 3).
+        "user_confirmed" | "ipc" | "extract_confirm" | "high_sensitivity_consent" => {
+            Some(FactProvenance::YouConfirmed)
+        }
         "corrected" => Some(FactProvenance::YouCorrected),
         "conversation" => Some(FactProvenance::FromChat),
         "extracted" => Some(FactProvenance::FoundByQuietRabbit),

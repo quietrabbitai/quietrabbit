@@ -39,7 +39,7 @@ use sqlx::{Row, SqlitePool};
 
 use crate::conductor::executor::find_tokens;
 use crate::conductor::model_block::config::{is_slug, EnvelopeOverride};
-use crate::conductor::model_block::document_type::{check_text, Registry};
+use crate::conductor::model_block::document_type::{check_text, DocumentType, Registry};
 use crate::conductor::tokens::ActionDefinition;
 
 /// The five compiled slots a question may use. Each is also a bound name
@@ -110,6 +110,21 @@ pub struct LaunchQuestion {
 impl LaunchQuestion {
     pub fn option(&self, id: &str) -> Option<&LaunchOption> {
         self.options.iter().find(|o| o.id == id)
+    }
+
+    /// items.id=905 series B part 2 (task 202): whether `value` names the Persona's
+    /// custom document type `custom`, made from one of this question's options. Only
+    /// the document_type question takes a custom type, and only where its base is
+    /// offered, so every type a run can use was expanded by trial_expand at LOAD
+    /// (decision D202-1, built on recommendation).
+    pub fn takes_custom(&self, value: &str, custom: Option<&DocumentType>) -> bool {
+        self.slot == SLOT_DOCUMENT_TYPE
+            && custom.is_some_and(|t| {
+                t.id == value
+                    && t.based_on
+                        .as_deref()
+                        .is_some_and(|b| self.option(b).is_some())
+            })
     }
 }
 
@@ -529,6 +544,19 @@ pub fn validate_submission(
     run_change: Option<&str>,
     registry: &Registry,
 ) -> Result<ValidatedAnswers, SubmitError> {
+    validate_submission_with_custom(config, answers, run_change, registry, None)
+}
+
+/// validate_submission(), where the document_type answer may also name `custom`,
+/// the Persona's custom type (items.id=905 series B part 2, task 202), when its
+/// base is one of the question's options.
+pub fn validate_submission_with_custom(
+    config: &LaunchConfig,
+    answers: &[(&str, &str)],
+    run_change: Option<&str>,
+    registry: &Registry,
+    custom: Option<&DocumentType>,
+) -> Result<ValidatedAnswers, SubmitError> {
     use crate::conductor::bound_spec;
     use crate::conductor::model_block::document_type::{resolve_settings, SettingsPatch};
 
@@ -544,7 +572,7 @@ pub fn validate_submission(
         if !q.asked {
             return Err(SubmitError::QuestionNotAsked(q.id.clone()));
         }
-        if q.option(value).is_none() {
+        if q.option(value).is_none() && !q.takes_custom(value, custom) {
             return Err(SubmitError::InvalidAnswer(q.id.clone()));
         }
         let name = bound_spec::LAUNCH_SLOT_NAMES
@@ -780,6 +808,58 @@ mod tests {
         registry().expect("the bundled document types validate")
     }
 
+    /// The Persona's custom type made from `base` (task 202).
+    fn custom_of(base: &str, id: &str) -> DocumentType {
+        let mut t = reg().document_type(base).unwrap().clone();
+        t.id = id.to_owned();
+        t.name = "Mine".to_owned();
+        t.based_on = Some(base.to_owned());
+        t
+    }
+
+    /// items.id=905 series B part 2 (task 202): the document_type answer may name
+    /// the Persona's custom type when its base is one of the question's options, and
+    /// nothing else may.
+    #[test]
+    fn a_submission_may_name_the_personas_custom_type_of_an_offered_base() {
+        let c = good();
+        let mine = custom_of("cover_letter", "c_aaaaaaaaaaaa");
+        let ok = validate_submission_with_custom(
+            &c,
+            &[("kind", "c_aaaaaaaaaaaa")],
+            None,
+            reg(),
+            Some(&mine),
+        )
+        .unwrap();
+        assert!(format!("{ok:?}").contains("c_aaaaaaaaaaaa"));
+        // Not offered: personal_note is no option of this question.
+        let other = custom_of("personal_note", "c_bbbbbbbbbbbb");
+        for (value, custom) in [
+            ("c_bbbbbbbbbbbb", Some(&other)),
+            ("c_aaaaaaaaaaaa", None),
+            ("c_cccccccccccc", Some(&mine)),
+        ] {
+            assert_eq!(
+                validate_submission_with_custom(&c, &[("kind", value)], None, reg(), custom)
+                    .unwrap_err(),
+                SubmitError::InvalidAnswer("kind".to_owned()),
+                "{value}"
+            );
+        }
+        // Only the document_type question takes one.
+        assert!(validate_submission_with_custom(
+            &c,
+            &[("thorough", "c_aaaaaaaaaaaa")],
+            None,
+            reg(),
+            Some(&mine)
+        )
+        .is_err());
+        // The plain check takes no custom type.
+        assert!(validate_submission(&c, &[("kind", "c_aaaaaaaaaaaa")], None, reg()).is_err());
+    }
+
     fn err(c: &LaunchConfig) -> String {
         c.validate(reg()).unwrap_err()
     }
@@ -975,6 +1055,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(n, 0);
+        // Task 230: so the document-type commands, which take no Focus, follow this one.
+        assert_eq!(
+            crate::commands::document_types::DOCUMENT_TYPE_FOCUS,
+            "writing-assistant"
+        );
         let wa: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM focus_launch_questions WHERE focus_id = 'writing-assistant'",
         )

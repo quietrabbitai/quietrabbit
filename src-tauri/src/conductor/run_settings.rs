@@ -15,7 +15,7 @@
 //   * the settings, in three layers (decisions.id=942 addendum 3 g):
 //       (1) the shipped default of the selected document type,
 //       (2) the user's saved adjustments for that type (saved_settings_patch(), the
-//           READ SEAM below, which returns nothing until items.id=905),
+//           READ SEAM below; items.id=905 stores them per Persona),
 //       (3) run_change, the per-run patch.
 //     resolve_settings() layers them field by field in either direction: settings
 //     are the user's to move both ways. run_change is a SettingsPatch and parses
@@ -59,7 +59,7 @@ use crate::conductor::lifecycle::FocusDefinition;
 use crate::conductor::model_block::config::Destination;
 use crate::conductor::model_block::config::EnvelopeOverride;
 use crate::conductor::model_block::document_type::{
-    resolve_settings, Registry, Settings, SettingsPatch,
+    resolve_settings, DocumentType, Registry, Settings, SettingsPatch,
 };
 use crate::conductor::model_block::{
     model_block_spec, ExpandInput, ModelOrigin, EXTERNAL_MODEL_BLOCKS_ALLOWED,
@@ -80,6 +80,25 @@ pub struct LaunchResolution {
     pub document_type: Option<String>,
     /// The settings in force: shipped default, saved adjustments, per-run change.
     pub settings: Option<Settings>,
+    /// items.id=905 series B part 2 (task 202): the Persona's custom document type
+    /// the chat chose, when it chose one. `document_type` (and the launch value
+    /// seeded under document_type) is then its BASE, so everything that reads the
+    /// run's type (the resolver's profile, the draft check, the voice profile, the
+    /// document session) reads shipped data (decision D202-2, built on
+    /// recommendation): by D3 a custom type differs from its base only in its name,
+    /// its settings (layer 1 here) and the fields it leaves out (carried below).
+    pub custom: Option<CustomSelection>,
+}
+
+/// items.id=905 series B part 2 (task 202): what a run keeps of the custom type it
+/// uses. The context and sender fields are the custom type's, a subset of its
+/// base's: NO CODE READS THEM AT RUN TIME YET (the document_context seed, B7a, does
+/// not exist), and that seed must read these, never the base's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSelection {
+    pub id: String,
+    pub context_fields: Vec<String>,
+    pub sender: Vec<crate::conductor::model_block::document_type::SenderField>,
 }
 
 /// Everything resolve() computes: the resolution, and the mode's envelope override
@@ -116,6 +135,24 @@ pub fn resolve(
     saved: Option<&SettingsPatch>,
     registry: &Registry,
 ) -> Result<Resolved, ResolveError> {
+    resolve_with_custom(config, stored, saved, registry, None)
+}
+
+/// resolve(), where the document_type answer may name `custom`, the Persona's
+/// custom type read for this run (items.id=905 series B part 2, task 202). When it
+/// does, the run's document type is the custom type's base, layer 1 is the custom
+/// type's own settings, and `saved` is not read (saved adjustments belong to
+/// shipped types; a custom type IS the user's adjustment). A stored custom id
+/// with no `custom`, or one whose base the question does not offer, is a stale
+/// answer, as a stale shipped id is. Pure: no I/O.
+pub fn resolve_with_custom(
+    config: Option<&LaunchConfig>,
+    stored: &StoredAnswers,
+    saved: Option<&SettingsPatch>,
+    registry: &Registry,
+    custom: Option<&DocumentType>,
+) -> Result<Resolved, ResolveError> {
+    let mut chosen_custom: Option<&DocumentType> = None;
     let mut values: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut mode = None;
     let mut document_type = None;
@@ -123,7 +160,12 @@ pub fn resolve(
 
     if let Some(config) = config {
         for q in &config.questions {
-            let value = question_value(q, stored)?;
+            let mut value = question_value(q, stored, custom)?;
+            if q.takes_custom(&value, custom) {
+                let t = custom.expect("takes_custom holds only with a custom type");
+                chosen_custom = Some(t);
+                value = t.based_on.clone().expect("takes_custom checked the base");
+            }
             let name = bound_spec::LAUNCH_SLOT_NAMES
                 .iter()
                 .copied()
@@ -158,9 +200,13 @@ pub fn resolve(
         }
     };
 
-    let settings = match &document_type {
-        None => None,
-        Some(id) => {
+    let settings = match (&document_type, chosen_custom) {
+        (None, _) => None,
+        (Some(_), Some(c)) => Some(
+            resolve_settings(&c.settings, None, per_run.as_ref(), &registry.scales)
+                .map_err(ResolveError::Settings)?,
+        ),
+        (Some(id), None) => {
             let t = registry
                 .document_type(id)
                 .ok_or(ResolveError::UnknownDocumentType)?;
@@ -177,6 +223,11 @@ pub fn resolve(
             mode,
             document_type,
             settings,
+            custom: chosen_custom.map(|c| CustomSelection {
+                id: c.id.clone(),
+                context_fields: c.context_fields.clone(),
+                sender: c.sender.clone(),
+            }),
         },
         mode_envelope,
     })
@@ -185,13 +236,17 @@ pub fn resolve(
 /// The value of one question: the stored answer when the question is asked and one
 /// was stored (it must be an option), else the question's default. A question that
 /// is not asked is a preset: its value is the default and a stored row is ignored.
-fn question_value(q: &LaunchQuestion, stored: &StoredAnswers) -> Result<String, ResolveError> {
+fn question_value(
+    q: &LaunchQuestion,
+    stored: &StoredAnswers,
+    custom: Option<&DocumentType>,
+) -> Result<String, ResolveError> {
     if !q.asked {
         return Ok(q.default_option.clone());
     }
     match stored.get(q.slot.as_str()) {
         None => Ok(q.default_option.clone()),
-        Some(v) if q.option(v).is_some() => Ok(v.clone()),
+        Some(v) if q.option(v).is_some() || q.takes_custom(v, custom) => Ok(v.clone()),
         Some(_) => Err(ResolveError::StaleAnswer {
             question: q.id.clone(),
         }),
@@ -401,6 +456,26 @@ pub fn selected_document_type(
         })
 }
 
+/// items.id=905 with items.id=1105 (task 230): the shipped document types in the
+/// wording a run of `focus_id` uses on this computer, for a screen that shows or
+/// copies a run's settings (layer 1 differs between the two wordings). A computer
+/// that can run the Focus's writing model reads the profile's wording whether or
+/// not the model is there yet: a run there drafts with that wording or not at all
+/// (decisions.id=1017, one writing model per computer). Any other computer, or a
+/// Focus with no profile, reads the shipped types, as before.
+pub async fn types_for_focus(
+    pool: &sqlx::SqlitePool,
+    focus_id: &str,
+) -> Result<&'static Registry, String> {
+    use crate::conductor::writing_profile::{for_pass, profiles, registry_for, PassModel};
+    let profile = match for_pass(pool, focus_id).await {
+        PassModel::Today => None,
+        PassModel::Profile(p) => Some(p),
+        PassModel::Missing => profiles().iter().find(|p| p.focus_id == focus_id),
+    };
+    registry_for(profile)
+}
+
 /// Who the saved adjustments are for.
 pub struct SavedSettingsContext<'a> {
     pub user_id: &'a str,
@@ -408,14 +483,72 @@ pub struct SavedSettingsContext<'a> {
     pub key_hex: &'a str,
 }
 
-/// THE LAYER-2 READ SEAM (items.id=905 replaces the body): the user's saved
-/// adjustments for a document type, per persona. In items.id=897 nothing stores
-/// them, so every run has no layer 2. See the module header for what 905 provides.
+/// THE LAYER-2 READ SEAM: the user's saved adjustments for a document type, per
+/// persona (items.id=905 series A, persistence::document_type_settings_store). A
+/// stored row that cannot be read or does not check against the scales is an
+/// error, so the run fails closed; it is never read as "no adjustment".
 pub async fn saved_settings_patch(
-    _ctx: &SavedSettingsContext<'_>,
-    _document_type: &str,
+    ctx: &SavedSettingsContext<'_>,
+    document_type: &str,
 ) -> Result<Option<SettingsPatch>, String> {
-    Ok(None)
+    let reg = crate::conductor::model_block::document_type::registry()?;
+    crate::persistence::document_type_settings_store::get_adjustment(
+        ctx.user_id,
+        ctx.persona_id,
+        ctx.key_hex,
+        reg,
+        document_type,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// items.id=905 series B part 2 (task 202): the Persona's custom document type the
+/// chat's stored document_type answer names, read with its key. None when the
+/// answer names no custom type (no answer, a shipped id, a question not asked), and
+/// None when no such custom type exists any more (deleted): resolve_with_custom then
+/// reports the stale answer, today's rule. A custom row that does not read is an
+/// error: the run fails closed.
+pub async fn stored_custom_type(
+    ctx: &SavedSettingsContext<'_>,
+    config: Option<&LaunchConfig>,
+    stored: &StoredAnswers,
+) -> Result<Option<DocumentType>, String> {
+    use crate::persistence::custom_document_type_store::{
+        get_custom_type, CustomTypeError, CUSTOM_ID_PREFIX,
+    };
+    let Some(id) = config
+        .and_then(|c| c.question_for_slot(SLOT_DOCUMENT_TYPE))
+        .filter(|q| q.asked)
+        .and_then(|q| stored.get(q.slot.as_str()))
+        .filter(|v| v.starts_with(CUSTOM_ID_PREFIX))
+    else {
+        return Ok(None);
+    };
+    let reg = crate::conductor::model_block::document_type::registry()?;
+    match get_custom_type(ctx.user_id, ctx.persona_id, ctx.key_hex, reg, id).await {
+        Ok(t) => Ok(Some(t)),
+        Err(CustomTypeError::NotFound) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// items.id=905 (task 202): the two per-Persona inputs of a run's settings, read
+/// once at run start: the chat's custom type, if its answer names one, else the
+/// saved adjustment of the selected shipped type (layer 2).
+pub async fn persona_layers(
+    ctx: &SavedSettingsContext<'_>,
+    config: Option<&LaunchConfig>,
+    stored: &StoredAnswers,
+) -> Result<(Option<SettingsPatch>, Option<DocumentType>), String> {
+    if let Some(custom) = stored_custom_type(ctx, config, stored).await? {
+        return Ok((None, Some(custom)));
+    }
+    let saved = match selected_document_type(config, stored) {
+        Some(t) => saved_settings_patch(ctx, &t).await?,
+        None => None,
+    };
+    Ok((saved, None))
 }
 
 #[cfg(test)]
@@ -660,17 +793,6 @@ mod tests {
             r.resolution.settings.is_none(),
             "no type, no settings to resolve"
         );
-    }
-
-    #[tokio::test]
-    async fn the_saved_settings_seam_returns_nothing_until_items_id_905() {
-        let ctx = SavedSettingsContext {
-            user_id: "u",
-            persona_id: "p",
-            key_hex: "k",
-        };
-        let got = saved_settings_patch(&ctx, "rma_letter").await;
-        assert_eq!(got, Ok(None));
     }
 
     // -- a mode profile can only narrow (the property test) ---------------------

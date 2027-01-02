@@ -150,6 +150,7 @@ pub(crate) fn launch(mode: Option<&str>) -> LaunchResolution {
         mode: mode.map(str::to_owned),
         document_type: None,
         settings: None,
+        custom: None,
     }
 }
 

@@ -99,7 +99,7 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
 
 /// Whether a message is pasted material and not only the user's own request: longer
 /// than a request (web search's line) or holding a web address.
-fn is_pasted(message: &str) -> bool {
+pub(crate) fn is_pasted(message: &str) -> bool {
     if message.chars().count() > MAX_TURN_CHARS {
         return true;
     }
