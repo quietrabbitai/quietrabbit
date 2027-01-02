@@ -27,13 +27,15 @@ use crate::providers::utils::{connect_options_unencrypted, get_data_root, now};
 // Release 1 models
 // ---------------------------------------------------------------------------
 
-/// Models evaluated at startup (Layer 1) and on recalibration.
+/// Models evaluated at startup (Layer 1) and on recalibration, in the order of
+/// the shipped model file (items.id=753): today the internal, the chat and the
+/// code model.
 /// Python oracle: `RELEASE_1_MODELS`
-pub const RELEASE_1_MODELS: &[&str] = &[
-    "llama3.2:3b", // fast — quick_response, summarization
-    "llama3.1:8b", // primary reasoning and writing
-    "qwen2.5:7b",  // code specialist — Tech Support
-];
+pub fn release_1_models() -> Vec<&'static str> {
+    crate::providers::local_models::bundled().map_or_else(Vec::new, |m| {
+        m.startup_evaluation.iter().map(String::as_str).collect()
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Default evaluation tasks
@@ -318,7 +320,7 @@ impl EvaluationHarness {
 
     /// Run all task types against all models.
     ///
-    /// Defaults to [`RELEASE_1_MODELS`] and [`default_evaluation_tasks`].
+    /// Defaults to [`release_1_models`] and [`default_evaluation_tasks`].
     /// Skips unavailable models without propagating errors.
     /// Sequential iteration matches Python oracle's `for` loop ordering.
     ///
@@ -329,7 +331,14 @@ impl EvaluationHarness {
         model_ids: Option<&[&str]>,
         tasks: Option<&IndexMap<&str, EvaluationTask>>,
     ) -> Vec<EvaluationResult> {
-        let models = model_ids.unwrap_or(RELEASE_1_MODELS);
+        let defaults;
+        let models = match model_ids {
+            Some(ids) => ids,
+            None => {
+                defaults = release_1_models();
+                &defaults
+            }
+        };
         let default_tasks = default_evaluation_tasks();
         let task_map: &IndexMap<&str, EvaluationTask> = tasks.unwrap_or(default_tasks);
         let mut results = Vec::new();
@@ -681,6 +690,6 @@ mod tests {
 
     #[test]
     fn release_1_models_count_matches_oracle() {
-        assert_eq!(RELEASE_1_MODELS.len(), 3);
+        assert_eq!(release_1_models().len(), 3);
     }
 }

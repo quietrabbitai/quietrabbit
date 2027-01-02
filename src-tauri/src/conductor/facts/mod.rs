@@ -10,7 +10,7 @@
 // only; nothing here logs a passage, a quote, a label or a value.
 //
 // WHICH MODEL (Q5, Chat-PM: the chat's own local model from a tested list). Only a
-// model on TESTED_MODELS runs, the pattern of web_search's CALIBRATED_MODELS, so a
+// model on TESTED_MODELS runs, the pattern of web_search's calibrated models, so a
 // chat never loads a second model. THE LIST IS EMPTY until a model passes the
 // quality test (U3, plan section G; quality.rs prints its counts): until then every
 // request answers NoModel and the card opens with the user's sentence to edit.

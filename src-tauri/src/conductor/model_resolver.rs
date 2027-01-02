@@ -1424,7 +1424,7 @@ mod tests {
             .map(|t| (*t).to_owned())
             .collect();
         ids.extend(
-            crate::providers::evaluation::RELEASE_1_MODELS
+            crate::providers::evaluation::release_1_models()
                 .iter()
                 .map(|t| (*t).to_owned()),
         );

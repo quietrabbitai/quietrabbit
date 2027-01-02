@@ -2014,12 +2014,14 @@ async fn select_model(
     selection: Option<SelectionLookup<'_>>,
 ) -> Result<SelectedModel, ConductorError> {
     if effective_access == ExternalAccess::LocalOnly {
-        let model_id = match task_type {
-            "code" => "qwen2.5:7b",
-            "quick_response" | "summarization" => "llama3.2:3b",
-            _ => "llama3.1:8b",
-        }
-        .to_owned();
+        // items.id=753: the model of the step's role comes from the shipped
+        // file (block_data/local_models.json), never from a name in code.
+        let Some(models) = crate::providers::local_models::bundled() else {
+            return Err(ConductorError::OllamaModelMissing {
+                plain_language: "Quiet Rabbit's local models aren't installed yet.".to_owned(),
+            });
+        };
+        let model_id = models.for_task(task_type).to_owned();
         return Ok(SelectedModel {
             provider_id: None,
             model_id,
@@ -3576,8 +3578,8 @@ pub(crate) fn conversation_read_after_brief(template: &str) -> bool {
 /// scope, chat_session_handoffs.id=316): at Tier 2 (`provider_id: Some(_)`),
 /// checks provider_models by its real `provider_id`/`model_id` columns
 /// (never a reconstructed composite id -- decisions.id=813) before falling
-/// back to the 3-entry hardcoded map. At qr_local (`provider_id: None`) the
-/// catalog is skipped entirely -- Ollama ids have no providers row to hang a
+/// back to the windows of the shipped model file (items.id=753). At qr_local
+/// (`provider_id: None`) the catalog is skipped entirely -- Ollama ids have no providers row to hang a
 /// catalog entry off yet (Ollama-as-qr_local wiring is a separate, larger,
 /// out-of-scope initiative). Not a full close of B4.
 pub(crate) async fn get_context_window(
@@ -3599,12 +3601,11 @@ pub(crate) async fn get_context_window(
         }
     }
 
-    match model_id {
-        "llama3.2:3b" => 4096,
-        "llama3.1:8b" => 8192,
-        "qwen2.5:7b" => 8192,
-        _ => crate::conductor::writing_profile::context_for(model_id).unwrap_or(2048),
-    }
+    // items.id=753: each model's window is in the shipped file (or its writing
+    // profile); any other model gets the old floor.
+    crate::providers::local_models::bundled()
+        .and_then(|m| m.num_ctx(model_id))
+        .unwrap_or(2048)
 }
 
 /// G1-2: the output budget of a model row. A row that rewrites a document (its
