@@ -2818,7 +2818,8 @@ impl<L: DisclosureLogger> StepAttempt for RealAttempt<'_, L> {
 }
 
 /// The handling of a step's model error. A step that names its own local model
-/// (items.id=1105) offers and names nothing external.
+/// (items.id=1105) offers and names nothing external; what parks it is marked, so
+/// its reply offers Try again (items.id=902).
 fn handle_step_error(
     ctx: &StepContext,
     failure_handler: &FailureHandler,
@@ -2829,19 +2830,23 @@ fn handle_step_error(
         .step
         .requirement
         .as_ref()
-        .is_some_and(|r| r.local_model.is_some());
-    let handle = if own_model {
+        .and_then(|r| r.local_model.as_deref());
+    let handle = if own_model.is_some() {
         FailureHandler::handle_own_model
     } else {
         FailureHandler::handle
     };
-    handle(
+    let mut result = handle(
         failure_handler,
         error,
         Some(&ctx.step.action_id),
         Some(&ctx.focus_id),
         retry_count,
-    )
+    );
+    if let Some(model) = own_model {
+        final_failure::mark_own_model(&mut result, error, model);
+    }
+    result
 }
 
 /// The retry loop of `StepExecutor::execute`: run an attempt, and retry a
@@ -9538,6 +9543,10 @@ mod tests {
                 let case = format!("own_model {own_model}, {status} {body}");
                 assert_eq!(result.plain_language, said, "{case}");
                 assert_eq!(result.action, action, "{case}");
+                // items.id=902: the parked reply offers Try again; an ordinary
+                // local step is as before.
+                let button = final_failure::payload_for(&result, "r", "m");
+                assert_eq!(button.is_some(), own_model, "{case}");
                 // Every attempt ran, on one model.
                 let sent = server.captured();
                 assert_eq!(sent.len(), attempts, "{case}");

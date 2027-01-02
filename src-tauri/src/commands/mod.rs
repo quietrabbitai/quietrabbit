@@ -86,6 +86,8 @@ pub mod model_updates;
 pub mod my_facts;
 pub mod notifications;
 pub mod onboarding;
+#[cfg(test)]
+mod own_model_retry_tests;
 pub mod persona;
 pub mod persona_files;
 pub mod persona_identity;

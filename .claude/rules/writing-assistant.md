@@ -240,7 +240,13 @@ one-document raise are built, audited and read, but can send nothing out until 9
   providers/ollama_client reads the server's own words (LOAD_FAILURE_WORDS: error body of a failed
   status, or an error line before any output), drops them and answers ConductorError::OllamaLoadFailed.
   It is retried like a generation failure (memory can free up), then the run parks with
-  writing_profile::COULD_NOT_START. No screen offers the resume yet (no park code).
+  writing_profile::COULD_NOT_START.
+- TRY AGAIN ON THAT REPLY (items.id=902): executor::handle_step_error marks the parked failure of a
+  step with ModelRequirement.local_model (final_failure::mark_own_model): could not start, no answer,
+  stopped halfway (a model out of memory), failed four times. The reply then has the final-failure
+  button, which resumes the same run at the step that failed: no new user row, the same reply row, and
+  the model is decided as for any run (this model or a refusal). Not marked: a text that is too long.
+  Like every final failure the button is in memory only, so it is gone after a restart.
 - NOTHING EXTERNAL: any model failure of a step with ModelRequirement.local_model goes through
   FailureHandler::handle_own_model, which neither offers nor names an external service.
 - The plan (run_plan) puts such a step on local_model: no other offers, no approval, and a stored
