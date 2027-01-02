@@ -24,6 +24,8 @@
 //      1 (running, initializing, awaiting_feedback, awaiting_extract_confirm): such a run
 //      may still write, and the latch is what stops it. This is the only place the latch
 //      is ever removed, other than the removal of the persona's database.
+// Also the facts noticed in the chat and not yet saved (fact_suggestion_store, items.id=263
+// U4; a dismissal's fingerprint stays, it holds no value).
 // Each delete lives in the store that owns its table. Nothing here is latch-gated: it only
 // removes.
 //
@@ -111,6 +113,8 @@ pub async fn clear_chat_on(
         crate::persistence::document_session_store::clear_chat_in_tx(conn, context_key)
             .await
             .map_err(|e| OutputStoreError::Validation(e.to_string()))?;
+        // items.id=263 U4: the facts noticed in the chat and not yet saved.
+        crate::persistence::fact_suggestion_store::clear_chat_in_tx(conn, context_key).await?;
         report.reviews_deleted =
             crate::persistence::step_review_store::delete_reviews_of_ended_chat_runs_in_tx(
                 conn,

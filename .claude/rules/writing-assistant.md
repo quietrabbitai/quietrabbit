@@ -31,8 +31,8 @@ An end-stage Focus made only of blocks and configuration. Every step is LOCAL in
 EXTERNAL_MODEL_BLOCKS_ALLOWED is false (items.id=913), so the document privacy flag and the
 one-document raise are built, audited and read, but can send nothing out until 913.
 - SOURCE OF TRUTH: src-tauri/focus_specs/writing-assistant.json, validated through the real
-  loader and emitted by focus_dev as schema/shared_060.sql (items.id=908; before it shared_056.sql, (data only, DELETE then INSERT, with hand-appended capability cells at its
-  end). The earlier shared_048.sql removed
+  loader and emitted by focus_dev as schema/shared_064.sql (data only, DELETE then INSERT). Before it
+  shared_060.sql (items.id=908), whose hand-appended capability cells stand, and shared_056.sql. The earlier shared_048.sql removed
   the shared_038 rows, the external draft_writing step that named {user_input} among them). Edit the
   spec and emit again; the drift test checks the header hash. The .focus file is display metadata
   plus ONE local step (the fallback, and the stricter-tier cross-check keeps its max_routing_tier 2).
@@ -233,21 +233,36 @@ one-document raise are built, audited and read, but can send nothing out until 9
 - THE REFUSAL KEEPS THE CRISIS LINES (decisions.id=607), like every refusal of a send: ipc.md,
   "Crisis lines on a refused send". The turn is not saved.
 - Wording and model are set together at run start (lifecycle::apply_launch_settings and
-  run_settings::reexpand, which puts ModelRequirement.local_model on every local model row). Never
+  run_settings::reexpand, which puts ModelRequirement.local_model on every local model row, and the
+  model on each ordinary row whose config says uses_writing_model). Never
   set one without the other. Nothing is stored: a resumed or parked run decides again, and stays
   parked when the model is missing.
 - A model that cannot load says to close other programs and try again. Never switch models.
   providers/ollama_client reads the server's own words (LOAD_FAILURE_WORDS: error body of a failed
   status, or an error line before any output), drops them and answers ConductorError::OllamaLoadFailed.
   It is retried like a generation failure (memory can free up), then the run parks with
-  writing_profile::COULD_NOT_START. No screen offers the resume yet (no park code).
-- NOTHING EXTERNAL: any model failure of a step with ModelRequirement.local_model goes through
+  writing_profile::COULD_NOT_START.
+- TRY AGAIN ON THAT REPLY (items.id=902): executor::handle_step_error marks the parked failure of a
+  step with its own local model (final_failure::mark_own_model): could not start, no answer,
+  stopped halfway (a model out of memory), failed four times. The reply then has the final-failure
+  button, which resumes the same run at the step that failed: no new user row, the same reply row, and
+  the model is decided as for any run (this model or a refusal). Not marked: a text that is too long.
+  Like every final failure the button is in memory only, so it is gone after a restart.
+- THE QUESTION ROWS (items.id=902): the seven rows that only ask the user something (brief_ask_purpose,
+  _recipient, _points, _both, brief_retry, section_too_long, section_none) are ordinary steps with
+  uses_writing_model (tokens::WritingModel; only a local generate step may say it). Where the writing
+  model is required they run on it; elsewhere on the model of their task type, as before. Every new
+  ordinary model row of this Focus needs the key: a test holds the whole Focus to it.
+- NOTHING EXTERNAL: any model failure of a step with its own local model goes through
   FailureHandler::handle_own_model, which neither offers nor names an external service.
 - The plan (run_plan) puts such a step on local_model: no other offers, no approval, and a stored
   pin is ignored (executor::select_under_plan).
 - block_data/document_types_card8.json is the TESTED file, byte for byte (a test pins its sha256).
   Changing a character needs a new test round. document_types.json keeps today's wording.
 - The provider row (shared_061) has focus_eligible 0, so the resolver never considers the model.
+- THE NAME (items.id=1105): gemma4:12b-it-q4_K_M, because gemma4:12b gives a Mac with an Apple chip
+  another build than the pinned one. The row id stays 'ollama:gemma4:12b': it is a key, never sent to
+  Ollama. Never make a model name out of a row id.
 - Profile drafts only: British spelling by a closed word list (conductor/british.rs), and the draft
   check also asks about a day word the user never gave (not in stories) and an unasked promise
   (letters and notes) (fact_check::unspoken). Flags, never silent edits.

@@ -4,13 +4,12 @@
 // per-step token filter that makes it sound.
 //
 // A bound name (bound_spec.rs) carries content out of the session and case
-// stores. The generic extraction pass (extract_candidates) must never see a
-// step whose prompt held that content, or a case's symptoms and a device's
-// configuration would be offered back as "facts about the user".
+// stores. A case's symptoms and a device's configuration must never be offered
+// back as "facts about the user". (The generic run-end extraction pass this first
+// guarded is removed, items.id=263; facts are read from the user's own words.)
 //
 // THE CLOSURE (pure, computed over the loaded steps; LOAD uses it for the
-// declared-inputs rule and the interim external-step invariant, and
-// extraction_step_outputs uses the same function to drop steps):
+// declared-inputs rule and the interim external-step invariant):
 //   * a step is TAINTED when its prompt template names a bound name;
 //   * transitively, a step is tainted when its template names a TAINTED
 //     VARIABLE, the output_var of a tainted step;
@@ -240,6 +239,7 @@ mod tests {
             store_op: None,
             and_guards: Vec::new(),
             requirement: None,
+            writing_model: crate::conductor::tokens::WritingModel::NotAsked,
         }
     }
 

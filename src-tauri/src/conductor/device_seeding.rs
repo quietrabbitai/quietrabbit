@@ -1496,6 +1496,7 @@ mod tests {
             store_op: None,
             and_guards: Vec::new(),
             requirement: None,
+            writing_model: crate::conductor::tokens::WritingModel::NotAsked,
         }
     }
 
@@ -2091,6 +2092,7 @@ mod tests {
             store_op: None,
             and_guards: Vec::new(),
             requirement: None,
+            writing_model: crate::conductor::tokens::WritingModel::NotAsked,
         }];
         async fn pin(db: &mut Db, steps: &[ActionDefinition]) -> Option<String> {
             crate::conductor::resume_pin::current_device_seed(

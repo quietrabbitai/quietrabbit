@@ -186,6 +186,13 @@ TABLE model_speed
   model TEXT notnull=1 pk=1 default=None
   samples_json TEXT notnull=1 pk=0 default=None
   updated_at TEXT notnull=1 pk=0 default=None
+TABLE model_update_choice
+  provider_id TEXT notnull=1 pk=1 default=None
+  from_model TEXT notnull=1 pk=2 default=None
+  to_model TEXT notnull=1 pk=0 default=None
+  answer TEXT notnull=1 pk=0 default=None
+  terms_hash TEXT notnull=1 pk=0 default=None
+  answered_at TEXT notnull=1 pk=0 default=None
 TABLE persona_import_aliases
   source_persona_id TEXT notnull=0 pk=1 default=None
   persona_id TEXT notnull=1 pk=0 default=None
@@ -341,6 +348,7 @@ TABLE chats
   archived_at TEXT notnull=0 pk=0 default=None
   created_at TEXT notnull=1 pk=0 default=None
   last_message_at TEXT notnull=1 pk=0 default=None
+  focus_id TEXT notnull=0 pk=0 default=None
 TABLE message_vectors
   message_id TEXT notnull=1 pk=1 default=None
   piece INTEGER notnull=1 pk=2 default=None
@@ -497,6 +505,20 @@ TABLE extract_confirm_candidates
   created_at TEXT notnull=1 pk=0 default=Some("strftime('%Y-%m-%dT%H:%M:%fZ','now')")
   updated_at TEXT notnull=1 pk=0 default=Some("strftime('%Y-%m-%dT%H:%M:%fZ','now')")
   source TEXT notnull=0 pk=0 default=None
+TABLE fact_suggestion_dismissals
+  fingerprint TEXT notnull=1 pk=1 default=None
+  dismissed_at TEXT notnull=1 pk=0 default=None
+TABLE fact_suggestions
+  id INTEGER notnull=0 pk=1 default=None
+  source_kind TEXT notnull=1 pk=0 default=None
+  source_id TEXT notnull=1 pk=0 default=None
+  message_id TEXT notnull=0 pk=0 default=None
+  label TEXT notnull=1 pk=0 default=None
+  label_key TEXT notnull=1 pk=0 default=None
+  value TEXT notnull=0 pk=0 default=None
+  held_kind TEXT notnull=0 pk=0 default=None
+  sensitivity TEXT notnull=1 pk=0 default=None
+  noticed_at TEXT notnull=1 pk=0 default=None
 TABLE focus_run_snapshots
   id TEXT notnull=0 pk=1 default=None
   focus_run_id TEXT notnull=1 pk=0 default=None
@@ -719,6 +741,13 @@ TABLE consent_audit_records
   content_summary TEXT notnull=1 pk=0 default=None
   document_type TEXT notnull=0 pk=0 default=None
   created_at TEXT notnull=1 pk=0 default=None
+TABLE custom_document_types
+  id TEXT notnull=0 pk=1 default=None
+  based_on TEXT notnull=1 pk=0 default=None
+  name TEXT notnull=1 pk=0 default=None
+  definition_json TEXT notnull=1 pk=0 default=None
+  created_at TEXT notnull=1 pk=0 default=None
+  updated_at TEXT notnull=1 pk=0 default=None
 TABLE dedup_candidates
   id TEXT notnull=0 pk=1 default=None
   focus_slug TEXT notnull=1 pk=0 default=None
@@ -761,6 +790,10 @@ TABLE document_forks
   created_at TEXT notnull=1 pk=0 default=None
   updated_at TEXT notnull=1 pk=0 default=None
   extra_metadata TEXT notnull=1 pk=0 default=Some("'{}'")
+TABLE document_type_adjustments
+  document_type TEXT notnull=0 pk=1 default=None
+  patch_json TEXT notnull=1 pk=0 default=None
+  updated_at TEXT notnull=1 pk=0 default=None
 TABLE document_type_preferences
   focus_id TEXT notnull=1 pk=1 default=None
   document_type TEXT notnull=1 pk=2 default=None
@@ -1217,6 +1250,7 @@ TABLE provider_models
   retention_days_override INTEGER notnull=0 pk=0 default=None
   context_window_source TEXT notnull=0 pk=0 default=None
   context_window_as_of TEXT notnull=0 pk=0 default=None
+  replaces TEXT notnull=0 pk=0 default=None
 TABLE providers
   id TEXT notnull=0 pk=1 default=None
   display_name TEXT notnull=1 pk=0 default=None

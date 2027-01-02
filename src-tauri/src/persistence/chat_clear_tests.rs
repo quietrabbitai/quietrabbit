@@ -516,13 +516,81 @@ fn archive_chat_calls_the_hook_best_effort() {
     let body = &code[start..];
     let body = &body[..body.find("\n}\n").unwrap()];
     let archived = body.find("chat_store::archive_chat(").unwrap();
+    let cleared = body.find("clear_archived_chat(").expect("the hooks");
+    assert!(archived < cleared);
+    let start = code
+        .find("pub(crate) async fn clear_archived_chat(")
+        .unwrap();
+    let body = &code[start..];
+    let body = &body[..body.find("\n}\n").unwrap()];
     let hook = body
         .find("crate::persistence::chat_clear::clear_chat(")
         .expect("the hook");
-    assert!(archived < hook);
     assert!(
         body[hook..].contains("log::warn!"),
         "a failure is logged, not returned"
     );
-    assert!(body.contains("plan_memory.clear_chat(&user_id, &persona_id, &chat_id);"));
+    assert!(body.contains("plan_memory.clear_chat("));
+}
+
+/// items.id=263 (task 228): archive_chat is given the chats row id, and the hooks are
+/// keyed by the chat's context_key, a different id (chat_store mints the row id
+/// itself). Archiving by the row id clears the chat's noticed facts, its saved state
+/// and what the run plan holds in memory for it.
+#[tokio::test]
+async fn archiving_by_the_chats_row_id_clears_what_its_context_saved() {
+    let _root = TestRoot::new().await;
+    crate::persistence::chat_store::ensure_chat_and_bump_activity(
+        USER,
+        PERSONA,
+        KEY_HEX,
+        CHAT,
+        Some("A chat"),
+        None,
+    )
+    .await
+    .unwrap();
+    let chat_id = crate::persistence::chat_store::list_chats(USER, PERSONA, KEY_HEX)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.context_key == CHAT)
+        .unwrap()
+        .id;
+    assert_ne!(chat_id, CHAT, "the row id is not the context_key");
+    let mut c = outputs().await;
+    seed_chat(&mut c, CHAT).await;
+    exec(
+        &mut c,
+        "INSERT INTO fact_suggestions (source_kind, source_id, message_id, label, label_key,
+                                       value, held_kind, sensitivity, noticed_at)
+         VALUES ('chat', ?, 'm1', 'employer', 'employer', 'Acme Ltd', NULL, 'personal', 't')",
+        &[CHAT],
+    )
+    .await;
+    let memory = crate::conductor::plan_memory::PlanMemory::default();
+    memory.set_marker(USER, PERSONA, CHAT, "m1", "hello");
+
+    crate::persistence::chat_store::archive_chat(USER, PERSONA, KEY_HEX, &chat_id)
+        .await
+        .unwrap();
+    crate::commands::chats::clear_archived_chat(USER, PERSONA, KEY_HEX, &chat_id, &memory).await;
+
+    assert_eq!(
+        count(
+            &mut c,
+            "SELECT COUNT(*) FROM fact_suggestions WHERE source_id = ?",
+            CHAT
+        )
+        .await,
+        0,
+        "the chat's noticed facts go"
+    );
+    // Everything but the latch (the chat has a live run), as clear_chat leaves it.
+    assert_eq!(saved_rows(&mut c, CHAT).await, [1, 0, 0, 0, 0]);
+    assert_eq!(
+        memory.marker_count(),
+        0,
+        "the run plan's memory of the chat goes"
+    );
 }

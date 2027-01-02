@@ -258,7 +258,7 @@ export const commands = {
 	 *  get_focus_settings takes both persona_id and focus_id — the store key is
 	 *  composite. The IPC spec lists focus_id only (higher-level abstraction).
 	 */
-	getFocusSettings: (personaId: string, focusId: string) => typedError<FocusInfo, string>(__TAURI_INVOKE("get_focus_settings", { personaId, focusId })),
+	getFocusSettings: (personaId: string, focusId: string) => typedError<FocusSettingsView, string>(__TAURI_INVOKE("get_focus_settings", { personaId, focusId })),
 	/**
 	 *  Applies a Focus settings change directly, UNLESS the change would loosen
 	 *  privacy_tier or move focus_profile to 'protected' -- in which case this
@@ -601,6 +601,12 @@ export const commands = {
 	getCapabilityProfile: () => typedError<CapabilityProfileResponse, string>(__TAURI_INVOKE("get_capability_profile")),
 	getHardwareProfile: () => typedError<HardwareProfile, string>(__TAURI_INVOKE("get_hardware_profile")),
 	getProviderRecommendation: () => typedError<ProviderRecommendation, string>(__TAURI_INVOKE("get_provider_recommendation")),
+	/**
+	 *  items.id=1064 P4: what runs well on this computer, for the signed-in user:
+	 *  each local model fast, usable, slow or too large, measured or estimated
+	 *  (recommendation::runs_well). Reads only.
+	 */
+	getLocalModelsRunsWell: () => typedError<RunsWell[], string>(__TAURI_INVOKE("get_local_models_runs_well")),
 	/**
 	 *  items.id=1035 (M-15): gives up the Linux PRIMARY selection if this app
 	 *  holds it. Called by the frontend for a selection in the chat transcript
@@ -1092,6 +1098,16 @@ export const commands = {
 	 */
 	removeChatSearchModel: () => typedError<null, string>(__TAURI_INVOKE("remove_chat_search_model")),
 	/**
+	 *  The preview of the library model the user typed. Called by a click on Add
+	 *  model and by nothing else (see the top of this file).
+	 */
+	previewLibraryModel: (name: string) => typedError<LibraryModelPreview, string>(__TAURI_INVOKE("preview_library_model", { name })),
+	/**
+	 *  Opens the model's page on ollama.com in the default browser. The screen
+	 *  gives a name, never an address.
+	 */
+	openLibraryModelPage: (name: string) => typedError<null, string>(__TAURI_INVOKE("open_library_model_page", { name })),
+	/**
 	 *  The optional models and where each stands. A screen about one Focus picks
 	 *  its own out of the list.
 	 */
@@ -1124,6 +1140,8 @@ export const commands = {
 	deleteLocalModel: (id: string) => typedError<null, string>(__TAURI_INVOKE("delete_local_model", { id })),
 	getProviderDisclosure: (providerId: string, modelId: string | null, sensitivePersona: boolean) => typedError<ProviderDisclosure, string>(__TAURI_INVOKE("get_provider_disclosure", { providerId, modelId, sensitivePersona })),
 	recordProviderConsent: (request: RecordConsentRequest) => typedError<ConsentResult, string>(__TAURI_INVOKE("record_provider_consent", { request })),
+	listModelUpdates: () => typedError<ModelUpdateView[], string>(__TAURI_INVOKE("list_model_updates")),
+	respondModelUpdate: (request: RespondModelUpdateRequest) => typedError<ModelUpdateAnswer, string>(__TAURI_INVOKE("respond_model_update", { request })),
 	setLimit: (request: SetLimitRequest) => typedError<{
 	id: string,
 	metric: LimitMetric,
@@ -1333,13 +1351,22 @@ export const commands = {
 	/**  The card waiting in this chat, if any. */
 	getWebSearchCard: (personaId: string, contextKey: string) => typedError<
 /**  Nothing private was found. */
-{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "check_not_ready" } | { kind: "check_failed" } | null, string>(__TAURI_INVOKE("get_web_search_card", { personaId, contextKey })),
+{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "setting_unreadable" } | { kind: "check_not_ready" } | { kind: "check_failed" } | null, string>(__TAURI_INVOKE("get_web_search_card", { personaId, contextKey })),
 	/**  Answer an offer. A search opens in DuckDuckGo in the system browser. */
 	answerWebSearch: (personaId: string, contextKey: string, searchId: string, choice: WebSearchChoice) => typedError<WebSearchResult, string>(__TAURI_INVOKE("answer_web_search", { personaId, contextKey, searchId, choice })),
 	/**  The user's own wording of an offered search: checked again and offered anew. */
 	editWebSearch: (personaId: string, contextKey: string, searchId: string, text: string) => typedError<WebSearchCard, string>(__TAURI_INVOKE("edit_web_search", { personaId, contextKey, searchId, text })),
 	/**  The chat was closed: its card and any detection end. */
 	dismissWebSearch: (personaId: string, contextKey: string) => typedError<null, string>(__TAURI_INVOKE("dismiss_web_search", { personaId, contextKey })),
+	getDocumentTypeSettings: (personaId: string, documentType: string) => typedError<DocumentTypeSettingsView, string>(__TAURI_INVOKE("get_document_type_settings", { personaId, documentType })),
+	saveDocumentTypeAdjustment: (personaId: string, documentType: string, patch: SettingsPatch) => typedError<DocumentTypeSettingsView, string>(__TAURI_INVOKE("save_document_type_adjustment", { personaId, documentType, patch })),
+	clearDocumentTypeAdjustment: (personaId: string, documentType: string) => typedError<DocumentTypeSettingsView, string>(__TAURI_INVOKE("clear_document_type_adjustment", { personaId, documentType })),
+	listCustomDocumentTypes: (personaId: string) => typedError<CustomDocumentTypeView[], string>(__TAURI_INVOKE("list_custom_document_types", { personaId })),
+	createCustomDocumentType: (personaId: string, baseId: string, name: string, settings: Settings, contextFields: string[], sender: SenderField[]) => typedError<CustomDocumentTypeView, string>(__TAURI_INVOKE("create_custom_document_type", { personaId, baseId, name, settings, contextFields, sender })),
+	renameCustomDocumentType: (personaId: string, id: string, name: string) => typedError<CustomDocumentTypeView, string>(__TAURI_INVOKE("rename_custom_document_type", { personaId, id, name })),
+	deleteCustomDocumentType: (personaId: string, id: string) => typedError<null, string>(__TAURI_INVOKE("delete_custom_document_type", { personaId, id })),
+	createCustomTypeFromOutput: (personaId: string, outputId: string, name: string) => typedError<CustomDocumentTypeView, string>(__TAURI_INVOKE("create_custom_type_from_output", { personaId, outputId, name })),
+	previewDocumentType: (personaId: string, documentType: string, settings: Settings) => typedError<string, string>(__TAURI_INVOKE("preview_document_type", { personaId, documentType, settings })),
 };
 
 /* Constants */
@@ -1565,6 +1592,8 @@ export type ChatInfo = {
 	/**  The provider and model an API Chat is bound to; None for a QR chat. */
 	provider_id: string | null,
 	model_id: string | null,
+	/**  items.id=902: the Focus the chat belongs to. None is the plain chat. */
+	focus_id: string | null,
 };
 
 export type ChatMeaningResults = {
@@ -1822,6 +1851,16 @@ export type CreatePersonaResponse = {
 	persona_id: string,
 };
 
+/**  One custom document type as the panel shows it. */
+export type CustomDocumentTypeView = {
+	id: string,
+	name: string,
+	based_on: string,
+	settings: Settings,
+	context_fields: string[],
+	sender: SenderField[],
+};
+
 /**  One line of the damaged-data list. */
 export type DamagedData = {
 	kind: DamagedKind,
@@ -2067,6 +2106,20 @@ export type DocumentSourcesView = {
 	sources: DocumentSourceView[],
 };
 
+/**  One document type's settings for one Persona. */
+export type DocumentTypeSettingsView = {
+	document_type: string,
+	/**  The shipped default (layer 1). */
+	default: Settings,
+	/**  The Persona's saved adjustment (layer 2), if any. */
+	saved: SettingsPatch | null,
+	/**
+	 *  The default with the saved adjustment applied: what a run starts from
+	 *  before its own change.
+	 */
+	resolved: Settings,
+};
+
 export type DraftCheckReply = {
 	/**  The draft of that check is no longer the newest one: nothing was done. */
 	stale: boolean,
@@ -2255,6 +2308,25 @@ export type FocusLaunchConfig = {
 	/**  The optional short line for a one-line row. */
 	ui_one_liner: string | null,
 	questions: LaunchQuestionView[],
+};
+
+/**
+ *  What get_focus_settings returns: the stored settings as they are, and what the
+ *  Focus's one setting (max_permitted_tier) can choose between.
+ */
+export type FocusSettingsView = {
+	settings: FocusInfo,
+	/**
+	 *  The values this Focus can use, strictest first, never empty. The stored value
+	 *  may be wider than the last of them (a new Persona's row can be, and
+	 *  decisions.id=891 writes such values): it then counts as the last one.
+	 */
+	usable_values: ExternalAccess[],
+	/**
+	 *  True when the values mean "web searches are not offered" and "they are"
+	 *  (web_search::detect): this Focus's model always runs on this computer.
+	 */
+	is_web_search_choice: boolean,
 };
 
 export type FreeTierDto = {
@@ -2700,6 +2772,23 @@ export type LaunchState = {
 	defaults_apply: boolean,
 };
 
+export type LibraryModelPreview = {
+	/**  `name:tag`, as it would be added. */
+	name: string,
+	/**  Its page on ollama.com. open_library_model_page opens it. */
+	page_url: string,
+	/**  Decimal megabytes, small enough for a screen's numbers. */
+	download_megabytes: number,
+	/**  Free where the models are kept. None when it could not be read. */
+	free_megabytes: number | null,
+	enough_space: boolean | null,
+	/**
+	 *  Estimated from the file size alone (decisions.id=1001 D3, provisional).
+	 *  "too_large" is a warning: the user decides.
+	 */
+	runs: RunsWellBand,
+};
+
 export type LimitDto = {
 	id: string,
 	metric: LimitMetric,
@@ -2805,6 +2894,22 @@ export type ModeAlternativeView = {
 	reason: string,
 };
 
+export type ModelChangeView = {
+	/**
+	 *  privacy_training, privacy_retention, privacy_retention_days,
+	 *  privacy_request_options, price_input, price_output, price_tiers,
+	 *  context_window or output_limit.
+	 */
+	kind: string,
+	worse: boolean,
+	/**
+	 *  Plain values: true or false, a whole number (days, tokens, micro-USD per
+	 *  million tokens), unstated or none.
+	 */
+	old: string,
+	new: string,
+};
+
 export type ModelPriceDto = {
 	/**
 	 *  `price_state.known | unknown | stale`. `stale` is the "estimate may be
@@ -2822,6 +2927,37 @@ export type ModelPriceDto = {
 	is_free: boolean,
 	/**  The user's own price is in force. */
 	overridden: boolean,
+};
+
+export type ModelUpdateAnswer = {
+	/**  kept, updated or accepted. */
+	outcome: string,
+	/**  Stored selections moved to the new model (update). */
+	selections_moved: number,
+};
+
+export type ModelUpdateView = {
+	provider_id: string,
+	/**  new_version or own_change. */
+	kind: string,
+	from_model: string,
+	to_model: string,
+	/**  Worst first. */
+	changes: ModelChangeView[],
+	/**  Update or Accept needs privacy_ticked. */
+	privacy_worse: boolean,
+	price_higher: boolean,
+	from_retires_at: string | null,
+	/**  Runs that need the old model wait for the answer. */
+	blocked: boolean,
+	/**  What respond_model_update must be given back with update or accept. */
+	attributes_hash: string,
+	/**
+	 *  The answers this summary takes: keep and update for a new version
+	 *  (keep only while the vendor offers the old model), accept for an own
+	 *  change.
+	 */
+	answers: string[],
 };
 
 export type MySharingCode = {
@@ -3712,6 +3848,18 @@ export type ResolverAnswerView = {
 	reason: string | null,
 };
 
+export type RespondModelUpdateRequest = {
+	provider_id: string,
+	from_model: string,
+	to_model: string,
+	/**  keep, update or accept. */
+	answer: string,
+	/**  The summary's attributes_hash (update and accept). */
+	attributes_hash: string | null,
+	/**  The user ticked the worse privacy line. */
+	privacy_ticked?: boolean,
+};
+
 export type ResumeRunRequest = {
 	run_id: string,
 	persona_id: string,
@@ -3767,6 +3915,17 @@ export type RotationStatus = {
 	 *  does, never on a cold mount, where it describes an earlier rotation.
 	 */
 	last_outcome: LastRotationOutcome,
+};
+
+/**  conductor::run_duration's answer for the plan with no pins. */
+export type RunDurationView = {
+	/**  measured, not_measured_yet or no_model_step. */
+	status: string,
+	/**  Whole seconds, the low end rounded down and the high end up. None unless measured. */
+	low_seconds: number | null,
+	high_seconds: number | null,
+	/**  Reachable steps with no measured speed (status not_measured_yet). */
+	not_measured_steps: number,
 };
 
 export type RunParkView = {
@@ -3825,7 +3984,33 @@ export type RunPlanView = {
 	steps: PlanStepView[],
 	strategies: StrategyView[],
 	alternatives: ModeAlternativeView[],
+	/**  How long the run may take, from the user's measured speeds (items.id=1064 P2). */
+	duration: RunDurationView,
 };
+
+export type RunsWell = {
+	/**  The provider id of a curated row, None for an added model. */
+	provider_id: string | null,
+	/**  The tag or name the model runs as. */
+	model: string,
+	band: RunsWellBand,
+	basis: RunsWellBasis,
+	/**  The measured median, whole tokens a second (Measured only). */
+	tokens_per_second: number | null,
+	/**  Samples behind it (Measured only; at most 20). */
+	samples: number,
+	installed: boolean,
+};
+
+export type RunsWellBand = "fast" | "usable" | "slow" | "too_large";
+
+export type RunsWellBasis = 
+/**  From this user's own runs on this computer. */
+"measured" | 
+/**  From the hardware and the model's requirement. */
+"estimated" | 
+/**  From an added model's file size only (provisional, decisions.id=1001 D3). */
+"estimated_from_size";
 
 export type SaveKeyRequest = {
 	session_id: string,
@@ -3963,6 +4148,12 @@ export type SendMessageRequest = {
 };
 
 /**
+ *  A sender detail a document type may receive (addendum 3 e). The block names
+ *  the declared-input variable that carries them; the type says which it wants.
+ */
+export type SenderField = "name" | "address" | "email" | "phone" | "date";
+
+/**
  *  The current session's user identity, for get_session (items.id=267).
  *  Deliberately excludes master_key/key_hex -- CLAUDE.md's "Master key
  *  never persisted" rule has no IPC-boundary carve-out.
@@ -4028,6 +4219,20 @@ export type Settings = {
 	/**  A step id of the length scale: short, standard or long. */
 	length: string,
 	latitude: Latitude,
+};
+
+/**
+ *  One layer over the settings (the user's saved adjustments, or a per-run
+ *  change). Every field optional; nothing else parses, so a patch cannot carry a
+ *  tier, a destination, a declared input or a quality floor.
+ */
+export type SettingsPatch = {
+	directness?: string | null,
+	formality?: string | null,
+	pacing?: string | null,
+	tone?: string | null,
+	length?: string | null,
+	latitude?: Latitude | null,
 };
 
 export type SharedLogFocus = {
@@ -4397,7 +4602,7 @@ export type WarningTier = "none" | "notice" | "strong";
  */
 export type WebSearchCard = 
 /**  Nothing private was found. */
-{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "check_not_ready" } | { kind: "check_failed" };
+{ kind: "plain"; id: string; text: string; edited: boolean } | { kind: "sensitive"; id: string; cleaned: string | null; as_written: string; edited: boolean } | { kind: "local_only" } | { kind: "setting_unreadable" } | { kind: "check_not_ready" } | { kind: "check_failed" };
 
 /**  The button pressed. */
 export type WebSearchChoice = "search" | "cleaned" | "as_written" | "cancel";

@@ -78,6 +78,7 @@ use crate::auth::writer_gate;
 use crate::conductor::failure::ConductorError;
 use crate::ollama_sidecar::conn_proof::{refused_connection, ProveSidecarConnection};
 use crate::providers::hosted_stream::{sleep_until_opt, Coalescer, StreamSink};
+use crate::providers::model_speed::OllamaFigures;
 use crate::providers::pin_set::{self, Pin};
 use crate::providers::types::{
     ChatMessage, ContextWindowStatus, ContextWindowStatusKind, GenerateOptions, GenerateRequest,
@@ -376,7 +377,21 @@ pub struct OllamaClient {
     /// [`FIRST_OUTPUT_WAIT`] and [`STALL_WAIT`]; shortened by tests.
     first_output_wait: Duration,
     stall_wait: Duration,
+    /// Sent as `keep_alive` with each generate call when set (items.id=1064
+    /// P3, [`RUN_KEEP_ALIVE`]). None: Ollama's own default.
+    keep_alive: Option<&'static str>,
 }
+
+/// items.id=1064 P3 (reload grouping; Jason's ruling D6 on items.id=1040: the
+/// resolver stays pure, so grouping is by keep_alive only). How long Ollama
+/// keeps a model loaded after a call of a Focus run. Ollama's default is five
+/// minutes; a run's next step of the same model can come later than that (a
+/// review, a park while the user approves, a long gate), and would then load
+/// the model again. Ten minutes covers those gaps for one model's consecutive
+/// steps. A step of another model is loaded as before, and Ollama's own
+/// scheduler unloads an idle model when the new one needs the memory. The
+/// models still unload when the key leaves (keep_alive 0, items.id=1029).
+pub const RUN_KEEP_ALIVE: &str = "10m";
 
 impl Default for OllamaClient {
     fn default() -> Self {
@@ -400,6 +415,16 @@ impl OllamaClient {
                 .expect("reqwest pull client build should never fail"),
             first_output_wait: FIRST_OUTPUT_WAIT,
             stall_wait: STALL_WAIT,
+            keep_alive: None,
+        }
+    }
+
+    /// This client's generate calls ask Ollama to keep the model loaded for
+    /// `keep_alive` (a duration Ollama reads, such as "10m").
+    pub fn with_keep_alive(self, keep_alive: &'static str) -> Self {
+        Self {
+            keep_alive: Some(keep_alive),
+            ..self
         }
     }
 
@@ -509,9 +534,52 @@ impl OllamaClient {
         &self,
         request: &GenerateRequest,
     ) -> Result<GenerateResponse, ConductorError> {
+        self.generate_timed(request).await.0
+    }
+
+    /// [`Self::generate`], with what the call took (items.id=1064 P1): the
+    /// timing is the final line's figures when the call reached it, also when
+    /// it then failed.
+    pub async fn generate_timed(
+        &self,
+        request: &GenerateRequest,
+    ) -> (Result<GenerateResponse, ConductorError>, LocalTiming) {
         let mut reply = StreamedReply::default();
-        let latency_ms = self.generate_into(request, &mut reply, None).await?;
-        Ok(reply.into_response(&request.model_id, latency_ms))
+        let ended = self.generate_into(request, &mut reply, None, None).await;
+        let timing = reply.timing;
+        (
+            ended.map(|latency_ms| reply.into_response(&request.model_id, latency_ms)),
+            timing,
+        )
+    }
+
+    /// [`Self::generate`], with Ollama asked to answer in the JSON shape `schema`
+    /// (its `format` field), for a caller that reads the reply in code
+    /// (items.id=263). `cancel` ends the call and closes the connection. A reply
+    /// cut at the output budget comes back with `CompletionStatus::Truncated`:
+    /// the caller must not read it as a whole answer.
+    pub async fn generate_structured(
+        &self,
+        request: &GenerateRequest,
+        schema: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<GenerateResponse, ConductorError> {
+        let mut reply = StreamedReply::default();
+        let ended = {
+            let call = self.generate_into(request, &mut reply, None, Some(schema));
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                ended = call => Some(ended),
+            }
+        };
+        match ended {
+            Some(Ok(latency_ms)) => Ok(reply.into_response(&request.model_id, latency_ms)),
+            Some(Err(e)) => Err(e),
+            None => Err(ConductorError::OllamaTimeout {
+                plain_language: "This was stopped.".to_owned(),
+            }),
+        }
     }
 
     /// [`Self::generate`], with each piece of the reply passed to `sink` as it
@@ -527,7 +595,7 @@ impl OllamaClient {
         let mut reply = StreamedReply::default();
         let mut shown = Coalescer::new(sink);
         let ended = {
-            let call = self.generate_into(request, &mut reply, Some(&mut shown));
+            let call = self.generate_into(request, &mut reply, Some(&mut shown), None);
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => None,
@@ -561,6 +629,7 @@ impl OllamaClient {
         request: &GenerateRequest,
         reply: &mut StreamedReply,
         shown: Option<&mut Coalescer<'_>>,
+        format: Option<&Value>,
     ) -> Result<f64, ConductorError> {
         if is_cloud_model_tag(&request.model_id) {
             return Err(cloud_model_refusal(&request.model_id));
@@ -598,6 +667,13 @@ impl OllamaClient {
             if !images.is_empty() {
                 payload["images"] = serde_json::json!(images);
             }
+        }
+        // items.id=263: a fixed answer shape, for generate_structured only.
+        if let Some(schema) = format {
+            payload["format"] = schema.clone();
+        }
+        if let Some(keep_alive) = self.keep_alive {
+            payload["keep_alive"] = serde_json::json!(keep_alive);
         }
 
         let url = format!("{base}/api/generate");
@@ -1242,6 +1318,33 @@ impl OllamaClient {
         }
     }
 
+    /// Gives a renamed model on disk its new name (`/api/copy`, items.id=1105).
+    /// Only the name is written: both names then point at the same files, so
+    /// nothing is downloaded and no space is used. The names come from
+    /// `curated_models::RENAMED_MODELS` and nowhere else. The caller checks the
+    /// digest under the new name.
+    pub async fn copy_renamed(
+        &self,
+        renamed: &crate::providers::curated_models::RenamedModel,
+    ) -> Result<(), OllamaModelError> {
+        let Some(base) = trusted_base_url() else {
+            return Err(OllamaModelError::SidecarUntrusted);
+        };
+        let resp = self
+            .health_client
+            .post(format!("{base}/api/copy"))
+            .json(&serde_json::json!({ "source": renamed.was, "destination": renamed.now }))
+            .send()
+            .await
+            .map_err(send_failure)?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(OllamaModelError::UnexpectedStatus { status, body })
+    }
+
     /// Efficiency review item 5: unload every model the sidecar holds in
     /// memory, so the last account's prompt context (the KV cache) does not
     /// stay in RAM after a lock, a logout or a change of account. Ollama's
@@ -1509,6 +1612,8 @@ pub struct LocalTiming {
     /// reach it.
     pub load_ms: Option<u64>,
     pub generation_ms: Option<u64>,
+    /// The final line's figures, for the model's speed (items.id=1064 P1).
+    pub figures: OllamaFigures,
 }
 
 /// How a streamed local call ended. Holds reply text: never printed.
@@ -1584,6 +1689,7 @@ impl StreamedReply {
             let millis = |key: &str| v[key].as_u64().map(|ns| ns / 1_000_000);
             self.timing.load_ms = millis("load_duration");
             self.timing.generation_ms = millis("eval_duration");
+            self.timing.figures = OllamaFigures::from_done_line(&v);
             return Line::Done;
         }
         Line::More
@@ -1913,6 +2019,73 @@ mod tests {
         assert_eq!(reply.content, "Hello");
         assert_eq!(reply.prompt_token_count, 5);
         assert_eq!(reply.output_token_count, 2);
+    }
+
+    /// items.id=1064 P1: the final line's five figures come back with the
+    /// reply, from the whole-body call too.
+    #[tokio::test]
+    async fn generate_timed_returns_the_final_lines_figures() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let server = LoopbackServer::start(vec![ndjson(vec![
+            line(serde_json::json!({"model": "local-model", "response": "Hi", "done": false})),
+            line(
+                serde_json::json!({"model": "local-model", "response": "", "done": true,
+                "prompt_eval_count": 5, "prompt_eval_duration": 7_000_000u64,
+                "eval_count": 40, "eval_duration": 2_000_000_000u64,
+                "load_duration": 900_000_000u64}),
+            ),
+        ])]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        let (got, timing) = OllamaClient::new()
+            .generate_timed(&generate_request())
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert_eq!(got.expect("a reply").content, "Hi");
+        assert_eq!(
+            timing.figures,
+            crate::providers::model_speed::OllamaFigures {
+                eval_count: Some(40),
+                eval_duration_ns: Some(2_000_000_000),
+                prompt_eval_count: Some(5),
+                prompt_eval_duration_ns: Some(7_000_000),
+                load_duration_ns: Some(900_000_000),
+            }
+        );
+        assert_eq!(timing.load_ms, Some(900));
+    }
+
+    /// items.id=1064 P3: a run's client asks Ollama to keep the model loaded
+    /// for the run; a plain client sends no keep_alive (Ollama's default).
+    #[tokio::test]
+    async fn a_run_client_sends_its_keep_alive_and_a_plain_one_sends_none() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let done = || {
+            ndjson(vec![line(
+                serde_json::json!({"model": "local-model", "response": "ok",
+                "done": true, "eval_count": 1}),
+            )])
+        };
+        let server = LoopbackServer::start(vec![done(), done()]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+
+        OllamaClient::new()
+            .with_keep_alive(RUN_KEEP_ALIVE)
+            .generate(&generate_request())
+            .await
+            .unwrap();
+        OllamaClient::new()
+            .generate(&generate_request())
+            .await
+            .unwrap();
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        let sent = server.captured();
+        assert_eq!(sent[0].json()["keep_alive"], serde_json::json!("10m"));
+        assert!(sent[1].json().get("keep_alive").is_none());
     }
 
     /// items.id=1105: only the server's own load words, before any output,
@@ -3810,6 +3983,57 @@ mod tests {
         ] {
             assert!(!text.contains("SECRET-PLAN"), "{text}");
         }
+    }
+
+    // -- items.id=263: an answer in a fixed shape ----------------------------
+
+    /// generate_structured sends the shape as Ollama's `format` field beside the
+    /// prompt (thinking still off); plain generate sends no `format`. A reply cut
+    /// at the output budget says so, and a cancelled call ends with nothing.
+    #[tokio::test]
+    async fn generate_structured_sends_the_shape_and_says_when_cut() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let cut = ndjson(vec![
+            piece("{\"facts\": ["),
+            line(
+                serde_json::json!({"model": "local-model", "response": "", "done": true,
+                                    "done_reason": "length"}),
+            ),
+        ]);
+        let server = LoopbackServer::start(vec![a_reply(), a_reply(), cut]);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let client = OllamaClient::new();
+        let schema =
+            serde_json::json!({"type": "object", "properties": {"facts": {"type": "array"}}});
+
+        let shaped = client
+            .generate_structured(&generate_request(), &schema, &CancellationToken::new())
+            .await;
+        let plain = client.generate(&generate_request()).await;
+        let cut = client
+            .generate_structured(&generate_request(), &schema, &CancellationToken::new())
+            .await;
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let cancelled = client
+            .generate_structured(&generate_request(), &schema, &stopped)
+            .await;
+        crate::ollama_sidecar::force_trust_for_test(false);
+
+        assert_eq!(shaped.expect("a shaped reply").content, "ok");
+        assert_eq!(plain.expect("a plain reply").content, "ok");
+        assert_eq!(
+            cut.expect("a cut reply is still a reply").completion_status,
+            crate::providers::types::CompletionStatus::Truncated
+        );
+        assert!(cancelled.is_err(), "a cancelled call has no answer");
+        let sent = server.captured();
+        assert_eq!(sent.len(), 3, "the cancelled call sent nothing");
+        assert_eq!(sent[0].json()["format"], schema);
+        assert_eq!(sent[0].json()["think"], serde_json::json!(false));
+        assert!(sent[1].json().get("format").is_none(), "{}", sent[1].json());
+        assert_eq!(sent[2].json()["format"], schema);
     }
 
     /// Every inference payload in this file's code turns thinking off: each

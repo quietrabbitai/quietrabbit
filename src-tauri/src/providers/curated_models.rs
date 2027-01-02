@@ -20,13 +20,44 @@
 // needs an entry here; `seeded_local_model_rows_match_the_curated_set` fails
 // the build when they drift in either direction. items.id=578 (curating more
 // models) adds one line here per model. This list is deliberately NOT
-// `evaluation::RELEASE_1_MODELS`: that is an evaluation list, and tying the
+// `evaluation::release_1_models()`: that is an evaluation list, and tying the
 // trust boundary to it would widen the boundary whenever a model is added
 // for evaluation.
 
 /// Tags QR may pull. Exact match only; see the module comment.
-pub const CURATED_LOCAL_MODEL_TAGS: &[&str] =
-    &["llama3.2:3b", "llama3.1:8b", "qwen2.5:7b", "gemma4:12b"];
+pub const CURATED_LOCAL_MODEL_TAGS: &[&str] = &[
+    "llama3.2:3b",
+    "llama3.1:8b",
+    "qwen2.5:7b",
+    "gemma4:12b-it-q4_K_M",
+];
+
+/// A model QR now asks for under another of its names in Ollama's library.
+pub struct RenamedModel {
+    pub was: &'static str,
+    pub now: &'static str,
+}
+
+/// Models whose name changed while the model did not: the pin is the same, so
+/// a copy on disk under `was` is the model pinned under `now`. The start-up
+/// reconciliation gives that copy its new name, with no download
+/// (local_model_reconcile.rs). `was` stays the app's own name (is_compiled_name)
+/// and has no pin, so nothing runs under it and no account can add it.
+///
+/// gemma4:12b (items.id=1105): on a Mac with an Apple chip, Ollama fetches a
+/// second build under that name. See PINNED_MODEL_DIGESTS.
+pub const RENAMED_MODELS: &[RenamedModel] = &[RenamedModel {
+    was: "gemma4:12b",
+    now: "gemma4:12b-it-q4_K_M",
+}];
+
+/// The name QR uses today for a model named in an older record.
+pub fn current_name(tag: &str) -> &str {
+    RENAMED_MODELS
+        .iter()
+        .find(|r| r.was == tag)
+        .map_or(tag, |r| r.now)
+}
 
 /// The vision-OCR model ingestion runs (commands/ingest.rs). Not a curated
 /// chat model: no providers row, never routed to, never offered as one. It can
@@ -47,8 +78,24 @@ pub const SEARCH_MODEL_TAG: &str = "embeddinggemma:latest";
 /// different digest. QR checks it after a pull and before every generate or
 /// chat call, and refuses on any difference (fail closed).
 ///
-/// gemma4:12b (items.id=1105): the manifest digest of the round 1 pull, equal to
-/// what a second Ollama store listed for the tag on 2026-12-27.
+/// A SECOND BUILD FOR MACS (items.id=1105). One name in Ollama's library can
+/// hold several builds, and Ollama picks one by computer: a Mac with an Apple
+/// chip prefers an MLX build where there is one (manifest/manifest.go,
+/// runnerPreferences, 0.40.19). That build has another digest, so the app would
+/// download it whole and then refuse it. RULE: before a model is pinned here,
+/// check its name for a second Mac build. If it has one, pin a name that holds
+/// only the build whose digest is pinned (usually the one that spells out the
+/// quantization). The same check again when Ollama's pinned version changes.
+///
+/// State of each name, checked by Chat-PM on a Mac mini on 2027-01-01:
+/// - gemma4:12b has a second build (MLX, c7597fc90b86...), so it is not used.
+///   gemma4:12b-it-q4_K_M has the pinned digest in the registry, and a Mac asks
+///   for the pinned file under it. A full download on a Mac is not tested.
+/// - qwen2.5:7b, the search model and the image reader: a Mac asks for the
+///   pinned file. llama3.1:8b and llama3.2:3b: equal by digest.
+///
+/// gemma4:12b-it-q4_K_M: the digest is that of the round 1 pull under
+/// gemma4:12b, equal to what a second Ollama store listed on 2026-12-27.
 ///
 /// Values: sha256 of the manifest body served by registry.ollama.ai on
 /// 2026-12-14 (handoff 7 records). qwen2.5:7b was read from the registry
@@ -68,7 +115,7 @@ pub const PINNED_MODEL_DIGESTS: &[(&str, &str)] = &[
         "845dbda0ea48ed749caafd9e6037047aa19acfcfd82e704d7ca97d631a0b697e",
     ),
     (
-        "gemma4:12b",
+        "gemma4:12b-it-q4_K_M",
         "6114515d63c17436a7c0417d82820ac65ad643e2806c5a3c89cb62846436ed0b",
     ),
     (
@@ -90,12 +137,15 @@ pub fn pinned_digest(tag: &str) -> Option<&'static str> {
         .map(|(_, d)| *d)
 }
 
-/// Whether the app has a pin under `tag` in any spelling. Such a name is the
-/// app's own: an account's pin is never read for it (providers::pin_set).
+/// Whether the app has a pin under `tag` in any spelling, or had one before the
+/// model was renamed. Such a name is the app's own: an account's pin is never
+/// read for it (providers::pin_set).
 pub fn is_compiled_name(tag: &str) -> bool {
     PINNED_MODEL_DIGESTS
         .iter()
-        .any(|(t, _)| t.eq_ignore_ascii_case(tag))
+        .map(|(t, _)| *t)
+        .chain(RENAMED_MODELS.iter().map(|r| r.was))
+        .any(|t| t.eq_ignore_ascii_case(tag))
 }
 
 /// Whether the digest Ollama reports for an installed model is the pinned
@@ -159,6 +209,35 @@ mod tests {
         assert!(!digest_matches_pin("llama3.1:8b", pin));
         assert!(!digest_matches_pin("llama3.2:1b", pin), "no pin, no match");
         assert_eq!(pinned_digest("llama3.2:latest"), None);
+    }
+
+    /// items.id=1105: under gemma4:12b a Mac with an Apple chip downloads
+    /// another build than the pinned one, so QR asks for the name that holds
+    /// only the pinned one.
+    #[test]
+    fn the_writing_model_has_the_name_with_one_build() {
+        assert!(!is_curated_local_model_tag("gemma4:12b"));
+        assert_eq!(pinned_digest("gemma4:12b"), None, "nothing runs under it");
+        assert_eq!(
+            pinned_digest("gemma4:12b-it-q4_K_M"),
+            Some("6114515d63c17436a7c0417d82820ac65ad643e2806c5a3c89cb62846436ed0b")
+        );
+    }
+
+    /// A renamed model keeps its pin under the new name only, and the old name
+    /// stays the app's own.
+    #[test]
+    fn a_renamed_model_is_pinned_under_its_new_name_only() {
+        assert!(!RENAMED_MODELS.is_empty());
+        for r in RENAMED_MODELS {
+            assert!(pinned_digest(r.now).is_some(), "{}", r.now);
+            assert_eq!(pinned_digest(r.was), None, "{}", r.was);
+            assert!(!is_curated_local_model_tag(r.was), "{}", r.was);
+            assert!(is_compiled_name(&r.was.to_uppercase()), "{}", r.was);
+            assert_eq!(current_name(r.was), r.now);
+            assert_eq!(current_name(r.now), r.now);
+        }
+        assert_eq!(current_name("llama3.2:3b"), "llama3.2:3b");
     }
 
     /// items.id=1098: the search model is pulled and pinned, and is not a

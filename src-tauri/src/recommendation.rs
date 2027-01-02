@@ -601,6 +601,176 @@ pub fn recommend(profile: &HardwareProfile, catalog: &[Candidate]) -> ProviderRe
     }
 }
 
+// ---------------------------------------------------------------------------
+// What runs well on this computer (items.id=1064 P4)
+// ---------------------------------------------------------------------------
+//
+// For each local model the user could run: fast, usable, slow or too large,
+// from the user's MEASURED speed when there is one (providers::model_speed),
+// else ESTIMATED from the hardware with the same fit rule as above (a curated
+// row's min_vram and min_ram_class; an added model's file size, RAM needed about
+// size x 1.2, decisions.id=1001 D3, provisional). A measured speed always wins:
+// it is what this computer did. Pure, like recommend(). It picks nothing and
+// ranks nothing: it is a label for a screen.
+//
+// BANDS of a measured reply speed, tokens a second (built on recommendation,
+// items.id=1064 D-P4): fast from FAST_TOKENS_PER_S (faster than most people
+// read), usable from USABLE_TOKENS_PER_S (about reading pace), slow below.
+// Estimated: Comfortable is fast, Tight usable, a RAM-only fit slow, no fit
+// too large.
+
+/// A measured reply speed from here is fast.
+pub const FAST_TOKENS_PER_S: f64 = 20.0;
+/// A measured reply speed from here is usable; below it, slow.
+pub const USABLE_TOKENS_PER_S: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RunsWellBand {
+    Fast,
+    Usable,
+    Slow,
+    TooLarge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RunsWellBasis {
+    /// From this user's own runs on this computer.
+    Measured,
+    /// From the hardware and the model's requirement.
+    Estimated,
+    /// From an added model's file size only (provisional, decisions.id=1001 D3).
+    EstimatedFromSize,
+}
+
+/// One local model the user could run, as runs_well reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalModel {
+    /// A curated providers row (its candidate) and the tag it runs as.
+    Curated { candidate: Candidate, tag: String },
+    /// A model the user added, by name and file size.
+    Added { name: String, size_bytes: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Type)]
+pub struct RunsWell {
+    /// The provider id of a curated row, None for an added model.
+    pub provider_id: Option<String>,
+    /// The tag or name the model runs as.
+    pub model: String,
+    pub band: RunsWellBand,
+    pub basis: RunsWellBasis,
+    /// The measured median, whole tokens a second (Measured only).
+    pub tokens_per_second: Option<u32>,
+    /// Samples behind it (Measured only; at most 20).
+    pub samples: u32,
+    pub installed: bool,
+}
+
+fn band_of_fit(fit: Option<Fit>) -> RunsWellBand {
+    match fit {
+        Some(Fit::Comfortable) => RunsWellBand::Fast,
+        Some(Fit::Tight) => RunsWellBand::Usable,
+        Some(Fit::Slow) => RunsWellBand::Slow,
+        None => RunsWellBand::TooLarge,
+    }
+}
+
+/// The band of a measured median.
+pub fn band_of_speed(tokens_per_s: f64) -> RunsWellBand {
+    if tokens_per_s >= FAST_TOKENS_PER_S {
+        RunsWellBand::Fast
+    } else if tokens_per_s >= USABLE_TOKENS_PER_S {
+        RunsWellBand::Usable
+    } else {
+        RunsWellBand::Slow
+    }
+}
+
+/// Fit of an added model from its file size alone: RAM needed about size x 1.2
+/// (decimal MB, as the probe reads), on a usable GPU the same 1.5x comfort
+/// margin as the curated rule, else RAM.
+fn fit_from_size(profile: &HardwareProfile, size_bytes: u64) -> Option<Fit> {
+    let need_mb = u32::try_from(size_bytes.saturating_mul(6) / 5 / 1_000_000).unwrap_or(u32::MAX);
+    let gpu_vram = profile
+        .primary_gpu
+        .as_ref()
+        .filter(|g| g.usable_by_ollama == OllamaUsability::Usable)
+        .and_then(|g| g.vram_mb);
+    if let Some(vram) = gpu_vram {
+        if vram >= need_mb {
+            let comfortable = u64::from(vram) * COMFORT_DEN >= u64::from(need_mb) * COMFORT_NUM;
+            return Some(if comfortable {
+                Fit::Comfortable
+            } else {
+                Fit::Tight
+            });
+        }
+    }
+    (profile.ram_mb >= need_mb).then_some(Fit::Slow)
+}
+
+/// How a model of this file size would run here, estimated (EstimatedFromSize).
+pub fn band_from_size(profile: &HardwareProfile, size_bytes: u64) -> RunsWellBand {
+    band_of_fit(fit_from_size(profile, size_bytes))
+}
+
+/// See the section comment. `speeds` is by model name in lower case.
+pub fn runs_well(
+    profile: &HardwareProfile,
+    models: &[LocalModel],
+    speeds: &std::collections::HashMap<String, crate::providers::model_speed::SpeedSummary>,
+) -> Vec<RunsWell> {
+    models
+        .iter()
+        .map(|m| {
+            let (provider_id, model, installed, estimate) = match m {
+                LocalModel::Curated { candidate, tag } => (
+                    Some(candidate.provider_id.clone()),
+                    tag.clone(),
+                    candidate.installed,
+                    (
+                        band_of_fit(local_fit(profile, candidate)),
+                        RunsWellBasis::Estimated,
+                    ),
+                ),
+                LocalModel::Added { name, size_bytes } => (
+                    None,
+                    name.clone(),
+                    true,
+                    (
+                        band_from_size(profile, *size_bytes),
+                        RunsWellBasis::EstimatedFromSize,
+                    ),
+                ),
+            };
+            match speeds.get(&model.to_ascii_lowercase()) {
+                Some(s) => RunsWell {
+                    provider_id,
+                    model,
+                    band: band_of_speed(s.reply_median),
+                    basis: RunsWellBasis::Measured,
+                    tokens_per_second: Some(
+                        s.reply_median.round().clamp(0.0, f64::from(u32::MAX)) as u32
+                    ),
+                    samples: u32::try_from(s.samples).unwrap_or(u32::MAX),
+                    installed,
+                },
+                None => RunsWell {
+                    provider_id,
+                    model,
+                    band: estimate.0,
+                    basis: estimate.1,
+                    tokens_per_second: None,
+                    samples: 0,
+                    installed,
+                },
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1505,5 +1675,127 @@ mod tests {
         let mut reversed = cat.clone();
         reversed.reverse();
         assert_eq!(forward, recommend(&p, &reversed));
+    }
+
+    // -- items.id=1064 P4: what runs well on this computer -----------------------------
+
+    fn summary(median: f64, samples: usize) -> crate::providers::model_speed::SpeedSummary {
+        crate::providers::model_speed::SpeedSummary {
+            samples,
+            reply_median: median,
+            reply_low: median,
+            reply_high: median,
+            prompt_median: None,
+            load_ms: None,
+        }
+    }
+
+    fn curated(id: &str, tag: &str, ram: RamClass, vram_mb: u32) -> LocalModel {
+        LocalModel::Curated {
+            candidate: local(id, None, ram, vram_mb),
+            tag: tag.into(),
+        }
+    }
+
+    #[test]
+    fn a_measured_speed_decides_the_band_and_wins_over_the_hardware() {
+        let p = profile(
+            64_000,
+            Some(gpu(OllamaUsability::Usable, Some(24_000), false)),
+        );
+        let models = [
+            curated("p-a", "m-a:1b", RamClass::Low, 4),
+            curated("p-b", "m-b:1b", RamClass::Low, 4),
+            curated("p-c", "m-c:1b", RamClass::Low, 4),
+        ];
+        let speeds = std::collections::HashMap::from([
+            ("m-a:1b".to_owned(), summary(FAST_TOKENS_PER_S, 3)),
+            ("m-b:1b".to_owned(), summary(FAST_TOKENS_PER_S - 0.01, 3)),
+            ("m-c:1b".to_owned(), summary(USABLE_TOKENS_PER_S - 0.01, 20)),
+        ]);
+        let got = runs_well(&p, &models, &speeds);
+        let bands: Vec<_> = got.iter().map(|r| (r.band, r.basis)).collect();
+        assert_eq!(
+            bands,
+            [
+                (RunsWellBand::Fast, RunsWellBasis::Measured),
+                (RunsWellBand::Usable, RunsWellBasis::Measured),
+                (RunsWellBand::Slow, RunsWellBasis::Measured),
+            ],
+            "a comfortable GPU fit does not hide a measured slow speed"
+        );
+        assert_eq!(got[0].tokens_per_second, Some(20));
+        assert_eq!(got[2].samples, 20);
+        assert_eq!(got[0].provider_id.as_deref(), Some("p-a"));
+    }
+
+    #[test]
+    fn without_a_speed_the_band_is_estimated_from_the_hardware_fit() {
+        let gpu8 = profile(
+            16_000,
+            Some(gpu(OllamaUsability::Usable, Some(8_000), false)),
+        );
+        let cpu = profile(16_000, None);
+        let tiny = profile(4_000, None);
+        let comfortable = curated("p", "m:1b", RamClass::Medium, 4_000);
+        let tight = curated("p", "m:1b", RamClass::Medium, 7_000);
+        let none = std::collections::HashMap::new();
+        let band = |p: &HardwareProfile, m: &LocalModel| {
+            let r = runs_well(p, std::slice::from_ref(m), &none).remove(0);
+            assert_eq!(r.basis, RunsWellBasis::Estimated);
+            assert_eq!(r.tokens_per_second, None);
+            r.band
+        };
+        assert_eq!(band(&gpu8, &comfortable), RunsWellBand::Fast);
+        assert_eq!(band(&gpu8, &tight), RunsWellBand::Usable);
+        assert_eq!(band(&cpu, &comfortable), RunsWellBand::Slow);
+        assert_eq!(band(&tiny, &comfortable), RunsWellBand::TooLarge);
+    }
+
+    #[test]
+    fn an_added_model_is_estimated_from_its_size_and_found_by_any_spelling() {
+        let added = |size_bytes| LocalModel::Added {
+            name: "Some-Model:7B".into(),
+            size_bytes,
+        };
+        let gpu = profile(
+            32_000,
+            Some(gpu(OllamaUsability::Usable, Some(12_000), false)),
+        );
+        let none = std::collections::HashMap::new();
+        let one = |p: &HardwareProfile, m: LocalModel, s| runs_well(p, &[m], s).remove(0);
+        // 5 GB needs about 6 GB: 12 GB is comfortable (1.5x and more).
+        let r = one(&gpu, added(5_000_000_000), &none);
+        assert_eq!(
+            (r.band, r.basis),
+            (RunsWellBand::Fast, RunsWellBasis::EstimatedFromSize)
+        );
+        assert!(r.provider_id.is_none() && r.installed);
+        // 9 GB needs about 10.8 GB: it fits the GPU, but tight.
+        assert_eq!(
+            one(&gpu, added(9_000_000_000), &none).band,
+            RunsWellBand::Usable
+        );
+        // 20 GB needs 24 GB: not the GPU, the 32 GB of RAM.
+        assert_eq!(
+            one(&gpu, added(20_000_000_000), &none).band,
+            RunsWellBand::Slow
+        );
+        // 30 GB needs 36 GB: too large.
+        assert_eq!(
+            one(&gpu, added(30_000_000_000), &none).band,
+            RunsWellBand::TooLarge
+        );
+        assert_eq!(
+            one(&gpu, added(u64::MAX), &none).band,
+            RunsWellBand::TooLarge
+        );
+        let speeds =
+            std::collections::HashMap::from([("some-model:7b".to_owned(), summary(9.0, 1))]);
+        let r = one(&gpu, added(30_000_000_000), &speeds);
+        assert_eq!(
+            (r.band, r.basis),
+            (RunsWellBand::Usable, RunsWellBasis::Measured)
+        );
     }
 }

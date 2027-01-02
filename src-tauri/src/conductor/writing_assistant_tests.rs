@@ -25,7 +25,7 @@ use crate::conductor::model_block::document_type::registry;
 use crate::conductor::run_settings::{reexpand, resolve, LaunchResolution, StoredAnswers};
 use crate::conductor::seeding::seed_pass;
 use crate::conductor::store_writer::{run_store_op, Collection, Entities, WriterContext};
-use crate::conductor::tokens::ActionDefinition;
+use crate::conductor::tokens::{ActionDefinition, WritingModel};
 use crate::conductor::types::{TaskStep, TaskTrack};
 use crate::persistence::output_store::open_outputs_db;
 use crate::persistence::pass_artifact_store::{self, ArtifactKind};
@@ -655,13 +655,66 @@ async fn only_the_first_draft_rows_read_the_conversation_after_the_brief() {
     .await;
 }
 
+/// Rider of 2026-12-25 on items.id=902: a run of a letter, an email or a note whose
+/// stored answer is "section by section" runs as the default mode, whichever wording of
+/// the document types the run uses.
+#[tokio::test]
+async fn a_letter_never_runs_section_by_section() {
+    sandbox(async {
+        let p = pool().await;
+        let reg = registry().unwrap();
+        let config = read_validated(&p, FOCUS, reg).await.unwrap();
+        let profile = &crate::conductor::writing_profile::profiles()[0];
+        let other = crate::conductor::writing_profile::registry_for(Some(profile)).unwrap();
+        for types in [reg, other] {
+            let mut sections = Vec::new();
+            for t in &types.types {
+                let stored: StoredAnswers = [
+                    ("launch_mode".to_owned(), "high".to_owned()),
+                    ("document_type".to_owned(), t.id.clone()),
+                ]
+                .into_iter()
+                .collect();
+                let r = resolve(config.as_ref(), &stored, None, types).unwrap();
+                let mode = r.resolution.mode.clone().unwrap();
+                assert_eq!(r.resolution.values["launch_mode"], mode);
+                assert_eq!(
+                    r.mode_envelope.as_ref(),
+                    config.as_ref().unwrap().mode_profile(&mode)
+                );
+                match mode.as_str() {
+                    "high" => sections.push(t.id.as_str()),
+                    other => assert_eq!(other, "medium", "{}", t.id),
+                }
+            }
+            assert_eq!(sections, ["essay_section", "creative_story"]);
+        }
+        // Nor does the run plan name it as another way to write one.
+        for (doc, offered) in [("cover_letter", false), ("essay_section", true)] {
+            let (def, launch) = wa_for(&p, "medium", doc).await;
+            let paths = crate::conductor::lifecycle::composition_paths(&def.steps).unwrap();
+            let others = crate::conductor::run_plan::mode_alternatives(
+                &def,
+                &paths,
+                &launch,
+                config.as_ref().unwrap(),
+                reg,
+                crate::conductor::tokens::ExternalAccess::AnonymousRequired,
+            );
+            let named = others.iter().any(|m| m.mode_option_id == "high");
+            assert_eq!(named, offered, "{doc}");
+        }
+    })
+    .await;
+}
+
 /// items.id=906: in high mode each section draft reads the user's messages too, under
 /// a label that keeps it to its own point, and its check takes them as allowed text.
 #[tokio::test]
 async fn a_correction_reaches_each_section_of_a_high_mode_draft() {
     sandbox(async {
         let p = pool().await;
-        let (def, launch) = wa_for(&p, "high", "personal_note").await;
+        let (def, launch) = wa_for(&p, "high", "essay_section").await;
         let chat = "chat-high-correct";
         run_pass(&def, &launch, chat, "r1", "Thank Ana", &clean_model).await;
         let conversation = "User: Thank Ana\nAssistant: The list.\nUser: 14 people came\n";
@@ -1396,9 +1449,37 @@ async fn the_profile_puts_every_model_row_on_its_model() {
                 assert!(!models(&with).is_empty());
                 assert!(models(&with)
                     .iter()
-                    .all(|m| m.as_deref() == Some("gemma4:12b")));
+                    .all(|m| m.as_deref() == Some("gemma4:12b-it-q4_K_M")));
                 let (without, _) = wa_for(&p, mode, &t.id).await;
                 assert!(models(&without).iter().all(Option::is_none));
+                // items.id=902: and so does every ordinary row that calls a model.
+                let writes = |s: &&ActionDefinition| {
+                    s.store_op.is_none() && (s.block_stable_id.is_none() || s.requirement.is_some())
+                };
+                assert!(with
+                    .steps
+                    .iter()
+                    .filter(writes)
+                    .all(|s| s.own_local_model() == models(&with)[0].as_deref()));
+                assert!(without.steps.iter().all(|s| s.own_local_model().is_none()));
+                let asking: Vec<&str> = without
+                    .steps
+                    .iter()
+                    .filter(|s| s.writing_model != WritingModel::NotAsked)
+                    .map(|s| s.action_id.as_str())
+                    .collect();
+                assert_eq!(
+                    asking,
+                    [
+                        "brief_ask_purpose",
+                        "brief_ask_recipient",
+                        "brief_ask_points",
+                        "brief_ask_both",
+                        "brief_retry",
+                        "section_too_long",
+                        "section_none"
+                    ]
+                );
             }
         }
     })
@@ -1593,7 +1674,7 @@ async fn every_mode_and_type_plans_on_the_writing_model() {
                 for step in &plan.steps {
                     assert!(
                         matches!(&step.answer, ResolverAnswer::Selected { model_id, .. }
-                            if model_id == "gemma4:12b"),
+                            if model_id == "gemma4:12b-it-q4_K_M"),
                         "{at} {}: {:?}",
                         step.action_id,
                         step.answer
@@ -1614,6 +1695,138 @@ async fn every_mode_and_type_plans_on_the_writing_model() {
                 );
             }
         }
+    })
+    .await;
+}
+
+/// items.id=905 series B part 2 (task 202): a chat that chose the Persona's custom
+/// type runs as its base with the custom type's settings. The run's document type,
+/// and the launch value seeded under document_type, are the base, so the resolver
+/// finds the base's profile (the items.id=896 rider: a custom type used to resolve to
+/// no profile and park as TooWeak); the settings in force are the custom type's, and
+/// the fields it kept ride on the resolution. A stored custom id with no custom type
+/// (deleted) is a stale answer, and no saved adjustment is read for a custom type.
+#[tokio::test]
+async fn a_chat_that_chose_a_custom_type_runs_as_its_base_with_its_settings() {
+    use crate::conductor::model_block::document_type::{Latitude, SenderField, SettingsPatch};
+    use crate::conductor::run_settings::{resolve_with_custom, ResolveError};
+    use crate::persistence::custom_document_type_store::{build, NewCustomType};
+    sandbox(async {
+        let p = pool().await;
+        let reg = registry().unwrap();
+        let config = read_validated(&p, FOCUS, reg).await.unwrap();
+        let base = reg.document_type("cover_letter").unwrap();
+        let mut settings = base.settings.clone();
+        settings.tone = "neutral".to_owned();
+        settings.latitude = Latitude::Strict;
+        let custom = build(
+            reg,
+            &NewCustomType {
+                base_id: "cover_letter",
+                name: "Plain cover letter",
+                settings: settings.clone(),
+                context_fields: vec!["job_title".to_owned()],
+                sender: vec![SenderField::Name],
+            },
+            "c_0123456789ab",
+        )
+        .unwrap();
+        let stored: StoredAnswers = [
+            ("launch_mode".to_owned(), "medium".to_owned()),
+            ("document_type".to_owned(), custom.id.clone()),
+        ]
+        .into_iter()
+        .collect();
+        // A saved adjustment of the base is not a layer of a custom type.
+        let saved = SettingsPatch {
+            tone: Some("warm".to_owned()),
+            ..Default::default()
+        };
+        let resolved =
+            resolve_with_custom(config.as_ref(), &stored, Some(&saved), reg, Some(&custom))
+                .unwrap();
+        let launch = &resolved.resolution;
+        assert_eq!(launch.document_type.as_deref(), Some("cover_letter"));
+        assert_eq!(
+            launch.values.get("document_type").map(String::as_str),
+            Some("cover_letter"),
+            "the seeded value is the base"
+        );
+        assert_eq!(launch.settings.as_ref(), Some(&settings));
+        let kept = launch.custom.as_ref().expect("the custom type rides along");
+        assert_eq!(kept.id, custom.id);
+        assert_eq!(kept.context_fields, vec!["job_title".to_owned()]);
+        assert_eq!(kept.sender, vec![SenderField::Name]);
+        assert_eq!(
+            crate::conductor::model_resolver::profile_for_document_type(
+                launch.values["document_type"].as_str(),
+                reg,
+                &[]
+            )
+            .as_deref(),
+            Some("cover_letter")
+        );
+        // The Writing Assistant re-expands with it.
+        let mut def = load_focus_definition_from_db(&p, FOCUS)
+            .await
+            .unwrap()
+            .unwrap();
+        reexpand(&mut def, &resolved, None).unwrap();
+
+        // The custom id with no custom type (deleted), or with the plain resolve: stale.
+        for got in [
+            resolve_with_custom(config.as_ref(), &stored, None, reg, None),
+            resolve(config.as_ref(), &stored, None, reg),
+        ] {
+            assert!(
+                matches!(got, Err(ResolveError::StaleAnswer { .. })),
+                "{got:?}"
+            );
+        }
+    })
+    .await;
+}
+
+/// items.id=1064 P3, Jason's D2 (b): with the writing profile every model step runs
+/// on one model, so each keeps it loaded for the next one and the run's last model
+/// step keeps nothing; a step with no model keeps nothing; a next step of another
+/// model keeps nothing.
+#[tokio::test]
+async fn only_a_step_followed_by_a_step_of_its_model_keeps_it_loaded() {
+    use crate::conductor::lifecycle::next_model_step_is_the_same;
+    sandbox(async {
+        let p = pool().await;
+        put_computer(&p, 8589).await;
+        set_model(&p, "installed", true).await;
+        let def = wa_with_profile(&p, "high", "cover_letter").await;
+        let model_steps: Vec<usize> = def
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.requirement.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        assert!(model_steps.len() >= 2, "{model_steps:?}");
+        let last = *model_steps.last().unwrap();
+        for &i in &model_steps {
+            assert_eq!(
+                next_model_step_is_the_same(&def.steps, i),
+                i != last,
+                "step {i} of {model_steps:?}"
+            );
+        }
+        for (i, s) in def.steps.iter().enumerate() {
+            if s.requirement.is_none() {
+                assert!(!next_model_step_is_the_same(&def.steps, i), "step {i}");
+            }
+        }
+        let mut steps = def.steps.clone();
+        steps[model_steps[1]]
+            .requirement
+            .as_mut()
+            .unwrap()
+            .local_model = Some("llama3.1:8b".to_owned());
+        assert!(!next_model_step_is_the_same(&steps, model_steps[0]));
     })
     .await;
 }

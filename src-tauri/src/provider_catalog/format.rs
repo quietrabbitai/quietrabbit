@@ -41,6 +41,9 @@ pub const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 pub const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
 /// The shared.db schema version that has model_capabilities (shared_045.sql).
 pub const CAPABILITIES_MIN_SCHEMA: u32 = 45;
+/// The shared.db schema version that has provider_models.replaces
+/// (shared_062.sql, items.id=1085 U5).
+pub const REPLACES_MIN_SCHEMA: u32 = 62;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +192,11 @@ pub struct ModelUpdate {
     /// Absent = unchanged, `null` = clear, a date = set.
     #[serde(default, deserialize_with = "double_option")]
     pub retires_at: Option<Option<String>>,
+    /// items.id=1085 U5: the model_id of the one older model of this provider
+    /// that this model replaces, from the vendor's own statement. Absent =
+    /// unchanged, `null` = clear, an id = set.
+    #[serde(default, deserialize_with = "double_option")]
+    pub replaces: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -222,6 +230,17 @@ pub struct NewModel {
     /// `active` (the default) or `deprecated`. A new model cannot be retired.
     pub status: Option<StatusDoc>,
     pub retires_at: Option<String>,
+    /// items.id=1085 U5: see ModelUpdate::replaces.
+    pub replaces: Option<String>,
+}
+
+impl CatalogDoc {
+    /// Whether any entry names a model it replaces (the document then needs
+    /// REPLACES_MIN_SCHEMA).
+    pub fn names_replaces(&self) -> bool {
+        self.models.iter().any(|m| m.replaces.is_some())
+            || self.new_models.iter().any(|n| n.replaces.is_some())
+    }
 }
 
 /// Parse a manifest. Call only on bytes whose signature has verified.

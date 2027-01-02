@@ -87,6 +87,7 @@ pub(crate) fn step(id: &str) -> ActionDefinition {
         store_op: None,
         and_guards: Vec::new(),
         requirement: None,
+        writing_model: crate::conductor::tokens::WritingModel::NotAsked,
     }
 }
 
@@ -150,6 +151,7 @@ pub(crate) fn launch(mode: Option<&str>) -> LaunchResolution {
         mode: mode.map(str::to_owned),
         document_type: None,
         settings: None,
+        custom: None,
     }
 }
 
@@ -1252,7 +1254,7 @@ fn no_model_or_provider_id_is_named_in_the_plan() {
         .map(|t| (*t).to_owned())
         .collect();
     ids.extend(
-        crate::providers::evaluation::RELEASE_1_MODELS
+        crate::providers::evaluation::release_1_models()
             .iter()
             .map(|t| (*t).to_owned()),
     );

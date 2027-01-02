@@ -36,7 +36,7 @@ pub(crate) const SEARCHABLE: &str = "c.persona_id = ? AND c.archived_at IS NULL 
 /// The columns of a hit, over `messages m JOIN chats c`.
 pub(crate) const HIT_COLUMNS: &str = "m.id AS message_id, m.sender, m.content, \
      m.created_at AS message_created_at, c.id, c.persona_id, c.context_key, c.title, \
-     c.archived_at, c.created_at, c.last_message_at";
+     c.archived_at, c.created_at, c.last_message_at, c.focus_id";
 
 pub(crate) fn row_to_found(r: &sqlx::sqlite::SqliteRow) -> Result<FoundMessage, sqlx::Error> {
     Ok(FoundMessage {
@@ -48,6 +48,7 @@ pub(crate) fn row_to_found(r: &sqlx::sqlite::SqliteRow) -> Result<FoundMessage, 
             archived_at: r.try_get("archived_at")?,
             created_at: r.try_get("created_at")?,
             last_message_at: r.try_get("last_message_at")?,
+            focus_id: r.try_get("focus_id")?,
         },
         message_id: r.try_get("message_id")?,
         sender: r.try_get("sender")?,

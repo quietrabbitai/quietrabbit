@@ -328,10 +328,9 @@ pub(crate) fn ocr_generate_options() -> GenerateOptions {
 }
 
 /// One image through the image reader; only image_text.rs calls it
-/// (items.id=1090). `Ok(None)` is an image with no text. Mirrors
-/// conductor/extract.rs's extract_candidates: a plain async fn against a named
-/// model constant, calling OllamaClient::generate() directly, outside the
-/// Focus-run/StepExecutor pipeline.
+/// (items.id=1090). `Ok(None)` is an image with no text. A plain async fn
+/// against a named model constant, calling OllamaClient::generate() directly,
+/// outside the Focus-run/StepExecutor pipeline.
 pub(crate) async fn ocr_image_text(
     client: &OllamaClient,
     bytes: &[u8],

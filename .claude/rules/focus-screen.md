@@ -2,12 +2,34 @@
 paths:
   - "frontend/src/focusScreen/**"
   - "frontend/src/focusTools/**"
+  - "frontend/src/navShell/CloudChatAccessPane.tsx"
+  - "frontend/src/navShell/unsentChat.ts"
+  - "src-tauri/schema/messages_013.sql"
+  - "src-tauri/src/commands/chat_focus_tests.rs"
 ---
 
 ## The generic Focus screen (items.id=902, FOCUS_SCREEN_DESIGN_ITEM506_20261114, PLAN_902)
-PARTLY BUILT. What exists is the data and the pure logic the screen needs; the screen itself
-(the dock region, the selector row, launch questions, settings summary and panel, the plan state,
-the trail and the needs-you tray frame, PLAN_902 steps 5 to 10 and 12) is not built yet.
+PARTLY BUILT. Writing Assistant opens, runs and reopens in the chat pane (task 237, below). The
+rest of the designed screen (the dock region, the selector row, the settings summary and panel, the
+plan state, the trail and the needs-you tray frame) is not built yet.
+- A CHAT BELONGS TO ONE FOCUS (messages_013.sql, chats.focus_id; NULL is plain chat). The row is made
+  with the first reply (finalize_chat_reply) or at sign-in for a cut-off chat (file_unlisted_chats);
+  both take the Focus of the chat's run. While a chat has no row, its first run decides. send_message
+  refuses another Focus with chat_focus_mismatch before the turn is saved (refuse_other_focus).
+- THE WAY IN (decisions.id=1051 point 5): focusScreen/NewChatMenu.tsx, "New chat". It offers Chat and
+  each Focus that is in FOCUSES_WITH_A_SCREEN (focusChat.ts) AND in the Persona. A new Focus screen
+  starts by adding its id there.
+- SET-UP (D3): FocusSetUp.tsx asks the Focus's first asked choice question and nothing else; words and
+  options are shipped data. Nothing is preselected. What is asked follows from get_launch_state: no
+  stored answer, or a stale one, asks (also in an old chat whose answers the 30-day sweep took). A
+  one-time chat goes on with the defaults. run_change is always null here.
+- NOTHING IS SENT UNDER A DEFAULT NOBODY CHOSE: while the question stands, loads or could not be read,
+  ChatPane gets sendBlocked (no message box, and handleSend returns first). The question is shown
+  inside ChatPane, after its messages.
+- CloudChatAccessPane never hides, keys or unmounts ChatPane for a Focus: it holds crisis resources
+  (decisions.id=607), the copy review's window and refused texts on their way back to the box.
+- "Change" shows only while ChatPane reports the chat fresh (read, empty, nothing being sent, no plan
+  chooser open).
 - BUILT, backend: get_focus_tool_panels (the tools slot data, launch-questions.md "FOCUS TOOLS
   SLOT"), get_document_settings (launch-questions.md "DOCUMENT SETTINGS READ"), the run_change
   clear contract (a submit with run_change null removes the stored change, design D3 A) and

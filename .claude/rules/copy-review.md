@@ -55,5 +55,5 @@ paths:
 - NOT REVIEWED, ON PURPOSE (Jason): the device library's Edit and Rename boxes (inputs; opened to
   edit that detail); web search text; the review window's originals. UNSELECTABLE instead: collapsed
   chat snippet, chat titles, Board topic names, Library document names, past-chat search.
-- The creation-time output scan (lifecycle.rs output()) still runs and nothing reads its pg_scan_*
-  columns to decide anything; items.id=1086 removes it. Export is not this review.
+- There is no scan when an output is saved (items.id=1086); the outputs.pg_scan_* columns stay, unused.
+  Export is not this review.

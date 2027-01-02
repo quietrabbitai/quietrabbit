@@ -6,7 +6,10 @@
 /// Local models that passed the 60-message calibration
 /// (tests/fixtures/web_search_calibration.json) with `PROMPT`. Add a model only
 /// after it passes: at least 80% of searches found, at most 10% false cards.
-pub const CALIBRATED_MODELS: &[&str] = &["llama3.1:8b"];
+/// The list is in the shipped model file (items.id=753).
+pub fn calibrated_models() -> &'static [String] {
+    crate::providers::local_models::bundled().map_or(&[], |m| &m.web_search_calibrated)
+}
 
 /// A longer latest message is a paste, not a request: no detection. Earlier
 /// messages are cut to this length, so a paste among them cannot push the
@@ -47,7 +50,10 @@ pub fn detection_model(model_id: Option<&str>, provider_id: Option<&str>) -> Opt
         return None;
     }
     let model_id = model_id?;
-    CALIBRATED_MODELS.iter().find(|m| **m == model_id).copied()
+    calibrated_models()
+        .iter()
+        .find(|m| *m == model_id)
+        .map(String::as_str)
 }
 
 /// The prompt for `user_turns` (oldest first, the latest last). None when there

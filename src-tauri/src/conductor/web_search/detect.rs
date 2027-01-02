@@ -46,6 +46,24 @@ pub fn search_allowed(ceiling: Option<ExternalAccess>) -> bool {
     matches!(ceiling, Some(c) if c != ExternalAccess::LocalOnly)
 }
 
+/// The line in place of a search that the ceiling does not allow, or None when it
+/// does. A ceiling that cannot be read stops the search too, and says so: nobody
+/// knows then whether searches are off (items.id=580 with 400).
+pub fn held_back(ceiling: Option<ExternalAccess>) -> Option<Notice> {
+    match ceiling {
+        _ if search_allowed(ceiling) => None,
+        None => Some(Notice::SettingUnreadable),
+        Some(_) => Some(Notice::LocalOnly),
+    }
+}
+
+/// The two values FOCUS_ID's setting can take, strictest first: searches are not
+/// offered, or they are. The Focus's own model always runs on this computer, so this
+/// is all its stored value decides (items.id=580 with 400). Held to search_allowed by
+/// a test.
+pub const OFFER_VALUES: [ExternalAccess; 2] =
+    [ExternalAccess::LocalOnly, ExternalAccess::AnonymousRequired];
+
 /// The check of one drafted or edited search, as the card it becomes.
 pub async fn card_for(
     query: &str,
@@ -75,8 +93,8 @@ pub async fn propose(
     let model_id = intent::detection_model(reply_model.0, reply_model.1)?;
     let prompt = intent::build_prompt(user_turns)?;
     let query = intent::parse(&model.ask(model_id, prompt).await?)?;
-    if !search_allowed(sources.ceiling().await) {
-        return Some(Card::Notice(Notice::LocalOnly));
+    if let Some(notice) = held_back(sources.ceiling().await) {
+        return Some(Card::Notice(notice));
     }
     Some(card_for(&query, false, sources, classifier).await)
 }
@@ -303,11 +321,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn local_only_and_an_unreadable_ceiling_say_one_line() {
-        for ceiling in [Some(ExternalAccess::LocalOnly), None] {
+    async fn local_only_and_an_unreadable_ceiling_each_say_their_own_line() {
+        for (ceiling, notice) in [
+            (Some(ExternalAccess::LocalOnly), Notice::LocalOnly),
+            (None, Notice::SettingUnreadable),
+        ] {
             let sources = Fixed { ceiling, ..open() };
             let card = run(&Model::says("SEARCH: x y"), &sources, REPLY).await;
-            assert_eq!(card, Some(Card::Notice(Notice::LocalOnly)));
+            assert_eq!(card, Some(Card::Notice(notice)));
         }
     }
 

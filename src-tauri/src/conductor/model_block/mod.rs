@@ -434,6 +434,7 @@ pub(crate) fn finish(
             rewrites: built.rewrites,
             local_model: None,
         }),
+        writing_model: crate::conductor::tokens::WritingModel::NotAsked,
     })
 }
 

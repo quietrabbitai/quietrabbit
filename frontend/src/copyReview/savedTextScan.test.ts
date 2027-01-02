@@ -121,6 +121,8 @@ const NO_SAVED_TEXT = [
   'cloudChatAccess/PopupHitLayer.tsx',
   'copyReview/CopyReviewModal.tsx',
   'copyReview/CopyReviewNotice.tsx',
+  'focusScreen/FocusSetUp.tsx', // a shipped question and its options
+  'focusScreen/NewChatMenu.tsx',
   'focusTools/FocusToolsSlot.tsx',
   'library/BroughtIntoView.tsx',
   'library/ExportPanel.tsx',
@@ -139,6 +141,7 @@ const NO_SAVED_TEXT = [
   'navShell/PersonaHub.tsx',
   'navShell/PhraseReminder.tsx',
   'navShell/WorkspaceShell.tsx',
+  'navShell/YourFocuses.tsx', // Focus names
   'runPlan/PlanApprovedChip.tsx',
   'runPlan/RunStopNotice.tsx',
   'runPlan/StrategyChooser.tsx',

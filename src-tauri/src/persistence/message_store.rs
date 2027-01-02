@@ -640,6 +640,25 @@ pub async fn find_assistant_message_by_focus_run_id(
     }
 }
 
+/// The run ids of the reply rows nothing was written to (items.id=1105): still to
+/// come while the run works, and never to come when the app closed during it. The
+/// newest first, as an open chat may be waiting for it.
+pub async fn runs_with_an_empty_reply(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+) -> Result<Vec<String>, MessageStoreError> {
+    let mut conn = open_messages_db(user_id, persona_id, key_hex).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT focus_run_id FROM messages
+         WHERE sender = 'assistant' AND content = '' AND is_error = 0
+           AND reply_status = 'complete' AND focus_run_id IS NOT NULL
+         ORDER BY created_at DESC",
+    )
+    .fetch_all(&mut conn)
+    .await?)
+}
+
 // ---------------------------------------------------------------------------
 // Update
 // ---------------------------------------------------------------------------
@@ -734,6 +753,30 @@ pub async fn set_reply_outcome(
         }
     };
 
+    Ok(done.rows_affected() > 0)
+}
+
+/// items.id=1105: what a stopped run was already paid for, kept on its reply row
+/// as `cancelled`. Unlike set_reply_outcome it also replaces a failure text: a
+/// resumed run's row may hold the one of its earlier end. Returns false when the
+/// run owns no assistant message.
+pub async fn keep_paid_text(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    focus_run_id: &str,
+    text: &str,
+) -> Result<bool, MessageStoreError> {
+    let mut conn = open_messages_db(user_id, persona_id, key_hex).await?;
+    let done = sqlx::query(
+        "UPDATE messages SET content = ?, reply_status = ?, is_error = 0
+         WHERE focus_run_id = ? AND sender = 'assistant'",
+    )
+    .bind(text)
+    .bind(ReplyStatus::Cancelled.as_str())
+    .bind(focus_run_id)
+    .execute(&mut conn)
+    .await?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -1283,7 +1326,7 @@ mod tests {
         }
         assert_eq!(
             messages_applied_versions(&mut conn).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13]
         );
 
         // Every old row loads through the real read path, other columns intact.
@@ -1354,7 +1397,7 @@ mod tests {
         assert!(!cols.contains(&"reviewed_at_risk_rating".to_owned()));
         assert_eq!(
             messages_applied_versions(&mut conn).await,
-            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13]
         );
         conn.close().await.expect("close must succeed");
 
@@ -1365,7 +1408,7 @@ mod tests {
             assert_eq!(messages_columns(&mut conn).await, cols);
             assert_eq!(
                 messages_applied_versions(&mut conn).await,
-                vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12]
+                vec![1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13]
             );
             conn.close().await.expect("close must succeed");
         }

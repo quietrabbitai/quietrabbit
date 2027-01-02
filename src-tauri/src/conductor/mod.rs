@@ -19,6 +19,7 @@ pub mod crisis;
 pub mod declared_inputs;
 pub mod device_fields;
 pub mod device_seeding;
+pub mod document_preview;
 pub mod document_raise;
 pub mod draft_check;
 #[cfg(test)]
@@ -32,6 +33,7 @@ pub mod fact_check;
 pub mod fact_check_answer;
 pub mod fact_check_apply;
 pub mod fact_check_chat;
+pub mod facts;
 pub mod failure;
 pub mod focus_dev;
 pub mod focus_display;
@@ -68,6 +70,7 @@ pub mod reentry;
 pub mod resume_pin;
 pub mod resume_staleness;
 pub(crate) mod routing_tier_yaml;
+pub mod run_duration;
 pub mod run_park;
 pub mod run_plan;
 pub mod run_retention;
@@ -85,8 +88,6 @@ pub mod step_treatment;
 pub mod store_op;
 #[cfg(test)]
 mod store_op_tests;
-#[cfg(test)]
-mod store_seed_tests;
 pub mod store_writer;
 pub mod taint;
 #[cfg(test)]

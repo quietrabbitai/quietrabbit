@@ -13,9 +13,12 @@
 //   marked installed: marked not installed. This covers a model removed
 //   outside QR, which nothing else ever corrected.
 //
+// items.id=1105: before that, a model QR renamed (curated_models::RENAMED_MODELS)
+// gets its new name on disk (carry_renamed), so nobody downloads it twice.
+//
 // What it never does: touch `qr_disabled_by_user` (the user's "keep the files,
-// stop using it" choice), delete or pull anything, or change anything when the
-// sidecar is not trusted or its list cannot be read. The writes go through the
+// stop using it" choice), remove a model's files, pull anything, or change
+// anything when the sidecar is not trusted or its list cannot be read. The writes go through the
 // two install-state setters the install and delete paths already use, under
 // `ollama_install::MODEL_STATE_LOCK`, so an install or delete in flight cannot
 // interleave with the read and the writes. Each change is logged.
@@ -145,6 +148,70 @@ async fn apply(pool: &sqlx::SqlitePool, flips: Vec<Flip>) -> ReconcileOutcome {
     ReconcileOutcome::Applied { changed, failed }
 }
 
+/// items.id=1105: gives a renamed model that is on disk under its old name the
+/// new one. Returns whether the sidecar's list may have changed.
+///
+/// Only a copy whose digest under the old name is the pin is carried: it is the
+/// same model, byte for byte. The old name is removed once the new one shows
+/// the pinned digest and never before, so a failure at any point leaves the old
+/// name, and the next start tries again. Removing a name leaves the files that
+/// another name holds (Ollama 0.40.19, manifest.RemoveNamed). A copy under the
+/// old name with any other digest is left alone.
+async fn carry_renamed(client: &OllamaClient, tags: &[TagEntry]) -> bool {
+    let mut touched = false;
+    for r in curated_models::RENAMED_MODELS {
+        let is_the_model = tags.iter().any(|t| {
+            t.name == r.was
+                && t.digest
+                    .as_deref()
+                    .is_some_and(|d| curated_models::digest_matches_pin(r.now, d))
+        });
+        if !is_the_model {
+            continue;
+        }
+        let mut under_new_name = listed_state(r.now, tags);
+        if under_new_name == Err(NotInstalledBecause::NotListed) {
+            touched = true;
+            if let Err(e) = client.copy_renamed(r).await {
+                log::warn!(
+                    "local_model_reconcile: '{}' could not be given its new name '{}': {e}; the \
+                     next start tries again (items.id=1105)",
+                    r.was,
+                    r.now
+                );
+                continue;
+            }
+            under_new_name = match client.list_tags().await {
+                Some(now) => listed_state(r.now, &now),
+                None => Err(NotInstalledBecause::NotListed),
+            };
+        }
+        if under_new_name.is_err() {
+            log::warn!(
+                "local_model_reconcile: '{}' does not show its pinned digest; '{}' is kept \
+                 (items.id=1105)",
+                r.now,
+                r.was
+            );
+            continue;
+        }
+        touched = true;
+        match client.delete_model(r.was).await {
+            Ok(()) => log::info!(
+                "local_model_reconcile: '{}' on disk is now '{}' (items.id=1105)",
+                r.was,
+                r.now
+            ),
+            Err(e) => log::warn!(
+                "local_model_reconcile: the old name '{}' could not be removed: {e}; the next \
+                 start tries again (items.id=1105)",
+                r.was
+            ),
+        }
+    }
+    touched
+}
+
 /// Reads the sidecar's list and the local_model rows and makes them agree,
 /// all under `MODEL_STATE_LOCK`. Called each time the sidecar comes up
 /// (`ollama_sidecar::run_sidecar_with`, wired in main.rs). Never raises.
@@ -153,7 +220,13 @@ pub async fn reconcile_with_sidecar(
     client: &OllamaClient,
 ) -> ReconcileOutcome {
     let _state = MODEL_STATE_LOCK.lock().await;
-    let Some(tags) = client.list_tags().await else {
+    let mut listed = client.list_tags().await;
+    if let Some(tags) = &listed {
+        if carry_renamed(client, tags).await {
+            listed = client.list_tags().await;
+        }
+    }
+    let Some(tags) = listed else {
         log::warn!(
             "local_model_reconcile: the sidecar's model list could not be read; the installed \
              flags are left as they are (items.id=598)"
@@ -417,6 +490,138 @@ mod tests {
         );
         let paths: Vec<String> = server.captured().into_iter().map(|c| c.path).collect();
         assert_eq!(paths, ["/api/tags", "/api/tags"]);
+    }
+
+    const WRITING_ROW: &str = "ollama:gemma4:12b";
+    const WAS: &str = "gemma4:12b";
+    const NOW: &str = "gemma4:12b-it-q4_K_M";
+
+    /// One start with the sidecar answering `replies`: what it was asked, and
+    /// whether the writing model's row is marked installed after.
+    async fn start_with(pool: &sqlx::SqlitePool, replies: Vec<Canned>) -> (Vec<String>, bool) {
+        let server = LoopbackServer::start(replies);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let _ = reconcile_with_sidecar(pool, &OllamaClient::new()).await;
+        let asked = server
+            .captured()
+            .into_iter()
+            .map(|c| match c.path.as_str() {
+                "/api/tags" => "list".to_owned(),
+                "/api/copy" => format!(
+                    "copy {} {}",
+                    c.json()["source"].as_str().unwrap(),
+                    c.json()["destination"].as_str().unwrap()
+                ),
+                "/api/delete" => format!("delete {}", c.json()["model"].as_str().unwrap()),
+                other => panic!("unexpected call: {other}"),
+            })
+            .collect();
+        (asked, installed(pool, WRITING_ROW).await.0)
+    }
+
+    /// items.id=1105: a computer that has the writing model under its old name
+    /// keeps it, without a download and with the user's "turned off" choice.
+    #[tokio::test]
+    async fn a_renamed_model_on_disk_gets_its_new_name_without_a_download() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = Root::new();
+        let pool = shared_pool().await;
+        provider_store::set_local_model_installed(&pool, WRITING_ROW, Some(pin(NOW)))
+            .await
+            .unwrap();
+        provider_store::set_local_model_disabled(&pool, WRITING_ROW, true)
+            .await
+            .unwrap();
+        let (asked, is_installed) = start_with(
+            &pool,
+            vec![
+                listing(&[(WAS, pin(NOW))]),
+                Canned::json(200, "{\"status\":\"success\"}"),
+                listing(&[(NOW, pin(NOW)), (WAS, pin(NOW))]),
+                Canned::json(200, ""),
+                listing(&[(NOW, pin(NOW))]),
+            ],
+        )
+        .await;
+        assert_eq!(
+            asked,
+            [
+                "list".to_owned(),
+                format!("copy {WAS} {NOW}"),
+                "list".to_owned(),
+                format!("delete {WAS}"),
+                "list".to_owned(),
+            ]
+        );
+        assert!(is_installed);
+        assert_eq!(
+            installed(&pool, WRITING_ROW).await,
+            (true, true, Some(pin(NOW).to_owned()))
+        );
+        // The next start finds nothing to do.
+        let (asked, is_installed) = start_with(&pool, vec![listing(&[(NOW, pin(NOW))])]).await;
+        assert_eq!(asked, ["list"]);
+        assert!(is_installed);
+    }
+
+    /// The old name goes only when the new one shows the pinned digest. A start
+    /// that was cut short after the copy is finished by the next one.
+    #[tokio::test]
+    async fn the_old_name_is_kept_until_the_new_one_shows_the_pinned_digest() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = Root::new();
+        let pool = shared_pool().await;
+        let ok = || Canned::json(200, "{\"status\":\"success\"}");
+        let copy = format!("copy {WAS} {NOW}");
+
+        // The copy fails, the list after it cannot be read, and the copy has
+        // another digest: the old name stays each time.
+        let old_only = || listing(&[(WAS, pin(NOW))]);
+        let bad_copy = || listing(&[(NOW, "0123"), (WAS, pin(NOW))]);
+        for replies in [
+            vec![old_only(), Canned::json(500, "{}"), old_only()],
+            vec![old_only(), ok(), Canned::json(500, "{}"), old_only()],
+            vec![old_only(), ok(), bad_copy(), bad_copy()],
+        ] {
+            let (asked, is_installed) = start_with(&pool, replies).await;
+            assert!(asked.contains(&copy), "{asked:?}");
+            assert!(!asked.iter().any(|a| a.starts_with("delete")), "{asked:?}");
+            assert!(!is_installed);
+        }
+
+        // Cut short after the copy.
+        let (asked, is_installed) = start_with(
+            &pool,
+            vec![
+                listing(&[(NOW, pin(NOW)), (WAS, pin(NOW))]),
+                Canned::json(200, ""),
+                listing(&[(NOW, pin(NOW))]),
+            ],
+        )
+        .await;
+        assert_eq!(
+            asked,
+            [
+                "list".to_owned(),
+                format!("delete {WAS}"),
+                "list".to_owned()
+            ]
+        );
+        assert!(is_installed);
+    }
+
+    /// Another build under the old name (the one a Mac downloads) is not the
+    /// pinned model: it is neither renamed nor removed.
+    #[tokio::test]
+    async fn another_build_under_the_old_name_is_left_alone() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _root = Root::new();
+        let pool = shared_pool().await;
+        let (asked, is_installed) =
+            start_with(&pool, vec![listing(&[(WAS, "c7597fc90b86")])]).await;
+        assert_eq!(asked, ["list"]);
+        assert!(!is_installed);
     }
 
     /// An unreadable list, a malformed list and an untrusted sidecar change

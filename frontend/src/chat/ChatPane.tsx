@@ -5,7 +5,7 @@
 // only behavioral difference, along with the per-reply review it fed).
 
 import { isDamagedFileText, thrownText } from '../lib/commandError'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { SearchCard } from '../webSearch/SearchCard'
 import { enterSends, inputRows, keepsEnd } from '../webSearch/webSearchRules'
 import { useTranslation } from 'react-i18next'
@@ -100,6 +100,17 @@ export interface ChatPaneProps {
   /** items.id=685: the Persona's name while the account has only this one, else
    *  null. Named in a second line under the empty transcript's notice. */
   firstUseName?: string | null
+  /** items.id=902: the Focus's own name on the collapsed strip. Omitted: the plain
+   *  chat's. */
+  focusName?: string | null
+  /** items.id=902: the set-up question of this chat's Focus, shown after its
+   *  messages. */
+  setUp?: ReactNode
+  /** items.id=902: that question is not answered yet, so nothing may be sent. */
+  sendBlocked?: boolean
+  /** items.id=902: the context key of this chat while it is read, empty and has no
+   *  message on its way; else null. */
+  onFresh?: (contextKey: string | null) => void
 }
 
 /** Hand-declared, not generated: RunStatusPayload (conductor/lifecycle.rs)
@@ -196,6 +207,10 @@ export function ChatPane({
   onExpand,
   onCopyModalOpenChange,
   firstUseName = null,
+  focusName = null,
+  setUp = null,
+  sendBlocked = false,
+  onFresh,
 }: ChatPaneProps) {
   const { t } = useTranslation()
   const [messages, setMessages] = useState<MessageInfo[]>([])
@@ -328,6 +343,12 @@ export function ChatPane({
   const [sendGuard] = useState(newSendGuard)
   const [sending, setSending] = useState(false)
 
+  const [readKey, setReadKey] = useState<string | null>(null)
+  const fresh = readKey === contextKey && messages.length === 0 && !sending && planRequest === null
+  useEffect(() => {
+    onFresh?.(fresh ? contextKey : null)
+  }, [fresh, contextKey, onFresh])
+
   const isGenerating = activeRunId !== null
   // items.id=1080: the reply being written, when this run shows its words as
   // they arrive. null for a run that answers whole.
@@ -393,6 +414,7 @@ export function ChatPane({
         if (read.stale) return
         if (result.status === 'ok') {
           setMessages(result.data)
+          setReadKey(contextKey)
           // items.id=587 (late-reply recovery): a fresh mount has no way to
           // know a run is still in flight for this context_key except by
           // noticing the signature a not-yet-backfilled placeholder leaves
@@ -844,6 +866,7 @@ export function ChatPane({
    *  re-sent after its plan is approved. plan_required is answered before the turn is
    *  saved, so the re-send is that turn's first save. */
   const handleSend = useCallback((resend?: string) => {
+    if (sendBlocked) return
     const text = resend ?? draft.trim()
     if (!text) return
     // FE-3: the cross-Persona check below is awaited before the draft is
@@ -960,6 +983,7 @@ export function ChatPane({
     focusId,
     resolveCrossPersonaConfirmation,
     sendGuard,
+    sendBlocked,
     chatReads,
   ])
 
@@ -1496,7 +1520,7 @@ export function ChatPane({
               (cloudChatAccessPane.qrBannerName) -- one string, reused, not a
               shorter alternate that could drift from it. */}
           <span className="chat-pane__collapsed-name">
-            {t('navShell.cloudChatAccessPane.qrBannerName')}
+            {focusName ?? t('navShell.cloudChatAccessPane.qrBannerName')}
           </span>
           <span className="chat-pane__collapsed-snippet">
             {lastAssistantSnippet ?? t('navShell.chat.collapsedEmptySnippet')}
@@ -1517,10 +1541,10 @@ export function ChatPane({
               {t('navShell.chat.loadError', { message: sharedErrorText(t, loadError) })}
             </p>
           )}
-          {messages.length === 0 && !loadError && (
+          {messages.length === 0 && !loadError && !sendBlocked && (
             <p>{t('navShell.chat.emptyTranscript')}</p>
           )}
-          {messages.length === 0 && !loadError && firstUseName !== null && (
+          {messages.length === 0 && !loadError && !sendBlocked && firstUseName !== null && (
             <p>{t('navShell.chat.firstUseLine', { name: firstUseName })}</p>
           )}
           <ul className="chat-pane__message-list" ref={messageListRef} onDragStart={blockTranscriptDrag}>
@@ -1551,7 +1575,7 @@ export function ChatPane({
                       record={check}
                       personaId={personaId}
                       contextKey={contextKey}
-                      busy={isGenerating || sending}
+                      busy={isGenerating || sending || sendBlocked}
                       onMessages={setMessages}
                       onWriteAgain={() =>
                         handleSend(t('navShell.chat.draftCheck.writeAgainMessage'))
@@ -1595,7 +1619,7 @@ export function ChatPane({
             })}
           </ul>
           {/* items.id=1079: after the list, so a copied selection never holds its label. */}
-          {continuableId !== null && (
+          {continuableId !== null && !sendBlocked && (
             <button type="button" className="chat-pane__continue" onClick={handleContinue}>
               {t('navShell.chat.continueButton')}
             </button>
@@ -1697,6 +1721,7 @@ export function ChatPane({
               })}
             </p>
           )}
+          {setUp}
           {contentTimedOut && !streamedText && (
             <p role="alert" className="chat-pane__content-timeout">
               {t('navShell.chat.contentTimeout')}
@@ -1754,9 +1779,10 @@ export function ChatPane({
           contextKey={contextKey}
         />
       )}
-      {!collapsed && focusId === 'writing-assistant' && <WritingModelOffer focusId={focusId} refused={sendError === 'writing_model_needed'} />}
+      {!collapsed && !sendBlocked && focusId === 'writing-assistant' && <WritingModelOffer focusId={focusId} refused={sendError === 'writing_model_needed'} />}
       <form
         className="chat-pane__input-row"
+        hidden={sendBlocked}
         onSubmit={(e) => {
           e.preventDefault()
           handleSend()

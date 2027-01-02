@@ -74,6 +74,7 @@ fn step(id: &str, template: &str, store_op: Option<StoreOp>) -> ActionDefinition
         store_op,
         and_guards: Vec::new(),
         requirement: None,
+        writing_model: crate::conductor::tokens::WritingModel::NotAsked,
     }
 }
 

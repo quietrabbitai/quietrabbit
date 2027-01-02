@@ -103,10 +103,24 @@ pub const SLOT_WAIT: Duration = Duration::from_secs(2);
 /// Bump with any change of RUBRIC (it is pinned by a test).
 pub const RUBRIC_VERSION: u32 = 1;
 
-/// The default judge (decisions.id=848) and the second one. llama3.2:3b is
-/// never a judge: it is too small for a quality call.
-pub const PRIMARY_JUDGE: &str = "llama3.1:8b";
-pub const SECOND_JUDGE: &str = "qwen2.5:7b";
+/// The default judge (decisions.id=848). The judges are named in the shipped
+/// model file (items.id=753); the internal model is never one: it is too small
+/// for a quality call.
+pub fn primary_judge() -> &'static str {
+    judge(0)
+}
+
+/// The second judge, who stands in for the default one.
+pub fn second_judge() -> &'static str {
+    judge(1)
+}
+
+/// A judge the file does not name reads as empty, which no installed tag is.
+fn judge(i: usize) -> &'static str {
+    crate::providers::local_models::bundled()
+        .and_then(|m| m.judges.get(i))
+        .map_or("", String::as_str)
+}
 
 /// Below this confidence nothing is written; up to CONFIDENCE_LOW the row says
 /// low_confidence (extract.rs's bands, D6-362).
@@ -172,19 +186,19 @@ pub fn may_run(c: &Conditions) -> Result<(), Skip> {
 }
 
 fn is_judge(tag: &str) -> bool {
-    tag == PRIMARY_JUDGE || tag == SECOND_JUDGE
+    tag == primary_judge() || tag == second_judge()
 }
 
 /// The judge for an output of `producer`, and whether it judges its own work.
 /// The second judge stands in when the producer is the default judge.
 pub fn choose_judge(producer: &str, installed: &[String]) -> Option<(String, bool)> {
     let has = |t: &str| installed.iter().any(|i| i == t);
-    let pick = if producer == PRIMARY_JUDGE && has(SECOND_JUDGE) {
-        SECOND_JUDGE
-    } else if has(PRIMARY_JUDGE) {
-        PRIMARY_JUDGE
-    } else if has(SECOND_JUDGE) {
-        SECOND_JUDGE
+    let pick = if producer == primary_judge() && has(second_judge()) {
+        second_judge()
+    } else if has(primary_judge()) {
+        primary_judge()
+    } else if has(second_judge()) {
+        second_judge()
     } else {
         return None;
     };

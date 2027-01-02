@@ -26,7 +26,7 @@ fn conditions() -> Conditions {
         visible_leases: 0,
         last_active_at: Some(now - chrono::Duration::minutes(10)),
         now,
-        installed_judges: vec![PRIMARY_JUDGE.to_owned()],
+        installed_judges: vec![primary_judge().to_owned()],
     }
 }
 
@@ -66,31 +66,31 @@ fn every_run_condition_must_hold() {
 
 #[test]
 fn the_judge_is_the_default_one_unless_it_judges_itself() {
-    let both = [PRIMARY_JUDGE.to_owned(), SECOND_JUDGE.to_owned()];
-    let primary = [PRIMARY_JUDGE.to_owned()];
-    let second = [SECOND_JUDGE.to_owned()];
+    let both = [primary_judge().to_owned(), second_judge().to_owned()];
+    let primary = [primary_judge().to_owned()];
+    let second = [second_judge().to_owned()];
     assert_eq!(
         choose_judge("some-hosted-model", &both),
-        Some((PRIMARY_JUDGE.to_owned(), false))
+        Some((primary_judge().to_owned(), false))
     );
     assert_eq!(
-        choose_judge(PRIMARY_JUDGE, &both),
-        Some((SECOND_JUDGE.to_owned(), false))
+        choose_judge(primary_judge(), &both),
+        Some((second_judge().to_owned(), false))
     );
     assert_eq!(
-        choose_judge(PRIMARY_JUDGE, &primary),
-        Some((PRIMARY_JUDGE.to_owned(), true))
+        choose_judge(primary_judge(), &primary),
+        Some((primary_judge().to_owned(), true))
     );
     assert_eq!(
-        choose_judge(SECOND_JUDGE, &second),
-        Some((SECOND_JUDGE.to_owned(), true))
+        choose_judge(second_judge(), &second),
+        Some((second_judge().to_owned(), true))
     );
     assert_eq!(
         choose_judge("llama3.2:3b", &second),
-        Some((SECOND_JUDGE.to_owned(), false))
+        Some((second_judge().to_owned(), false))
     );
     assert_eq!(
-        choose_judge(PRIMARY_JUDGE, &["llama3.2:3b".to_owned()]),
+        choose_judge(primary_judge(), &["llama3.2:3b".to_owned()]),
         None
     );
 }
@@ -200,7 +200,7 @@ fn a_low_confidence_verdict_writes_nothing_and_a_middling_one_is_marked() {
                 quality: 0.5,
                 confidence: c,
             },
-            PRIMARY_JUDGE,
+            primary_judge(),
             false,
             true,
             "t",
@@ -311,7 +311,7 @@ async fn env_held(lock: tokio::sync::MutexGuard<'static, ()>, personas: &[&str])
         .execute(&pool)
         .await
         .unwrap();
-    set_installed(&pool, PRIMARY_JUDGE, true).await;
+    set_installed(&pool, primary_judge(), true).await;
     Env {
         _lock: lock,
         saved,
@@ -428,7 +428,7 @@ async fn a_day_of_ticks_judges_every_output_once_then_stops() {
     assert_eq!(calls.len(), 3);
     assert!(calls
         .iter()
-        .all(|(m, p)| m == PRIMARY_JUDGE && p.contains("SECRET DRAFT TEXT")));
+        .all(|(m, p)| m == primary_judge() && p.contains("SECRET DRAFT TEXT")));
     let mut conn = quality_score_store::open(USER, "p-1", KEY).await.unwrap();
     let metas: Vec<String> = sqlx::query_scalar("SELECT extra_metadata FROM model_quality_scores")
         .fetch_all(&mut conn)
@@ -583,12 +583,12 @@ async fn a_tick_does_nothing_unless_every_condition_holds() {
         .execute(&env.pool)
         .await
         .unwrap();
-    set_installed(&env.pool, PRIMARY_JUDGE, false).await;
+    set_installed(&env.pool, primary_judge(), false).await;
     assert_eq!(
         run_tick(&env.pool, Some(&a), &scheduler, &good, now).await,
         Err(Skip::NoJudge)
     );
-    set_installed(&env.pool, PRIMARY_JUDGE, true).await;
+    set_installed(&env.pool, primary_judge(), true).await;
     // The slot taken by a user's call ends the tick before any judge call.
     let held = scheduler
         .inference_slot(

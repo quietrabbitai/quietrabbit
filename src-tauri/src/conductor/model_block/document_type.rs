@@ -716,6 +716,37 @@ pub fn validate_document_type(
                      against its base '{b}' (decisions.id=548)"
                 ));
             }
+            // items.id=905 series B (decisions.id=946 point 7): a custom type can only
+            // LEAVE OUT what a draft reads about the user, never add to it, and its
+            // wording and model settings are the base's (decision D3).
+            if let Some(f) = t
+                .context_fields
+                .iter()
+                .find(|f| !base.context_fields.contains(f))
+            {
+                return Err(format!(
+                    "document type '{id}': context field '{f}' is not one its base '{b}' \
+                     receives (a custom type can only leave fields out)"
+                ));
+            }
+            if let Some(f) = t.sender.iter().find(|f| !base.sender.contains(f)) {
+                return Err(format!(
+                    "document type '{id}': sender field {f:?} is not one its base '{b}' \
+                     receives (a custom type can only leave fields out)"
+                ));
+            }
+            if t.form != base.form
+                || t.format_note != base.format_note
+                || t.params != base.params
+                || t.length_words != base.length_words
+                || t.open_length != base.open_length
+                || t.needs_recipient != base.needs_recipient
+            {
+                return Err(format!(
+                    "document type '{id}': only the settings, the name and leaving out fields \
+                     can differ from its base '{b}'"
+                ));
+            }
         }
         (Some(b), None) => {
             return Err(format!(
@@ -1201,6 +1232,59 @@ mod tests {
         custom.based_on = Some("cover_letter".to_owned());
         assert!(validate_document_type(&custom, &r.scales, Some(&plain)).is_err());
         assert!(validate_document_type(&custom, &r.scales, None).is_err());
+    }
+
+    /// items.id=905 series B: a custom type may leave out context and sender fields
+    /// and move its settings, and nothing else (decisions.id=946 point 7, D3).
+    #[test]
+    fn a_custom_type_can_only_leave_fields_out() {
+        let r = reg();
+        let base = r
+            .types
+            .iter()
+            .find(|t| !t.context_fields.is_empty() && !t.sender.is_empty())
+            .expect("a shipped type with context and sender fields")
+            .clone();
+        let custom = |f: &dyn Fn(&mut DocumentType)| {
+            let mut c = base.clone();
+            c.id = "c_abcdefabcdef".to_owned();
+            c.name = "Mine".to_owned();
+            c.based_on = Some(base.id.clone());
+            f(&mut c);
+            validate_document_type(&c, &r.scales, Some(&base))
+        };
+        // Leaving out a field, renaming and moving a setting are allowed.
+        assert!(custom(&|c| {
+            c.context_fields.pop();
+            c.sender.pop();
+        })
+        .is_ok());
+        assert!(custom(&|c| c.settings.latitude = Latitude::Free).is_ok());
+        // Adding a context field or a sender field is refused.
+        let extra = "employer_secret_field".to_owned();
+        assert!(custom(&|c| c.context_fields.push(extra.clone()))
+            .unwrap_err()
+            .contains("can only leave fields out"));
+        let missing_sender = [
+            SenderField::Name,
+            SenderField::Address,
+            SenderField::Email,
+            SenderField::Phone,
+            SenderField::Date,
+        ]
+        .into_iter()
+        .find(|f| !base.sender.contains(f));
+        if let Some(f) = missing_sender {
+            assert!(custom(&|c| c.sender.push(f))
+                .unwrap_err()
+                .contains("can only leave fields out"));
+        }
+        // The base's wording and model settings are not the user's to change (D3).
+        assert!(custom(&|c| c.form = "poem".to_owned()).is_err());
+        assert!(custom(&|c| c.format_note = "Anything.".to_owned()).is_err());
+        assert!(custom(&|c| c.params.draft.temperature = 1.4).is_err());
+        assert!(custom(&|c| c.needs_recipient = !c.needs_recipient).is_err());
+        assert!(custom(&|c| c.open_length = !c.open_length).is_err());
     }
 
     #[test]

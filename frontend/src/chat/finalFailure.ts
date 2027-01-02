@@ -11,9 +11,11 @@
 // WHAT THE EVENT IS FOR. The failure sentence itself is the stored reply (the
 // backend writes it into the reply row, naming the provider from its row), so
 // nothing here builds or translates it. The event only says WHICH reply is a
-// final failure, so the pane can offer Try again on it. It is kept in memory:
-// after an app restart the sentence is still there but the button is not (the
-// reply row has no place to keep the marker without a schema change).
+// final failure, so the pane can offer Try again on it. A writing model that
+// could not start comes the same way (items.id=902; provider_id "local_model").
+// The event is kept in memory: after an app restart the sentence is still there
+// but the button is not (the reply row has no place to keep the marker without
+// a schema change).
 
 export const FINAL_FAILURE_EVENT = 'final-failure'
 

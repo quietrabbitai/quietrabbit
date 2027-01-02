@@ -535,5 +535,6 @@ fn the_memory_is_cleared_at_logout_and_when_a_chat_is_archived() {
         .split("#[cfg(test)]")
         .next()
         .unwrap();
-    assert!(archive.contains("plan_memory.clear_chat(&user_id, &persona_id, &chat_id)"));
+    // Keyed by the chat's context_key, read from its row id (items.id=263, task 228).
+    assert!(archive.contains("plan_memory.clear_chat(user_id, persona_id, &context_key)"));
 }

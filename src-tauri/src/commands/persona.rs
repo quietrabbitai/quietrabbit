@@ -174,6 +174,41 @@ pub struct FocusInfo {
     pub last_used: Option<String>,
 }
 
+/// What get_focus_settings returns: the stored settings as they are, and what the
+/// Focus's one setting (max_permitted_tier) can choose between.
+#[derive(Debug, Serialize, Type)]
+pub struct FocusSettingsView {
+    pub settings: FocusInfo,
+    /// The values this Focus can use, strictest first, never empty. The stored value
+    /// may be wider than the last of them (a new Persona's row can be, and
+    /// decisions.id=891 writes such values): it then counts as the last one.
+    pub usable_values: Vec<ExternalAccess>,
+    /// True when the values mean "web searches are not offered" and "they are"
+    /// (web_search::detect): this Focus's model always runs on this computer.
+    pub is_web_search_choice: bool,
+}
+
+/// The values a Focus's setting can use: everything up to the Focus's own limit, and
+/// for the Focus with web search its two web search values.
+async fn usable_values(
+    focus_id: &str,
+) -> Result<Vec<ExternalAccess>, crate::conductor::lifecycle::LifecycleError> {
+    use crate::conductor::web_search::detect;
+    if focus_id == detect::FOCUS_ID {
+        return Ok(detect::OFFER_VALUES.to_vec());
+    }
+    let limit = crate::conductor::lifecycle::shipped_focus_limit(focus_id).await?;
+    Ok([
+        ExternalAccess::LocalOnly,
+        ExternalAccess::AnonymousRequired,
+        ExternalAccess::AnonymousPreferred,
+        ExternalAccess::Unrestricted,
+    ]
+    .into_iter()
+    .filter(|v| *v <= limit)
+    .collect())
+}
+
 #[derive(Debug, Deserialize, Type)]
 pub struct UpdateFocusSettingsRequest {
     pub persona_id: String,
@@ -383,7 +418,7 @@ pub async fn get_focus_settings(
     key_registry: State<'_, KeyRegistry>,
     focus_id: String,
     pool: State<'_, sqlx::SqlitePool>,
-) -> Result<FocusInfo, String> {
+) -> Result<FocusSettingsView, String> {
     // items.id=638: the account comes from the session, never from the webview.
     let user_id = crate::auth::session::require_session(&key_registry)
         .await?
@@ -405,15 +440,25 @@ pub async fn get_focus_settings(
     let last_used =
         output_store::get_focus_last_used(&user_id, &persona_id, &key_hex_str, &focus_id).await;
 
-    Ok(FocusInfo {
-        focus_id: s.focus_id,
-        focus_profile: s.focus_profile,
-        context_flow: s.context_flow,
-        library_visibility: s.library_visibility,
-        privacy_tier: PrivacyPreference::try_from(s.privacy_tier)?,
-        max_permitted_tier: s.max_permitted_tier,
-        updated_at: s.updated_at,
-        last_used,
+    let usable_values = usable_values(&s.focus_id).await.map_err(|e| {
+        log::warn!("get_focus_settings: own limit of '{}': {e}", s.focus_id);
+        "focus_limit_unavailable".to_owned()
+    })?;
+    let is_web_search_choice = s.focus_id == crate::conductor::web_search::detect::FOCUS_ID;
+
+    Ok(FocusSettingsView {
+        settings: FocusInfo {
+            focus_id: s.focus_id,
+            focus_profile: s.focus_profile,
+            context_flow: s.context_flow,
+            library_visibility: s.library_visibility,
+            privacy_tier: PrivacyPreference::try_from(s.privacy_tier)?,
+            max_permitted_tier: s.max_permitted_tier,
+            updated_at: s.updated_at,
+            last_used,
+        },
+        usable_values,
+        is_web_search_choice,
     })
 }
 
@@ -560,6 +605,8 @@ mod tests {
 
     // handoff 28 task 213: a test that catches a mutation no other test noticed.
     include!("mutation_guard_213_persona_tests.rs");
+    // items.id=580 with 400: the one setting behind the "Your Focuses" list.
+    include!("your_focuses_tests.rs");
     use crate::persistence::output_store;
     use crate::test_support::{mock_app_with_registry, populate_registry, ENV_MUTEX};
     use tauri::Manager;
@@ -842,7 +889,8 @@ mod tests {
             pool,
         )
         .await
-        .expect("get_focus_settings must succeed");
+        .expect("get_focus_settings must succeed")
+        .settings;
 
         assert_eq!(
             info.last_used, None,
@@ -889,7 +937,8 @@ mod tests {
             pool,
         )
         .await
-        .expect("get_focus_settings must succeed");
+        .expect("get_focus_settings must succeed")
+        .settings;
 
         assert!(
             info.last_used.is_some(),

@@ -41,6 +41,7 @@ ActionDefinition {
     ],
     store_op: None,
     requirement: None,
+    writing_model: NotAsked,
 }
 field_requirements: {}
 options_override: {}

@@ -259,6 +259,13 @@ pub async fn run_delete(
     local_model_tag: &str,
 ) -> Result<(), InstallError> {
     let _state_guard = MODEL_STATE_LOCK.lock().await;
+    // items.id=1105: a copy left under an earlier name holds the same files, and
+    // the next start would bring the removed model back from it.
+    for r in crate::providers::curated_models::RENAMED_MODELS {
+        if r.now == local_model_tag {
+            client.delete_model(r.was).await?;
+        }
+    }
     client.delete_model(local_model_tag).await?;
     provider_store::set_local_model_uninstalled(pool, provider_id).await?;
     log::info!("ollama_install: '{local_model_tag}' deleted (provider '{provider_id}')");
@@ -593,6 +600,39 @@ mod tests {
         let err = run(&app, &pool, tag).await.unwrap_err();
         assert!(matches!(err, InstallError::Store(_)), "{err:?}");
         assert_eq!(server.captured().len(), 2, "no delete");
+    }
+
+    /// items.id=1105: removing a renamed model removes its earlier name too. Left
+    /// there, the next start would give the files the new name again.
+    #[tokio::test]
+    async fn removing_a_renamed_model_removes_its_old_name_too() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let _trust = TrustGuard::set(true);
+        let pool = memory_pool().await;
+        pool.close().await;
+        for r in crate::providers::curated_models::RENAMED_MODELS {
+            let server =
+                LoopbackServer::start(vec![Canned::json(404, "{}"), Canned::json(200, "{}")]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(loopback_port(&server));
+            let err = run_delete(&pool, &OllamaClient::new(), "any", r.now)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, InstallError::Store(_)), "{err:?}");
+            let removed: Vec<_> = server
+                .captured()
+                .iter()
+                .map(|c| {
+                    (
+                        c.path.clone(),
+                        c.json()["model"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                removed,
+                [r.was, r.now].map(|t| ("/api/delete".to_owned(), t.to_owned()))
+            );
+        }
     }
 
     /// Like `assert_failed_feed`, for a pull that streamed first: the feed may

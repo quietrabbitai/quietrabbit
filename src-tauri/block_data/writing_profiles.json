@@ -4,7 +4,7 @@
       "id": "card8",
       "focus_id": "writing-assistant",
       "provider_id": "ollama:gemma4:12b",
-      "model_tag": "gemma4:12b",
+      "model_tag": "gemma4:12b-it-q4_K_M",
       "model_name": "Gemma 4 (12B)",
       "licence": "Apache 2.0",
       "download_bytes": 8020000000,

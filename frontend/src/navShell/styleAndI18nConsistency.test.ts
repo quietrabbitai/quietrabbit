@@ -46,9 +46,6 @@ const PRE_EXISTING_ORPHAN_CLASSES: string[] = [
   'pg-modal__section', // PrivacyGuardianModal.tsx: no matching selector in PrivacyGuardianModal.css
   'pg-modal__section-label', // same
   'pg-modal__remember-for-persona', // same
-  'focus-settings-controls', // FocusSettingsControls.tsx has no FocusSettingsControls.css
-  'focus-settings-controls__gate-confirm', // same
-  'focus-settings-pane', // FocusSettingsPane.tsx has no FocusSettingsPane.css
   'history-screen__chat-history', // ChatHistoryAction wraps its list in this class; no CSS rule defines it
   'persona-hub', // PersonaHub.tsx has no PersonaHub.css
   'persona-hub__focus-list', // same
@@ -66,16 +63,6 @@ const PRE_EXISTING_ORPHAN_KEYS: string[] = [
   'handoff.error.invalid_focus_id', // same
   'handoff.error.invalid_context_key', // same
   'handoff.error.handoff_state_unavailable', // same
-  'launch.error.persona_not_found', // items.id=897: the codes of the launch commands; the screen that shows them is items.id=902
-  'launch.error.invalid_focus_id', // same
-  'launch.error.invalid_context_key', // same
-  'launch.error.no_launch_config', // same
-  'launch.error.unknown_question', // same
-  'launch.error.question_not_asked', // same
-  'launch.error.invalid_answer', // same
-  'launch.error.invalid_run_change', // same
-  'launch.error.one_time_chat', // same: the data hook for "not saved, one-time session, defaults apply"
-  'launch.error.launch_unavailable', // same
   'document.error.persona_not_found', // items.id=903: the codes of set_document_privacy_flag; the screen that shows them is items.id=912
   'document.error.invalid_focus_id', // same
   'document.error.invalid_context_key', // same
@@ -87,6 +74,19 @@ const PRE_EXISTING_ORPHAN_KEYS: string[] = [
   'document.error.too_many_sources', // same
   'document.error.source_no_text', // same
   'document.error.document_started', // same
+  'documentType.error.persona_not_found', // items.id=905: the codes of the document-type settings commands; the panel is not part of the item
+  'documentType.error.not_found', // same
+  'documentType.error.invalid_settings', // same
+  'documentType.error.unreadable', // same
+  'documentType.error.name_taken', // same (series B)
+  'documentType.error.invalid_name', // same (series B)
+  'documentType.error.widens_base', // same (series B)
+  'documentType.error.too_many', // same (task 200 F2)
+  'documentType.error.no_document_type', // same (task 202)
+  'documentType.error.settings_changed', // same (task 202)
+  'documentType.error.no_local_model', // same (task 202, the preview)
+  'documentType.error.preview_cancelled', // same (task 202, the preview)
+  'documentType.error.document_type_unavailable', // same
   'document.raise_error.persona_not_found', // items.id=903: the codes of the one-document ceiling raise commands; the screen that shows them is items.id=912
   'document.raise_error.invalid_focus_id', // same
   'document.raise_error.invalid_context_key', // same

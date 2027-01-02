@@ -314,7 +314,8 @@ pub(crate) async fn get_document_settings_for_session(
     focus_id: &str,
 ) -> Result<DocumentSettingsView, String> {
     use crate::conductor::run_settings::{
-        resolve, saved_settings_patch, selected_document_type, ResolveError, SavedSettingsContext,
+        persona_layers, resolve_with_custom, selected_document_type, ResolveError,
+        SavedSettingsContext,
     };
     require_persona(pool, user_id, persona_id).await?;
     require_focus_id(focus_id)?;
@@ -352,19 +353,21 @@ pub(crate) async fn get_document_settings_for_session(
         })
         .collect();
 
-    let document_type = selected_document_type(config.as_ref(), &stored);
-    let saved = match &document_type {
-        Some(t) => saved_settings_patch(
-            &SavedSettingsContext {
-                user_id,
-                persona_id,
-                key_hex,
-            },
-            t,
-        )
-        .await
-        .map_err(|e| unavailable("saved settings", e))?,
-        None => None,
+    // items.id=905 (task 202): the chat's custom type, else the saved adjustment.
+    let (saved, custom) = persona_layers(
+        &SavedSettingsContext {
+            user_id,
+            persona_id,
+            key_hex,
+        },
+        config.as_ref(),
+        &stored,
+    )
+    .await
+    .map_err(|e| unavailable("saved settings", e))?;
+    let document_type = match &custom {
+        Some(t) => Some(t.id.clone()),
+        None => selected_document_type(config.as_ref(), &stored),
     };
     // A stale stored answer is the user's to fix (get_launch_state flags it), so it
     // has the submit's own code. Anything else is a store or data problem.
@@ -372,16 +375,33 @@ pub(crate) async fn get_document_settings_for_session(
         ResolveError::StaleAnswer { .. } => "invalid_answer".to_owned(),
         other => unavailable("resolve the settings", other),
     };
-    let chosen = resolve(config.as_ref(), &stored, saved.as_ref(), reg)
-        .map_err(resolve_err)?
-        .resolution
-        .settings;
+    // Task 230 F3: layer 1 as a run of the Focus on this computer has it (the
+    // writing profile's wording on a computer that runs its model).
+    let types = crate::conductor::run_settings::types_for_focus(pool, focus_id)
+        .await
+        .map_err(|e| unavailable("document types", e))?;
+    let chosen = resolve_with_custom(
+        config.as_ref(),
+        &stored,
+        saved.as_ref(),
+        types,
+        custom.as_ref(),
+    )
+    .map_err(resolve_err)?
+    .resolution
+    .settings;
     let mut without_change = stored.clone();
     without_change.remove(bound_spec::RUN_CHANGE);
-    let usual = resolve(config.as_ref(), &without_change, saved.as_ref(), reg)
-        .map_err(resolve_err)?
-        .resolution
-        .settings;
+    let usual = resolve_with_custom(
+        config.as_ref(),
+        &without_change,
+        saved.as_ref(),
+        types,
+        custom.as_ref(),
+    )
+    .map_err(resolve_err)?
+    .resolution
+    .settings;
     let changed = match (&usual, &chosen) {
         (Some(u), Some(c)) => DocumentSettingName::ALL
             .iter()
@@ -534,14 +554,67 @@ pub(crate) async fn get_launch_state_for_session(
     let mut conn = output_store::open_outputs_db_retrying(user_id, persona_id, key_hex)
         .await
         .map_err(|e| unavailable("open outputs.db", e))?;
-    state_from(&mut conn, config.as_ref(), context_key, focus_id).await
+    let stored = launch_answer_store::read_answers(&mut conn, context_key, focus_id)
+        .await
+        .map_err(|e| unavailable("read the stored answers", e))?;
+    let custom = chat_custom_type(user_id, persona_id, key_hex, config.as_ref(), &stored).await?;
+    state_from(
+        &mut conn,
+        config.as_ref(),
+        context_key,
+        focus_id,
+        custom.as_ref(),
+    )
+    .await
 }
 
+/// items.id=905 (task 202): the custom type a chat's stored answer names, if any.
+async fn chat_custom_type(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    config: Option<&LaunchConfig>,
+    stored: &crate::conductor::run_settings::StoredAnswers,
+) -> Result<Option<crate::conductor::model_block::document_type::DocumentType>, String> {
+    crate::conductor::run_settings::stored_custom_type(
+        &crate::conductor::run_settings::SavedSettingsContext {
+            user_id,
+            persona_id,
+            key_hex,
+        },
+        config,
+        stored,
+    )
+    .await
+    .map_err(|e| unavailable("read the custom document type", e))
+}
+
+/// The mode a run of the chat would use. None when its answers do not resolve: a run
+/// would stop on them, and the state shows which one is stale.
+fn mode_used(
+    config: &LaunchConfig,
+    answers: &crate::conductor::run_settings::StoredAnswers,
+    custom: Option<&crate::conductor::model_block::document_type::DocumentType>,
+) -> Result<Option<String>, String> {
+    let reg = registry().map_err(|e| unavailable("document types", e))?;
+    let resolved = crate::conductor::run_settings::resolve_with_custom(
+        Some(config),
+        answers,
+        None,
+        reg,
+        custom,
+    );
+    Ok(resolved.ok().and_then(|r| r.resolution.mode))
+}
+
+/// `custom`: the Persona's custom type the stored document_type answer names (task
+/// 202); such an answer is valid, not stale, when its base is an option.
 async fn state_from(
     conn: &mut sqlx::SqliteConnection,
     config: Option<&LaunchConfig>,
     context_key: &str,
     focus_id: &str,
+    custom: Option<&crate::conductor::model_block::document_type::DocumentType>,
 ) -> Result<LaunchState, String> {
     // A latch that cannot be read is an error here too: the screen must not say
     // "saved" about a chat whose mode it does not know.
@@ -562,8 +635,9 @@ async fn state_from(
         } else {
             None
         };
-        let stale = answer.as_deref().is_some_and(|v| q.option(v).is_none());
-        let valid = answer.as_deref().filter(|v| q.option(v).is_some());
+        let ok = |v: &&str| q.option(v).is_some() || q.takes_custom(v, custom);
+        let stale = answer.as_deref().is_some_and(|v| !ok(&v));
+        let valid = answer.as_deref().filter(ok);
         questions.push(LaunchQuestionState {
             question_id: q.id.clone(),
             effective: valid.unwrap_or(&q.default_option).to_owned(),
@@ -571,6 +645,19 @@ async fn state_from(
             answer: answer.clone(),
             stale,
         });
+    }
+    if let Some(config) = config {
+        let used = mode_used(config, &stored, custom)?;
+        let mode = config.mode_question().map(|q| q.id.as_str());
+        let shown = questions
+            .iter_mut()
+            .find(|q| Some(q.question_id.as_str()) == mode);
+        if let (Some(used), Some(q)) = (used, shown) {
+            if q.effective != used {
+                q.effective = used;
+                q.from_default = true;
+            }
+        }
     }
     // A stored per-run change that fails its validator is a store problem, never
     // shown.
@@ -651,11 +738,40 @@ pub(crate) async fn submit_launch_answers_for_session(
         .iter()
         .map(|a| (a.question_id.as_str(), a.value.as_str()))
         .collect();
-    let validated = launch_config::validate_submission(&config, &pairs, run_change, reg)
-        .map_err(|e| e.code().to_owned())?;
+    // items.id=905 (task 202): a document_type answer may name one of the Persona's
+    // custom types; it is read here, with the key, and must exist.
+    let as_stored: crate::conductor::run_settings::StoredAnswers = pairs
+        .iter()
+        .filter_map(|(qid, v)| {
+            config
+                .question(qid)
+                .map(|q| (q.slot.clone(), (*v).to_owned()))
+        })
+        .collect();
+    let custom = chat_custom_type(user_id, persona_id, key_hex, Some(&config), &as_stored).await?;
+    let validated = launch_config::validate_submission_with_custom(
+        &config,
+        &pairs,
+        run_change,
+        reg,
+        custom.as_ref(),
+    )
+    .map_err(|e| e.code().to_owned())?;
     let mut conn = output_store::open_outputs_db_retrying(user_id, persona_id, key_hex)
         .await
         .map_err(|e| unavailable("open outputs.db", e))?;
+    if let Some(mode) = as_stored.get(launch_config::SLOT_LAUNCH_MODE) {
+        // Rider of 2026-12-25: a mode this chat's document type does not take is not
+        // one of its options. (One stored before the type changed gives the default.)
+        let mut all = launch_answer_store::read_answers(&mut conn, context_key, focus_id)
+            .await
+            .map_err(|e| unavailable("read the stored answers", e))?;
+        all.extend(as_stored.clone());
+        let custom = chat_custom_type(user_id, persona_id, key_hex, Some(&config), &all).await?;
+        if mode_used(&config, &all, custom.as_ref())?.is_some_and(|used| used != *mode) {
+            return Err("invalid_answer".to_owned());
+        }
+    }
     launch_answer_store::put_answers(&mut conn, context_key, focus_id, &validated)
         .await
         .map_err(|e| match e {
@@ -663,7 +779,18 @@ pub(crate) async fn submit_launch_answers_for_session(
             PutError::LatchUnreadable(m) => unavailable("read the one-time latch", m),
             PutError::Store(m) => unavailable("save the answers", m),
         })?;
-    state_from(&mut conn, Some(&config), context_key, focus_id).await
+    let stored = launch_answer_store::read_answers(&mut conn, context_key, focus_id)
+        .await
+        .map_err(|e| unavailable("read the stored answers", e))?;
+    let custom = chat_custom_type(user_id, persona_id, key_hex, Some(&config), &stored).await?;
+    state_from(
+        &mut conn,
+        Some(&config),
+        context_key,
+        focus_id,
+        custom.as_ref(),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -854,6 +981,47 @@ mod tests {
         .await
     }
 
+    /// Rider of 2026-12-25 on items.id=902: section by section is no choice for a
+    /// letter, an email or a note, and one stored before the type changed is not used.
+    #[tokio::test]
+    async fn section_by_section_is_not_taken_for_a_letter() {
+        let e = env().await;
+        let mode = |s: LaunchState| {
+            let q = s.questions.into_iter().find(|q| q.question_id == "mode");
+            q.map(|q| (q.effective, q.from_default)).unwrap()
+        };
+        for kind in [
+            "rma_letter",
+            "complaint_email",
+            "personal_note",
+            "cover_letter",
+        ] {
+            let chat = format!("chat-{kind}");
+            let both = [a("kind", kind), a("mode", "high")];
+            let refused = submit_wa(&e, &chat, &both, None).await;
+            assert_eq!(refused, Err("invalid_answer".to_owned()), "{kind}");
+            // Asked for alone, the stored type decides.
+            submit_wa(&e, &chat, &[a("kind", kind)], None)
+                .await
+                .unwrap();
+            let refused = submit_wa(&e, &chat, &[a("mode", "high")], None).await;
+            assert_eq!(refused, Err("invalid_answer".to_owned()), "{kind}");
+            submit_wa(&e, &chat, &[a("mode", "quick")], None)
+                .await
+                .unwrap();
+        }
+        // No type stored: the default is a note.
+        let refused = submit_wa(&e, "chat-new", &[a("mode", "high")], None).await;
+        assert_eq!(refused, Err("invalid_answer".to_owned()));
+        // An essay takes it; the same chat changed to a letter goes back to the default.
+        let essay = [a("kind", "essay_section"), a("mode", "high")];
+        let s = submit_wa(&e, "chat-essay", &essay, None).await.unwrap();
+        assert_eq!(mode(s), ("high".to_owned(), false));
+        let letter = [a("kind", "cover_letter")];
+        let s = submit_wa(&e, "chat-essay", &letter, None).await.unwrap();
+        assert_eq!(mode(s), ("medium".to_owned(), true));
+    }
+
     #[tokio::test]
     async fn get_document_settings_lists_steps_in_scale_order() {
         let e = env().await;
@@ -940,6 +1108,344 @@ mod tests {
         assert!(v.document_type.is_none() && v.usual.is_none() && v.chosen.is_none());
         assert!(v.changed.is_empty());
         assert_eq!(v.scales.len(), 6);
+    }
+
+    /// items.id=905 series B part 2 (task 202): a chat can choose the Persona's custom
+    /// type. The submit takes its id (and another Persona's, or a deleted one's, is
+    /// refused), the launch state shows it as the answer, the settings screen shows its
+    /// settings, a run LOADS it as its base with its settings, and once it is deleted
+    /// the stored answer is stale and a run fails closed.
+    #[tokio::test]
+    async fn a_chat_can_choose_the_personas_custom_type() {
+        use crate::conductor::model_block::document_type::Latitude;
+        use crate::persistence::custom_document_type_store::{
+            create_custom_type, delete_custom_type, NewCustomType,
+        };
+        let e = env().await;
+        let reg = registry().unwrap();
+        let base = reg.document_type("cover_letter").unwrap();
+        let mut theirs = base.settings.clone();
+        theirs.tone = "firm".to_owned();
+        theirs.latitude = Latitude::Strict;
+        let mine = create_custom_type(
+            &e.user,
+            &e.persona,
+            &e.key,
+            reg,
+            &NewCustomType {
+                base_id: "cover_letter",
+                name: "Firm cover letter",
+                settings: theirs.clone(),
+                context_fields: Vec::new(),
+                sender: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let config = read_config(&e.pool, WA).await.unwrap().unwrap();
+        let q = config
+            .question_for_slot("document_type")
+            .unwrap()
+            .id
+            .clone();
+
+        let state = submit_wa(&e, CHAT, &[a(&q, &mine.id)], None).await.unwrap();
+        let shown = state.questions.iter().find(|s| s.question_id == q).unwrap();
+        assert_eq!(shown.effective, mine.id);
+        assert!(!shown.stale && !shown.from_default);
+        let v = settings(&e, CHAT, WA).await.unwrap();
+        assert_eq!(v.document_type.as_deref(), Some(mine.id.as_str()));
+        assert_eq!(v.usual.as_ref(), Some(&theirs));
+
+        // A run of the chat loads it as its base, with its settings.
+        let mut run: crate::conductor::lifecycle::FocusRun =
+            crate::conductor::lifecycle::FocusRun::new(
+                e.user.clone(),
+                e.persona.clone(),
+                WA.to_owned(),
+                e.pool.clone(),
+                std::sync::Arc::new(crate::conductor::concurrency::ConductorScheduler::new()),
+                "Write it.".to_owned(),
+                false,
+                Some(e.key.clone()),
+                None,
+                std::collections::HashSet::new(),
+                None,
+            );
+        run.context_key = Some(CHAT.to_owned());
+        run.load().await.unwrap();
+        assert_eq!(run.launch.document_type.as_deref(), Some("cover_letter"));
+        assert_eq!(run.launch.settings.as_ref(), Some(&theirs));
+        assert_eq!(
+            run.launch.custom.as_ref().map(|c| c.id.as_str()),
+            Some(mine.id.as_str())
+        );
+
+        // An id that is not this Persona's custom type is refused.
+        assert_eq!(
+            submit_wa(&e, "other-chat", &[a(&q, "c_000000000000")], None)
+                .await
+                .unwrap_err(),
+            "invalid_answer"
+        );
+        // Deleted: the stored answer is stale and a run fails closed.
+        delete_custom_type(&e.user, &e.persona, &e.key, &mine.id)
+            .await
+            .unwrap();
+        let state = get_launch_state_for_session(&e.pool, &e.user, &e.key, &e.persona, CHAT, WA)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .questions
+                .iter()
+                .find(|s| s.question_id == q)
+                .unwrap()
+                .stale
+        );
+        let mut run: crate::conductor::lifecycle::FocusRun =
+            crate::conductor::lifecycle::FocusRun::new(
+                e.user.clone(),
+                e.persona.clone(),
+                WA.to_owned(),
+                e.pool.clone(),
+                std::sync::Arc::new(crate::conductor::concurrency::ConductorScheduler::new()),
+                "Write it.".to_owned(),
+                false,
+                Some(e.key.clone()),
+                None,
+                std::collections::HashSet::new(),
+                None,
+            );
+        run.context_key = Some(CHAT.to_owned());
+        assert!(
+            run.load().await.is_err(),
+            "a stale custom answer fails closed"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Task 230: items.id=905 meets items.id=1105 (the writing model).
+    // -----------------------------------------------------------------------
+
+    /// The stored hardware profile of a computer with `vram` MB of graphics memory
+    /// and 32 GB of main memory; `installed`: whether the writing model is there.
+    async fn computer(e: &Env, vram: u32, installed: bool) {
+        let v = serde_json::to_string(&crate::conductor::writing_profile::tests::computer(
+            vram, 32000,
+        ))
+        .unwrap();
+        sqlx::query(
+            "INSERT OR REPLACE INTO instance_config (key, value) \
+             VALUES ('hardware_profile_json', ?)",
+        )
+        .bind(v)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE providers SET installed = ? WHERE id = 'ollama:gemma4:12b'")
+            .bind(installed)
+            .execute(&e.pool)
+            .await
+            .unwrap();
+    }
+
+    fn card8() -> &'static crate::conductor::model_block::document_type::Registry {
+        crate::conductor::writing_profile::registry_for(
+            crate::conductor::writing_profile::profiles().first(),
+        )
+        .unwrap()
+    }
+
+    fn wa_run(e: &Env, chat: &str) -> crate::conductor::lifecycle::FocusRun {
+        let mut run = crate::conductor::lifecycle::FocusRun::new(
+            e.user.clone(),
+            e.persona.clone(),
+            WA.to_owned(),
+            e.pool.clone(),
+            std::sync::Arc::new(crate::conductor::concurrency::ConductorScheduler::new()),
+            "Write it.".to_owned(),
+            false,
+            Some(e.key.clone()),
+            None,
+            std::collections::HashSet::new(),
+            None,
+        );
+        run.context_key = Some(chat.to_owned());
+        run
+    }
+
+    /// Task 230 (answers the brief's questions; passes on the joined head): on a
+    /// computer that runs the writing model, a chat that chose a custom type LOADS
+    /// as its base in the tested (card8) wording, every model row on the writing
+    /// model, with the custom type's own settings; the fields it kept ride on the
+    /// resolution and no row of the Writing Assistant reads a sender or context
+    /// field at all, so there is nothing a custom type could widen. A chat of a
+    /// shipped type gets the card8 default with the saved adjustment on top.
+    /// Without the model (Missing) both refuse with writing_model_needed; on a
+    /// smaller computer both are as before (today's wording, no writing model).
+    #[tokio::test]
+    async fn custom_types_and_saved_adjustments_on_each_kind_of_computer() {
+        use crate::conductor::lifecycle::LifecycleError;
+        use crate::conductor::model_block::document_type::{Latitude, SenderField};
+        use crate::persistence::custom_document_type_store::{create_custom_type, NewCustomType};
+        let e = env().await;
+        let reg = registry().unwrap();
+        let base = reg.document_type("cover_letter").unwrap();
+        let mut theirs = base.settings.clone();
+        theirs.tone = "firm".to_owned();
+        let mine = create_custom_type(
+            &e.user,
+            &e.persona,
+            &e.key,
+            reg,
+            &NewCustomType {
+                base_id: "cover_letter",
+                name: "Firm cover letter",
+                settings: theirs.clone(),
+                context_fields: vec!["job_title".to_owned()],
+                sender: vec![SenderField::Name],
+            },
+        )
+        .await
+        .unwrap();
+        let config = read_config(&e.pool, WA).await.unwrap().unwrap();
+        let q = config
+            .question_for_slot("document_type")
+            .unwrap()
+            .id
+            .clone();
+        submit_wa(&e, "chat-custom", &[a(&q, &mine.id)], None)
+            .await
+            .unwrap();
+        submit_wa(&e, "chat-rma", &[a(&q, "rma_letter")], None)
+            .await
+            .unwrap();
+        crate::commands::document_types::save_document_type_adjustment_for_session(
+            &e.pool,
+            &e.user,
+            &e.key,
+            &e.persona,
+            "rma_letter",
+            &crate::conductor::model_block::document_type::SettingsPatch {
+                tone: Some("warm".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let draft_prompt = |run: &crate::conductor::lifecycle::FocusRun| {
+            run.focus_def
+                .as_ref()
+                .unwrap()
+                .steps
+                .iter()
+                .find(|s| s.action_id == "draft")
+                .unwrap()
+                .prompt_template
+                .clone()
+        };
+        let models = |run: &crate::conductor::lifecycle::FocusRun| {
+            run.focus_def
+                .as_ref()
+                .unwrap()
+                .steps
+                .iter()
+                .filter_map(|s| s.requirement.as_ref())
+                .map(|r| r.local_model.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // A capable computer with the writing model.
+        computer(&e, 8589, true).await;
+        let mut run = wa_run(&e, "chat-custom");
+        run.load().await.unwrap();
+        assert_eq!(run.launch.document_type.as_deref(), Some("cover_letter"));
+        assert_eq!(run.launch.settings.as_ref(), Some(&theirs));
+        let kept = run.launch.custom.as_ref().unwrap();
+        assert_eq!(kept.context_fields, vec!["job_title".to_owned()]);
+        assert_eq!(kept.sender, vec![SenderField::Name]);
+        let prompt = draft_prompt(&run);
+        let tested = &card8().document_type("cover_letter").unwrap().format_note;
+        assert!(prompt.contains(tested.as_str()), "the tested wording");
+        assert!(!prompt.contains(base.format_note.as_str()));
+        assert!(!models(&run).is_empty());
+        assert!(models(&run)
+            .iter()
+            .all(|m| m.as_deref() == Some("gemma4:12b-it-q4_K_M")));
+        for step in &run.focus_def.as_ref().unwrap().steps {
+            assert!(!step.prompt_template.contains("{sender_details}"));
+            assert!(!step.prompt_template.contains("{writer_context}"));
+        }
+        let mut run = wa_run(&e, "chat-rma");
+        run.load().await.unwrap();
+        let mut want = card8()
+            .document_type("rma_letter")
+            .unwrap()
+            .settings
+            .clone();
+        assert_eq!(want.latitude, Latitude::Framed, "card8 differs from today");
+        want.tone = "warm".to_owned();
+        assert_eq!(run.launch.settings.as_ref(), Some(&want));
+
+        // The same computer without it: no draft, in the base's words.
+        computer(&e, 8589, false).await;
+        for chat in ["chat-custom", "chat-rma"] {
+            assert!(matches!(
+                wa_run(&e, chat).load().await,
+                Err(LifecycleError::WritingModelNeeded)
+            ));
+        }
+
+        // A smaller computer: as before.
+        computer(&e, 6000, true).await;
+        let mut run = wa_run(&e, "chat-custom");
+        run.load().await.unwrap();
+        assert_eq!(run.launch.settings.as_ref(), Some(&theirs));
+        assert!(draft_prompt(&run).contains(base.format_note.as_str()));
+        assert!(models(&run).iter().all(Option::is_none));
+        let mut run = wa_run(&e, "chat-rma");
+        run.load().await.unwrap();
+        let mut want = reg.document_type("rma_letter").unwrap().settings.clone();
+        want.tone = "warm".to_owned();
+        assert_eq!(run.launch.settings.as_ref(), Some(&want));
+    }
+
+    /// Task 230 F3: the settings screen shows the layer a run of the chat uses. On a
+    /// computer that runs the writing model (downloaded or not) that is the card8
+    /// default of the type, which differs from today's (rma_letter: framed, not
+    /// strict); before, the screen showed today's default while the run drafted
+    /// with the other. On a smaller computer it is today's, as before.
+    #[tokio::test]
+    async fn the_settings_screen_shows_the_default_a_run_on_this_computer_uses() {
+        let e = env().await;
+        let reg = registry().unwrap();
+        let config = read_config(&e.pool, WA).await.unwrap().unwrap();
+        let q = config
+            .question_for_slot("document_type")
+            .unwrap()
+            .id
+            .clone();
+        submit_wa(&e, CHAT, &[a(&q, "rma_letter")], None)
+            .await
+            .unwrap();
+        let card8_rma = card8()
+            .document_type("rma_letter")
+            .unwrap()
+            .settings
+            .clone();
+        let today_rma = reg.document_type("rma_letter").unwrap().settings.clone();
+        assert_ne!(card8_rma, today_rma);
+        for (vram, installed, want) in [
+            (8589, true, &card8_rma),
+            (8589, false, &card8_rma),
+            (6000, true, &today_rma),
+        ] {
+            computer(&e, vram, installed).await;
+            let v = settings(&e, CHAT, WA).await.unwrap();
+            assert_eq!(v.usual.as_ref(), Some(want), "{vram} {installed}");
+            assert_eq!(v.chosen.as_ref(), Some(want), "{vram} {installed}");
+        }
     }
 
     #[tokio::test]

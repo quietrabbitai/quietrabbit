@@ -90,6 +90,7 @@ use crate::providers::errors::ProviderError;
 use crate::providers::hosted_call::{CallContext, HostedRoute};
 use crate::providers::hosted_client::{HostedClient, HostedRequest};
 use crate::providers::hosted_stream::{StreamEnd, StreamOutcome, StreamSink};
+use crate::providers::model_speed::OllamaFigures;
 use crate::providers::ollama_client::{check_context_window, LocalTiming, OllamaClient};
 use crate::providers::types::{
     CompletionStatus, ContextWindowStatusKind, GenerateOptions, GenerateRequest, GenerateResponse,
@@ -166,13 +167,23 @@ const ALLOWED_VOICE_ATTRIBUTES: &[&str] = &[
 
 static HOSTED_CLIENT: OnceLock<HostedClient> = OnceLock::new();
 static OLLAMA_CLIENT: OnceLock<OllamaClient> = OnceLock::new();
+static OLLAMA_RUN_CLIENT: OnceLock<OllamaClient> = OnceLock::new();
 
 pub(crate) fn hosted_client() -> &'static HostedClient {
     HOSTED_CLIENT.get_or_init(HostedClient::new)
 }
 
-fn ollama_client() -> &'static OllamaClient {
-    OLLAMA_CLIENT.get_or_init(OllamaClient::new)
+/// items.id=1064 P3, D2 (b): the client of a local call. `keep_model_loaded`
+/// (StepContext) picks the one that asks Ollama to keep the model loaded for the
+/// run's next step of the same model; the other sends no keep_alive.
+fn ollama_client(keep_model_loaded: bool) -> &'static OllamaClient {
+    if keep_model_loaded {
+        OLLAMA_RUN_CLIENT.get_or_init(|| {
+            OllamaClient::new().with_keep_alive(crate::providers::ollama_client::RUN_KEEP_ALIVE)
+        })
+    } else {
+        OLLAMA_CLIENT.get_or_init(OllamaClient::new)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -259,6 +270,12 @@ pub struct StepContext {
     /// ends as stopped) while a call already under way finishes and its reply
     /// is kept. None = never stopped this way (no lease).
     pub paid_stop: Option<tokio_util::sync::CancellationToken>,
+    /// items.id=1064 P3, Jason's D2 (b) of 2027-01-01: a local call asks Ollama to
+    /// keep its model loaded (RUN_KEEP_ALIVE) only when the run's next model step
+    /// asks for the same model (lifecycle::next_model_step_is_the_same). Otherwise
+    /// the call sends no keep_alive and Ollama's own default applies, so a run's
+    /// last step does not hold the model in memory for ten minutes.
+    pub keep_model_loaded: bool,
     /// items.id=716: Some when this run belongs to an API conversation bound to
     /// one provider and model. The run then uses exactly that destination (the
     /// user's preference is not consulted) through the same consent, limits,
@@ -581,21 +598,25 @@ impl StepExecutor {
                     )));
                 }
             },
-            (None, None) => {
-                select_model(
-                    pool,
-                    &ctx.step.task_type,
-                    ctx.effective_access,
-                    ctx.qr_hosted_provider_preference.as_deref(),
-                    Some(SelectionLookup {
-                        user_id: &ctx.user_id,
-                        key_hex: &ctx.key_hex,
-                        persona_id: &ctx.persona_id,
-                        focus_id: &ctx.focus_id,
-                    }),
-                )
-                .await?
-            }
+            (None, None) => match ctx.step.own_local_model() {
+                // items.id=902: an ordinary row on the computer's writing model.
+                Some(model) => SelectedModel::local(model.to_owned()),
+                None => {
+                    select_model(
+                        pool,
+                        &ctx.step.task_type,
+                        ctx.effective_access,
+                        ctx.qr_hosted_provider_preference.as_deref(),
+                        Some(SelectionLookup {
+                            user_id: &ctx.user_id,
+                            key_hex: &ctx.key_hex,
+                            persona_id: &ctx.persona_id,
+                            focus_id: &ctx.focus_id,
+                        }),
+                    )
+                    .await?
+                }
+            },
         };
 
         // items.id=921: from here to the end of the step, the privacy treatment keys
@@ -1082,6 +1103,8 @@ impl StepExecutor {
             .map(|h| ReplySink::new(h.clone(), ctx.step.action_id.clone()));
         let mut stream_tail = StreamTail::default();
         let mut local_timing: Option<LocalTiming> = None;
+        // items.id=1064 P1: Ollama's figures of a local call, for its speed.
+        let mut speed_figures: Option<OllamaFigures> = None;
 
         // items.id=778: a whole-body call has no partial text to keep, so a
         // stop simply ends the step. A streamed call is stopped through its
@@ -1143,7 +1166,7 @@ impl StepExecutor {
                 // items.id=1080: the words are passed on as they arrive. The
                 // screen is told first, so Stop applies from here.
                 sink.start();
-                let streamed = ollama_client()
+                let streamed = ollama_client(ctx.keep_model_loaded)
                     .generate_streamed(&request, sink, handle.token())
                     .await;
                 stream_tail = StreamTail {
@@ -1151,6 +1174,7 @@ impl StepExecutor {
                     cancelled: streamed.cancelled,
                 };
                 local_timing = Some(streamed.timing);
+                speed_figures = Some(streamed.timing.figures);
                 streamed.result
             } else if ctx
                 .step
@@ -1159,14 +1183,19 @@ impl StepExecutor {
                 .is_some_and(|r| crate::conductor::signoff::writes_a_draft(&r.block_stable_id))
             {
                 // items.id=908: a draft that loops is never shown.
+                let keep = ctx.keep_model_loaded;
                 crate::conductor::loop_guard::without_loops(
                     &request,
                     crate::conductor::loop_guard::ending_for(run_document_type(ctx)),
-                    |r| async move { ollama_client().generate(&r).await },
+                    |r| async move { ollama_client(keep).generate(&r).await },
                 )
                 .await
             } else {
-                ollama_client().generate(&request).await
+                let (result, timing) = ollama_client(ctx.keep_model_loaded)
+                    .generate_timed(&request)
+                    .await;
+                speed_figures = Some(timing.figures);
+                result
             }
         };
         // Handoff 4 task 14: after an explicit sign-out no further paid hosted
@@ -1324,6 +1353,19 @@ impl StepExecutor {
                 personal_flagged: g2.flagged,
                 audit_unavailable: g2.audit_unavailable,
             });
+        }
+
+        // items.id=1064 P1: a finished local call adds to its model's speed,
+        // after the screen was told the reply is complete, so the write never
+        // delays it.
+        if let Some(figures) = speed_figures.filter(|_| !hosted_step) {
+            crate::providers::model_speed::record(
+                &ctx.user_id,
+                &ctx.key_hex,
+                &request.model_id,
+                &figures,
+            )
+            .await;
         }
 
         // -- Step 12 — update TaskTrack --
@@ -1936,8 +1978,8 @@ fn missing_provider_error(
             plain_language: format!(
                 "This Focus is set to use only providers that don't require an account, \
                  so it can't use your hosted provider ({provider_name}). To use it, change \
-                 this Focus's 'Maximum permitted tier' setting to allow providers that \
-                 require an account. You can change this in Settings."
+                 'Where this Focus can send things' to allow providers that require an \
+                 account. You'll find it in the Library, under Your Focuses."
             ),
         },
         None => ConductorError::MissingQrHostedConfig {
@@ -1976,12 +2018,14 @@ async fn select_model(
     selection: Option<SelectionLookup<'_>>,
 ) -> Result<SelectedModel, ConductorError> {
     if effective_access == ExternalAccess::LocalOnly {
-        let model_id = match task_type {
-            "code" => "qwen2.5:7b",
-            "quick_response" | "summarization" => "llama3.2:3b",
-            _ => "llama3.1:8b",
-        }
-        .to_owned();
+        // items.id=753: the model of the step's role comes from the shipped
+        // file (block_data/local_models.json), never from a name in code.
+        let Some(models) = crate::providers::local_models::bundled() else {
+            return Err(ConductorError::OllamaModelMissing {
+                plain_language: "Quiet Rabbit's local models aren't installed yet.".to_owned(),
+            });
+        };
+        let model_id = models.for_task(task_type).to_owned();
         return Ok(SelectedModel {
             provider_id: None,
             model_id,
@@ -2778,30 +2822,31 @@ impl<L: DisclosureLogger> StepAttempt for RealAttempt<'_, L> {
 }
 
 /// The handling of a step's model error. A step that names its own local model
-/// (items.id=1105) offers and names nothing external.
+/// (items.id=1105) offers and names nothing external; what parks it is marked, so
+/// its reply offers Try again (items.id=902).
 fn handle_step_error(
     ctx: &StepContext,
     failure_handler: &FailureHandler,
     error: &ConductorError,
     retry_count: u32,
 ) -> FailureResult {
-    let own_model = ctx
-        .step
-        .requirement
-        .as_ref()
-        .is_some_and(|r| r.local_model.is_some());
-    let handle = if own_model {
+    let own_model = ctx.step.own_local_model();
+    let handle = if own_model.is_some() {
         FailureHandler::handle_own_model
     } else {
         FailureHandler::handle
     };
-    handle(
+    let mut result = handle(
         failure_handler,
         error,
         Some(&ctx.step.action_id),
         Some(&ctx.focus_id),
         retry_count,
-    )
+    );
+    if let Some(model) = own_model {
+        final_failure::mark_own_model(&mut result, error, model);
+    }
+    result
 }
 
 /// The retry loop of `StepExecutor::execute`: run an attempt, and retry a
@@ -3538,8 +3583,8 @@ pub(crate) fn conversation_read_after_brief(template: &str) -> bool {
 /// scope, chat_session_handoffs.id=316): at Tier 2 (`provider_id: Some(_)`),
 /// checks provider_models by its real `provider_id`/`model_id` columns
 /// (never a reconstructed composite id -- decisions.id=813) before falling
-/// back to the 3-entry hardcoded map. At qr_local (`provider_id: None`) the
-/// catalog is skipped entirely -- Ollama ids have no providers row to hang a
+/// back to the windows of the shipped model file (items.id=753). At qr_local
+/// (`provider_id: None`) the catalog is skipped entirely -- Ollama ids have no providers row to hang a
 /// catalog entry off yet (Ollama-as-qr_local wiring is a separate, larger,
 /// out-of-scope initiative). Not a full close of B4.
 pub(crate) async fn get_context_window(
@@ -3561,12 +3606,11 @@ pub(crate) async fn get_context_window(
         }
     }
 
-    match model_id {
-        "llama3.2:3b" => 4096,
-        "llama3.1:8b" => 8192,
-        "qwen2.5:7b" => 8192,
-        _ => crate::conductor::writing_profile::context_for(model_id).unwrap_or(2048),
-    }
+    // items.id=753: each model's window is in the shipped file (or its writing
+    // profile); any other model gets the old floor.
+    crate::providers::local_models::bundled()
+        .and_then(|m| m.num_ctx(model_id))
+        .unwrap_or(2048)
 }
 
 /// G1-2: the output budget of a model row. A row that rewrites a document (its
@@ -5120,9 +5164,9 @@ mod tests {
                 assert_eq!(
                     plain_language,
                     "This Focus is set to use only providers that don't require an account, \
-                     so it can't use your hosted provider (Fixture Host). To use it, change this \
-                     Focus's 'Maximum permitted tier' setting to allow providers that \
-                     require an account. You can change this in Settings."
+                     so it can't use your hosted provider (Fixture Host). To use it, change \
+                     'Where this Focus can send things' to allow providers that require an \
+                     account. You'll find it in the Library, under Your Focuses."
                 );
                 // Plain language only: no internal tier numbers.
                 assert!(!plain_language.contains("Tier 1"));
@@ -5610,6 +5654,7 @@ mod tests {
         let ctx = StepContext {
             stop: None,
             paid_stop: None,
+            keep_model_loaded: false,
             step: ActionDefinition {
                 action_id: "s1".to_owned(),
                 display_name: "Step 1".to_owned(),
@@ -5632,6 +5677,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "f".to_owned(),
             focus_run_id: "fr".to_owned(),
@@ -5686,6 +5732,7 @@ mod tests {
         let ctx = StepContext {
             stop: None,
             paid_stop: None,
+            keep_model_loaded: false,
             step: ActionDefinition {
                 action_id: "s1".to_owned(),
                 display_name: "Step 1".to_owned(),
@@ -5708,6 +5755,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "f".to_owned(),
             focus_run_id: "fr".to_owned(),
@@ -5748,6 +5796,7 @@ mod tests {
         let ctx = StepContext {
             stop: None,
             paid_stop: None,
+            keep_model_loaded: false,
             step: ActionDefinition {
                 action_id: "s1".to_owned(),
                 display_name: "Step 1".to_owned(),
@@ -5770,6 +5819,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "f".to_owned(),
             focus_run_id: "fr".to_owned(),
@@ -5821,6 +5871,7 @@ mod tests {
         StepContext {
             stop: None,
             paid_stop: None,
+            keep_model_loaded: false,
             step: ActionDefinition {
                 action_id: "s1".to_owned(),
                 display_name: "Step 1".to_owned(),
@@ -5843,6 +5894,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "focus-1".to_owned(),
             focus_run_id: "run-1".to_owned(),
@@ -6670,7 +6722,7 @@ mod tests {
             .find("if let Some(error) = missing_provider_error(")
             .expect("the 4.5 gate");
         let local = prod
-            .find("ollama_client().generate(&request)")
+            .find(".generate_timed(&request)")
             .expect("the local branch");
         assert!(guard < gate, "the guard must precede step 4.5");
         assert!(gate < local);
@@ -9474,7 +9526,7 @@ mod tests {
                 // service: with its own model, or an ordinary one.
                 let req = own_model.then(|| {
                     let mut req = local_req();
-                    req.local_model = Some("gemma4:12b".to_owned());
+                    req.local_model = Some("gemma4:12b-it-q4_K_M".to_owned());
                     req
                 });
                 let ctx = resolved_ctx(req, ExternalAccess::LocalOnly, None, "Write it.");
@@ -9495,6 +9547,10 @@ mod tests {
                 let case = format!("own_model {own_model}, {status} {body}");
                 assert_eq!(result.plain_language, said, "{case}");
                 assert_eq!(result.action, action, "{case}");
+                // items.id=902: the parked reply offers Try again; an ordinary
+                // local step is as before.
+                let button = final_failure::payload_for(&result, "r", "m");
+                assert_eq!(button.is_some(), own_model, "{case}");
                 // Every attempt ran, on one model.
                 let sent = server.captured();
                 assert_eq!(sent.len(), attempts, "{case}");
@@ -13190,7 +13246,7 @@ mod tests {
         with_temp_shared_db(|pool| async move {
             install_local_models(&pool).await;
             let mut req = local_req();
-            req.local_model = Some("gemma4:12b".to_owned());
+            req.local_model = Some("gemma4:12b-it-q4_K_M".to_owned());
             let mut ctx = resolved_ctx(
                 Some(req.clone()),
                 ExternalAccess::LocalOnly,
@@ -13206,7 +13262,7 @@ mod tests {
                 .await
                 .map_err(|e| format!("{e:?}"))
                 .unwrap();
-            assert_eq!(sel.selected.model_id, "gemma4:12b");
+            assert_eq!(sel.selected.model_id, "gemma4:12b-it-q4_K_M");
             assert!(sel.fallbacks.is_empty());
         })
         .await;
@@ -15377,6 +15433,91 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             assert!(!logs.iter().any(|l| l.contains("zebrafin")));
+        }
+
+        /// items.id=1064 P1: a finished local reply adds one sample to its
+        /// model's speed in the account's keys database.
+        #[tokio::test]
+        async fn a_finished_local_reply_adds_to_its_models_speed() {
+            let steps = vec![
+                piece("words"),
+                line(
+                    serde_json::json!({"model": "stub", "response": "", "done": true,
+                    "eval_count": 40, "eval_duration": 2_000_000_000u64,
+                    "prompt_eval_count": 10, "prompt_eval_duration": 20_000_000u64,
+                    "load_duration": 1_000_000_000u64}),
+                ),
+            ];
+            with_rig(steps, |pool, rig, server| async move {
+                let _server = server;
+                let (out, _, _) = run_once(&rig.ctx, &pool).await;
+                assert!(out.unwrap().is_none());
+                let speeds =
+                    crate::providers::model_speed::read_all(SPEND_USER, &rig.key_hex).await;
+                assert_eq!(speeds.len(), 1, "{speeds:?}");
+                assert!(
+                    crate::providers::curated_models::CURATED_LOCAL_MODEL_TAGS
+                        .contains(&speeds[0].0.as_str()),
+                    "the speed is kept under the model the step used: {}",
+                    speeds[0].0
+                );
+                assert_eq!(speeds[0].1.samples, 1);
+                assert!((speeds[0].1.reply_median - 20.0).abs() < 1e-9);
+                assert_eq!(speeds[0].1.load_ms, Some(1_000));
+            })
+            .await;
+        }
+
+        /// items.id=1064 P3: a run's local call asks Ollama to keep its model
+        /// loaded for the run's next step of that model.
+        #[tokio::test]
+        async fn a_runs_local_call_sends_the_run_keep_alive() {
+            let steps = vec![
+                piece("words"),
+                line(serde_json::json!({"model": "stub", "response": "", "done": true})),
+            ];
+            with_rig(steps, |pool, mut rig, server| async move {
+                rig.ctx.keep_model_loaded = true;
+                let (out, _, _) = run_once(&rig.ctx, &pool).await;
+                assert!(out.unwrap().is_none());
+                let sent = server.captured();
+                let generate = sent
+                    .iter()
+                    .find(|r| r.json().get("prompt").is_some())
+                    .expect("the generate request");
+                assert_eq!(
+                    generate.json()["keep_alive"],
+                    serde_json::json!(crate::providers::ollama_client::RUN_KEEP_ALIVE)
+                );
+            })
+            .await;
+        }
+
+        /// items.id=1064 P3, D2 (b): a local call whose run has no next step of the
+        /// same model sends no keep_alive, so Ollama's own default applies and the
+        /// model is not held in memory for ten minutes after the run.
+        #[tokio::test]
+        async fn a_local_call_with_no_next_step_of_its_model_sends_no_keep_alive() {
+            let steps = vec![
+                piece("words"),
+                line(serde_json::json!({"model": "stub", "response": "", "done": true})),
+            ];
+            with_rig(steps, |pool, rig, server| async move {
+                assert!(!rig.ctx.keep_model_loaded);
+                let (out, _, _) = run_once(&rig.ctx, &pool).await;
+                assert!(out.unwrap().is_none());
+                let sent = server.captured();
+                let generate = sent
+                    .iter()
+                    .find(|r| r.json().get("prompt").is_some())
+                    .expect("the generate request");
+                assert!(
+                    generate.json().get("keep_alive").is_none(),
+                    "no keep_alive: {}",
+                    generate.json()
+                );
+            })
+            .await;
         }
 
         #[tokio::test]

@@ -59,7 +59,7 @@ Quiet Rabbit routes work by how far it leaves your device, and you choose at eve
   a hosted provider you choose (API Chat) is planned for the first release and will also be
   opt-in.
 
-For a sensitive Focus, set its ceiling (Maximum permitted tier) to "Local only" and Quiet Rabbit runs its AI steps for it on your machine.
+For a sensitive Focus, open Your Focuses in the Library and set "Where this Focus can send things" to "Local only". Quiet Rabbit then runs its AI steps for it on your machine.
 When the privacy filter spots something personal in what Quiet Rabbit is about to send, you decide what happens to it. Answers you ask it to remember are reused, including with a different service.
 
 ---

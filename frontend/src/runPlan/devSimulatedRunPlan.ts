@@ -108,6 +108,8 @@ export function simulatedPlan(mode: SimulatedMode, focusId: string): RunPlanView
       { kind: 'manual_handoff', listed: false, reason: 'a_path_calls_a_model' },
     ],
     alternatives: [],
+    // items.id=1064 P2: no screen shows the duration yet.
+    duration: { status: 'not_measured_yet', low_seconds: null, high_seconds: null, not_measured_steps: 1 },
   }
 }
 

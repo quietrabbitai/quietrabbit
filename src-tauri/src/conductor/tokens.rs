@@ -205,6 +205,20 @@ impl FromStr for ExternalAccess {
 // ActionDefinition
 // ---------------------------------------------------------------------------
 
+/// items.id=902 (decisions.id=1017): whether an ordinary step asks for the writing
+/// model of this computer. A model block says so through its requirement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WritingModel {
+    /// The model of its task type, as every ordinary step.
+    #[default]
+    NotAsked,
+    /// The row says `uses_writing_model`. Until the run start, and for a computer
+    /// without a writing profile, its model is as above.
+    Asked,
+    /// Set at run start (run_settings::reexpand): this local model and no other.
+    On(String),
+}
+
 /// Internal representation of a single step from a .focus file.
 /// Populated during Phase 1 LOAD. Immutable by construction —
 /// no &mut methods after build. Python oracle: frozen dataclass.
@@ -340,6 +354,20 @@ pub struct ActionDefinition {
     /// pure handler). The executor does not read this field yet: model choice
     /// stays on executor::select_model() until the resolver (B2) reads it.
     pub requirement: Option<crate::conductor::model_block::config::ModelRequirement>,
+    /// items.id=902: see [`WritingModel`]. Always NotAsked on a block row.
+    pub writing_model: WritingModel,
+}
+
+impl ActionDefinition {
+    /// The one local model this step runs on in this pass, when a writing profile
+    /// set one: on a model block's requirement or on the ordinary row itself.
+    pub fn own_local_model(&self) -> Option<&str> {
+        match (&self.requirement, &self.writing_model) {
+            (Some(r), _) => r.local_model.as_deref(),
+            (None, WritingModel::On(model)) => Some(model),
+            (None, _) => None,
+        }
+    }
 }
 
 impl ActionDefinition {
@@ -466,6 +494,7 @@ mod tests {
             store_op: None,
             and_guards: Vec::new(),
             requirement: None,
+            writing_model: crate::conductor::tokens::WritingModel::NotAsked,
         }
     }
 

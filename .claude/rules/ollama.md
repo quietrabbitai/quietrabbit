@@ -285,6 +285,14 @@ mismatch (ollama_client verify_pulled_model); if the list cannot be read the ins
 stays and the model is not marked installed. The OCR model is not curated and has no providers row; it is
 pulled only by download_image_reader_model (items.id=1090; see image-text.md).
 
+MAC BUILDS AND RENAMES (items.id=1105). One library name can hold a second build that only Apple chip
+Macs pick (MLX, another digest): check each name for one BEFORE pinning it, and again at a pin bump of
+Ollama. The rule and the state of each name stand at the pins. A name that changes for this goes into
+RENAMED_MODELS: providers/local_model_reconcile.rs carry_renamed then gives a copy on disk its new name
+at the next start (/api/copy, check of the digest, /api/delete of the old name), with no download. Run
+against a real 0.40.19 server with made-up files on Linux, 2027-01-02: both names show one digest, the
+files stay when the old name goes, and go with the last name.
+
 ## Cut-off answers (items.id=1028, NET-9)
 An answer with done_reason "length" (stopped at num_predict or the context window) is
 CompletionStatus::Truncated on /api/generate and /api/chat, never Complete. The Writing Assistant
@@ -313,6 +321,15 @@ local-reply-stream rule); every other local call is shown when it is whole. A
 run waiting for the one inference slot gives up after 60 s ("busy"), and ingest
 and extract calls do not take the slot: Ollama queues them behind a reply in
 progress (seen: 16.7 s), so their own first-output wait includes that queue.
+
+## Speed and keep_alive (items.id=1064)
+- The final line's eval_count, eval_duration, prompt_eval_count, prompt_eval_duration and
+  load_duration are kept on LocalTiming.figures (generate_timed, generate_streamed); the
+  executor turns them into the user's model speed (providers/model_speed.rs). LIVE NOT
+  CHECKED: the values a real 0.40.19 sends.
+- The executor's client sends keep_alive RUN_KEEP_ALIVE ("10m") with every generate call of a
+  run, so one model's next step does not load it again after a gap. Other clients send none
+  (Ollama's 5 minutes). The resolver stays pure: nothing reads which model is loaded.
 
 ## Thinking off (items.id=1100)
 The /api/generate and /api/chat bodies carry `"think": false`, with no /api/show lookup: on 0.40.19

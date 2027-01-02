@@ -306,6 +306,7 @@ fn resolved(document_type: &str) -> Resolved {
             mode: None,
             document_type: Some(document_type.to_owned()),
             settings: Some(t.settings.clone()),
+            custom: None,
         },
         mode_envelope: None,
     }
@@ -436,6 +437,7 @@ fn a_block_handler_is_given_only_its_declared_seeds() {
         declared_inputs: vec!["content_brief".to_owned()],
         store_op: None,
         requirement: None,
+        writing_model: crate::conductor::tokens::WritingModel::NotAsked,
     };
     let seeds: HashMap<String, String> = [
         ("content_brief", "the brief"),

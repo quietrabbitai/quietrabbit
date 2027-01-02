@@ -417,6 +417,8 @@ pub const RESIDUAL_SHARED_SCHEMA: &[ResidualTable] = &[
             "retention_days_override",
             "context_window_source",
             "context_window_as_of",
+            // items.id=1085 U5 (shared_062): the model this one replaces.
+            "replaces",
         ],
     },
     ResidualTable {

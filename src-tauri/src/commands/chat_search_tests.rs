@@ -56,9 +56,16 @@ fn key() -> String {
 
 /// A listed chat holding one message, saved as the app saves them.
 async fn say(persona: &str, context: &str, sender: &str, text: &str) -> String {
-    chat_store::ensure_chat_and_bump_activity(USER, persona, &key(), context, Some("a title"))
-        .await
-        .unwrap();
+    chat_store::ensure_chat_and_bump_activity(
+        USER,
+        persona,
+        &key(),
+        context,
+        Some("a title"),
+        None,
+    )
+    .await
+    .unwrap();
     let mut conn = message_store::open_messages_db(USER, persona, &key())
         .await
         .unwrap();
@@ -239,6 +246,7 @@ async fn messages_written_before_the_index_are_indexed_by_its_migration() {
         "ALTER TABLE messages DROP COLUMN kind",
         "ALTER TABLE messages DROP COLUMN check_json",
         "ALTER TABLE messages DROP COLUMN is_draft",
+        "ALTER TABLE chats DROP COLUMN focus_id",
         "DELETE FROM schema_version WHERE version > 7",
     ] {
         run(MINE, sql).await;

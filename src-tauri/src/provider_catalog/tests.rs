@@ -2862,3 +2862,155 @@ mod signed {
         .await;
     }
 }
+
+// -- items.id=1085 U5: which older model a model replaces ------------------------------
+
+#[tokio::test]
+async fn a_catalog_sets_and_clears_replaces_and_rollback_restores_it() {
+    with_db(|pool| async move {
+        seed(&pool).await;
+        let original = dump(&pool).await;
+        let set = doc(json!({
+            "catalog_version": 2026101501u64,
+            "models":[{"provider_id": HOST_A, "model_id": "model-1", "replaces": "model-2"}],
+            "new_models":[{"provider_id": HOST_B, "model_id": "only-2", "replaces": "only",
+                "pricing": price("1", "2", "2026-10-15"),
+                "context_window": {"tokens": 4000, "as_of": "2026-10-15"},
+                "output_limit": {"key": "max_tokens", "tokens": 300}}]
+        }));
+        let out = apply_recorded(&pool, &set).await;
+        assert!(out
+            .changes
+            .iter()
+            .any(|c| c.provider_id == HOST_A && c.field == "replaces"));
+        let id = format!("{HOST_A}:model-1");
+        assert_eq!(
+            col_text(&pool, "provider_models", &id, "replaces")
+                .await
+                .as_deref(),
+            Some("model-2")
+        );
+        assert_eq!(
+            col_text(
+                &pool,
+                "provider_models",
+                &format!("{HOST_B}:only-2"),
+                "replaces"
+            )
+            .await
+            .as_deref(),
+            Some("only")
+        );
+        // null clears it.
+        let clear = doc(json!({"catalog_version": 2026101502u64,
+            "models":[{"provider_id": HOST_A, "model_id": "model-1", "replaces": null}]}));
+        apply_recorded(&pool, &clear).await;
+        assert_eq!(
+            col_text(&pool, "provider_models", &id, "replaces").await,
+            None
+        );
+        rollback_latest(&pool, now()).await.unwrap();
+        assert_eq!(
+            col_text(&pool, "provider_models", &id, "replaces")
+                .await
+                .as_deref(),
+            Some("model-2")
+        );
+        rollback_latest(&pool, now()).await.unwrap();
+        assert_eq!(dump(&pool).await, original, "every row is back as it was");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_replaces_that_breaks_the_rule_is_refused_and_writes_nothing() {
+    with_db(|pool| async move {
+        seed(&pool).await;
+        let before = dump(&pool).await;
+        let m = |model: &str, replaces: &str| {
+            json!({"provider_id": HOST_A, "model_id": model, "replaces": replaces})
+        };
+        let cases = [
+            // Itself.
+            vec![m("model-1", "model-1")],
+            // No such model at this provider (HOST_B's model is not HOST_A's).
+            vec![m("model-1", "only")],
+            vec![m("model-1", "no-such-model")],
+            // Two live successors of one model.
+            vec![m("model-1", "model-3"), m("model-2", "model-3")],
+            // A loop.
+            vec![m("model-1", "model-2"), m("model-2", "model-1")],
+            // Not a model id at all.
+            vec![m("model-1", "has spaces")],
+        ];
+        for models in cases {
+            let d = doc(json!({"models": models}));
+            let got = run(&pool, &d).await.unwrap_err();
+            assert_eq!(got.code, codes::REJECT_REPLACES, "{models:?}");
+            assert_eq!(dump(&pool).await, before, "{models:?}");
+        }
+        // A retired model may share an old model with a live one, and a chain
+        // without a loop is fine.
+        let ok = doc(json!({"models": [m("model-3", "model-2"), m("model-1", "model-2")]}));
+        run(&pool, &ok).await.unwrap();
+    })
+    .await;
+}
+
+#[test]
+fn replaces_fault_follows_chains_and_names_the_first_bad_model() {
+    let row =
+        |m: &str, r: Option<&str>, s: &str| (m.to_owned(), r.map(str::to_owned), s.to_owned());
+    assert_eq!(replaces_fault(&[]), None);
+    // A to B to C: a chain, no loop.
+    let chain = [
+        row("c", Some("b"), "active"),
+        row("b", Some("a"), "deprecated"),
+        row("a", None, "active"),
+    ];
+    assert_eq!(replaces_fault(&chain), None);
+    let three_loop = [
+        row("a", Some("c"), "active"),
+        row("b", Some("a"), "active"),
+        row("c", Some("b"), "active"),
+    ];
+    assert!(replaces_fault(&three_loop).is_some());
+}
+
+#[test]
+fn a_catalog_with_replaces_must_say_the_app_has_the_column() {
+    let body = json!({"format":1,"catalog_version":2026111501u64,
+        "models":[{"provider_id":"p","model_id":"m","replaces":"old"}]})
+    .to_string();
+    let manifest = |min: u32| Manifest {
+        format: 1,
+        catalog_version: 2026111501,
+        min_shared_schema: min,
+        asset_name: CATALOG_ASSET_NAME.to_owned(),
+        size: body.len() as u64,
+        sha256: "0".repeat(64),
+    };
+    assert_eq!(
+        parse_body(&manifest(REPLACES_MIN_SCHEMA - 1), body.as_bytes())
+            .unwrap_err()
+            .code,
+        codes::ERROR_CATALOG_INVALID
+    );
+    assert!(parse_body(&manifest(REPLACES_MIN_SCHEMA), body.as_bytes()).is_ok());
+}
+
+/// No shipped migration may give a model a broken `replaces`: the rule apply
+/// enforces holds for the release's own rows too.
+#[tokio::test]
+async fn the_shipped_rows_keep_the_replaces_rule() {
+    with_db(|pool| async move {
+        let providers: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT provider_id FROM provider_models")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        check_replaces(&mut conn, &providers).await.unwrap();
+    })
+    .await;
+}

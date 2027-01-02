@@ -163,7 +163,7 @@
         "licenses/spdx/Apache-2.0.txt"
       ],
       "model_tags": [
-        "gemma4:12b"
+        "gemma4:12b-it-q4_K_M"
       ]
     },
     {

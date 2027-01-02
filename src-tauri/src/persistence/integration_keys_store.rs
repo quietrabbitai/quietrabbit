@@ -1218,6 +1218,7 @@ mod tests {
             // which adds columns to provider_consent) and keys_012 (items.id=756), an UPDATE.
             // keys_013 (items.id=756) adds a column, which cannot be added
             // twice, so the column is dropped here and re-added by the open.
+            // keys_014 (items.id=1085) creates model_update_choice IF NOT EXISTS.
             for table in [
                 "provider_rate_snapshot",
                 "provider_live_models",
@@ -1233,7 +1234,7 @@ mod tests {
                 .await
                 .unwrap();
             sqlx::query(
-                "DELETE FROM schema_version WHERE version IN (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)",
+                "DELETE FROM schema_version WHERE version IN (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)",
             )
             .execute(&mut conn)
             .await

@@ -766,6 +766,7 @@
       "chatHistoryAction": "Chat History",
       "userInfoAction": "User Info",
       "groupInfoAction": "Group Info",
+      "yourFocusesAction": "Your Focuses",
       "noPersonaSelected": "Select a Persona above to see its content."
     },
     "shared": {
@@ -926,7 +927,8 @@
       "copied": "Copied.",
       "cancelled": "Search cancelled. Nothing was sent.",
       "openFailed": "Your browser could not be opened. Copy the search and paste it into your browser.",
-      "localOnly": "Web search is off because this chat is set to stay on this device.",
+      "localOnly": "Web searches are turned off for this chat. You can turn them on in the Library, under Your Focuses.",
+      "settingUnreadable": "Couldn't check whether web searches are turned on for this chat. Nothing was sent. Ask again to search.",
       "checkNotReady": "Web search is not available until the privacy check is ready. Nothing was sent.",
       "checkFailed": "Quiet Rabbit could not check this search for private details, so it was not sent.",
       "errorNotWaiting": "This search is no longer waiting. Nothing was sent. Ask again to search.",
@@ -998,26 +1000,36 @@
       "allLabel": "All",
       "activeMarkTitle": "This is the active persona elsewhere in the app"
     },
+    "yourFocuses": {
+      "heading": "Your Focuses",
+      "loading": "Loading your Focuses…",
+      "empty": "This Persona has no Focuses yet.",
+      "loadError": "Could not load your Focuses: {{message}}"
+    },
     "focusSettings": {
       "crumbLabel": "Focus settings",
-      "heading": "Settings for {{focusId}}",
+      "heading": "Settings for {{focusName}}",
       "loading": "Loading Focus settings…",
       "loadError": "Could not load Focus settings: {{message}}",
       "saveError": "Could not save: {{message}}",
-      "privacyTierLabel": "Privacy tier",
-      "maxPermittedTierLabel": "Maximum permitted tier",
+      "maxPermittedTierLabel": "Where this Focus can send things",
       "maxPermittedTierLocalOnlyLabel": "Local only — AI runs on this device",
       "maxPermittedTierAnonymousRequiredLabel": "Only providers that don't require an account",
-      "maxPermittedTierAnonymousPreferredLabel": "Providers that don't require an account, preferred — others allowed",
+      "maxPermittedTierAnonymousPreferredLabel": "Providers that do not require an account first, others allowed",
       "maxPermittedTierUnrestrictedLabel": "Any provider, including ones that require an account",
       "tierRedLabel": "1 — strictest (local only)",
       "tierYellowLabel": "2 — Tier 1.5/2 hosted inference allowed",
       "tierGreenLabel": "3 — Cloud Chat external services allowed",
+      "localOnlyFocus": "The AI in this Focus always runs on this computer.",
+      "webSearchLabel": "Offer web searches",
+      "webSearchNote": "Quiet Rabbit drafts the search. Nothing is sent until you press Search.",
       "saveButton": "Save",
+      "saved": "Saved.",
       "gateConfirmHeading": "This will loosen privacy for this Focus:",
       "gateConfirmPrivacyTier": "Privacy tier: {{from}} → {{to}}",
       "gateConfirmProtected": "Focus profile moves to Protected",
-      "gateConfirmMaxPermittedTier": "Maximum permitted tier: {{from}} → {{to}}",
+      "gateConfirmMaxPermittedTier": "Where this Focus can send things: {{from}} → {{to}}",
+      "gateConfirmWebSearch": "Quiet Rabbit will offer web searches in this Focus.",
       "confirmProceed": "Confirm",
       "confirmCancel": "Cancel"
     },
@@ -1179,6 +1191,16 @@
       "invalid_context_key": "This chat is not available.",
       "handoff_state_unavailable": "Couldn't check where your hand-off stands. Try again in a moment."
     }
+  },
+  "focusScreen": {
+    "plainChat": "Chat",
+    "start": "Start",
+    "tryAgain": "Try again",
+    "title": "{{focus}} · {{choice}}",
+    "change": "Change",
+    "changeLabel": "Change what you are writing",
+    "close": "Close {{focus}}",
+    "closeUnnamed": "Close"
   },
   "launch": {
     "error": {
@@ -1369,7 +1391,9 @@
     "personaLookupUnavailable": "Couldn't check this Persona just now. Try again.",
     "writingModelNeeded": "I need the larger writing model before I can write here. Try again once it is ready.",
     "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it.",
-    "turnSavedNoReply": "Your message was saved, but the reply could not be started. Send a new message to continue."
+    "focusLimitUnavailable": "Couldn't open this Focus's settings just now. Try again.",
+    "turnSavedNoReply": "Your message was saved, but the reply could not be started. Send a new message to continue.",
+    "chatFocusMismatch": "This chat was started in a different Focus. Start a new chat to send this."
   },
   "screenErrors": {
     "fileDamaged": "This file is damaged and can't be opened.",
@@ -1395,5 +1419,22 @@
     "turnedOff": "The writing model is turned off. Turn it on and I can write here.",
     "turnOn": "Turn on",
     "notTurnedOn": "I couldn't turn it on. Try again."
+  },
+  "documentType": {
+    "error": {
+      "persona_not_found": "This persona is not available.",
+      "not_found": "That kind of document is not available.",
+      "invalid_settings": "One of those settings is not available for this kind of document.",
+      "unreadable": "Your saved settings for this kind of document can't be read. Reset them to the defaults to go on.",
+      "name_taken": "You already have a kind of document with that name.",
+      "invalid_name": "Give it a name of up to 80 characters, without %, { or }.",
+      "widens_base": "A kind of document you make can only leave out details, not add them.",
+      "too_many": "You can keep up to 50 kinds of document of your own. Delete one to make another.",
+      "no_document_type": "That document wasn't written as a kind of document, so there is nothing to copy.",
+      "settings_changed": "The settings of that chat changed after the document was written, so they can't be copied from it.",
+      "no_local_model": "There is no model on this computer that can write the preview yet.",
+      "preview_cancelled": "A newer preview replaced this one.",
+      "document_type_unavailable": "Couldn't save the settings. Try again in a moment."
+    }
   }
 }

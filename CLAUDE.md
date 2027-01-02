@@ -127,7 +127,7 @@ Node >= 22.6 (it runs the plain-node test files with --experimental-strip-types)
 - [local-reply-stream](.claude/rules/local-reply-stream.md) — Local chat replies shown as written: eligibility, events, Stop, the row, times
 - [high-risk-details](.claude/rules/high-risk-details.md) — Card, ID, bank and secret details: the check, the this-computer-only mark, who must call it
 - [library-export](.claude/rules/library-export.md) — Export to Word: check and password, save window, record, .docx mapping
-- [app-shell](.claude/rules/app-shell.md) — Refused messages, right-click menu, render error screen, Library names and late imports
+- [app-shell](.claude/rules/app-shell.md) — Refused messages, right-click menu, render error screen, Library names and late imports, Your Focuses
 - [chat-search](.claude/rules/chat-search.md) — Search of past chats: word index, search model, vectors, indexer stop rules, fixed quality set
 - [image-text](.claude/rules/image-text.md) — Imported files: image reader install and background read, text encodings, notices, blob threads
 In-repo docs: [README](README.md), [SETUP_GUIDE](SETUP_GUIDE.md), [CONTRIBUTING](CONTRIBUTING.md), [frontend/README](frontend/README.md).

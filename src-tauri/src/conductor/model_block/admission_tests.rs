@@ -877,6 +877,22 @@ async fn an_unknown_step_type_or_task_type_in_a_database_row_is_a_load_error() {
                 "output_var": "x", "prompt_template": "hi"}),
             None,
         ),
+        // items.id=902: only a local generate step may ask for the writing model.
+        (
+            json!({"routing_tier": 2, "task_type": "quick_response",
+                "output_var": "x", "prompt_template": "hi", "uses_writing_model": true}),
+            Some("uses_writing_model"),
+        ),
+        (
+            json!({"routing_tier": 1, "task_type": "quick_response", "step_type": "post_process",
+                "output_var": "x", "prompt_template": "hi", "uses_writing_model": true}),
+            Some("uses_writing_model"),
+        ),
+        (
+            json!({"routing_tier": 1, "task_type": "quick_response",
+                "output_var": "x", "prompt_template": "hi", "uses_writing_model": true}),
+            None,
+        ),
     ];
     for (n, (custom, expect)) in cases.into_iter().enumerate() {
         let focus_id = format!("bad-type-{n}");

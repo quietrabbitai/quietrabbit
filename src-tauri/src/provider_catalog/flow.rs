@@ -195,6 +195,10 @@ pub(crate) fn parse_body(manifest: &Manifest, body: &[u8]) -> Result<CatalogDoc,
     if !doc.capabilities.is_empty() && manifest.min_shared_schema < CAPABILITIES_MIN_SCHEMA {
         return fail(codes::ERROR_CATALOG_INVALID, "capabilities_schema");
     }
+    // items.id=1085 U5: the same for provider_models.replaces.
+    if doc.names_replaces() && manifest.min_shared_schema < super::format::REPLACES_MIN_SCHEMA {
+        return fail(codes::ERROR_CATALOG_INVALID, "replaces_schema");
+    }
     Ok(doc)
 }
 
