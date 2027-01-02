@@ -1,6 +1,7 @@
 // src-tauri/src/commands/own_model_retry_tests.rs
 //
-// items.id=902: Try again on a reply whose writing model could not start. The run
+// items.id=902: Try again on a reply whose writing model could not start, and the
+// rows that only ask the user something, which use that model too. The run
 // is the shipped Writing Assistant on a computer that has the writing model; the
 // model server is a canned one on the loopback. REAL: load, the executor and its
 // retries, the park and its snapshot, rehydrate, the resume claim and
@@ -43,7 +44,9 @@ mod tests {
     }
 
     impl Chat {
-        async fn new() -> Self {
+        /// A chat on a computer with `vram` MB of graphics memory (8589 and more
+        /// needs the writing model).
+        async fn new(vram: u32) -> Self {
             crate::persistence::migrations::migrate_shared_db()
                 .await
                 .expect("shared.db");
@@ -79,7 +82,7 @@ mod tests {
             .await
             .expect("create_persona");
             let computer = serde_json::to_string(
-                &crate::conductor::writing_profile::tests::computer(8589, 32000),
+                &crate::conductor::writing_profile::tests::computer(vram, 32000),
             )
             .unwrap();
             sqlx::query(
@@ -218,7 +221,7 @@ mod tests {
         std::env::set_var("QR_DATA_ROOT", dir.path());
         crate::ollama_sidecar::force_trust_for_test(true);
 
-        let chat = Chat::new().await;
+        let chat = Chat::new(8589).await;
         let attempts = 1 + MAX_RETRIES as usize;
         let mut answers: Vec<Canned> = (0..2 * attempts).map(|_| could_not_load()).collect();
         // The model reads the turn and hands back what the note must say.
@@ -291,6 +294,74 @@ mod tests {
         }
         // The press runs the step that failed, on the same words.
         assert_eq!(sent[0].json()["prompt"], sent[attempts].json()["prompt"]);
+
+        crate::ollama_sidecar::force_trust_for_test(false);
+        match saved_root {
+            Some(v) => std::env::set_var("QR_DATA_ROOT", v),
+            None => std::env::remove_var("QR_DATA_ROOT"),
+        }
+    }
+
+    /// A message the model cannot read makes the chat ask for the details. Where
+    /// the writing model is required it asks, and when it cannot start the reply
+    /// offers Try again, with no other model called. A smaller computer asks with
+    /// the model of every short reply, as before.
+    #[tokio::test]
+    async fn the_question_rows_use_the_writing_model_where_it_is_required() {
+        let _lock = crate::test_support::ENV_MUTEX.lock().await;
+        let saved_root = std::env::var("QR_DATA_ROOT").ok();
+        crate::ollama_sidecar::force_trust_for_test(true);
+        let said = |text: &str| {
+            Canned::json(
+                200,
+                &format!(
+                    "{}\n",
+                    serde_json::json!({"response": text, "done": true, "model": "stub"})
+                ),
+            )
+        };
+        const ASKED: &str = "What is it for, and who is it to?";
+        for (vram, asks_with) in [(8589, model()), (6000, "llama3.2:3b")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            std::env::set_var("QR_DATA_ROOT", dir.path());
+            let chat = Chat::new(vram).await;
+            let server = LoopbackServer::start(vec![said("no notes"), said(ASKED)]);
+            let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+            let (mut run, run_id) = chat.send().await;
+            let result = run.execute_full().await;
+            assert_eq!(
+                chat.finalize(&run_id, &result).await,
+                ReplyOutcome::ChatFiled
+            );
+            assert_eq!(chat.rows().await[1].content, ASKED);
+            let sent = server.captured();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[1].json()["model"], asks_with, "{vram}");
+            assert_eq!(sent[0].json()["model"] == model(), vram == 8589);
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("QR_DATA_ROOT", dir.path());
+        let chat = Chat::new(8589).await;
+        let attempts = 1 + MAX_RETRIES as usize;
+        let mut answers = vec![said("no notes")];
+        answers.extend((0..attempts).map(|_| could_not_load()));
+        answers.push(said(ASKED));
+        let server = LoopbackServer::start(answers);
+        let _port = crate::ollama_sidecar::ForcedPortGuard::set(server.port());
+        let (mut run, run_id) = chat.send().await;
+        let result = run.execute_full().await;
+        let failure = result.as_ref().unwrap().failure.as_ref().unwrap();
+        assert_eq!(failure.plain_language, COULD_NOT_START);
+        assert!(payload_for(failure, &run_id, "m").is_some());
+        chat.finalize(&run_id, &result).await;
+        let result = chat.try_again(&run_id).await;
+        chat.finalize(&run_id, &result).await;
+        let rows = chat.rows().await;
+        assert_eq!((rows.len(), rows[1].content.as_str()), (2, ASKED));
+        let sent = server.captured();
+        assert_eq!(sent.len(), 2 + attempts);
+        assert!(sent.iter().all(|c| c.json()["model"] == model()));
 
         crate::ollama_sidecar::force_trust_for_test(false);
         match saved_root {

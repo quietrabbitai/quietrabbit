@@ -64,7 +64,7 @@ use crate::conductor::model_block::document_type::{
 use crate::conductor::model_block::{
     model_block_spec, ExpandInput, ModelOrigin, EXTERNAL_MODEL_BLOCKS_ALLOWED,
 };
-use crate::conductor::tokens::ExternalAccess;
+use crate::conductor::tokens::{ExternalAccess, WritingModel};
 
 /// What a run resolved from its launch answers. Empty for a Focus with no launch
 /// config. Seeded by seeding::seed_pass: the values of the Launch bound names come
@@ -333,6 +333,15 @@ pub fn reexpand(
         new.and_guards = std::mem::take(&mut slot.and_guards);
         new.schedule_trigger = slot.schedule_trigger.take();
         *slot = new;
+    }
+    // items.id=902: the ordinary rows that ask for the writing model get it with
+    // the blocks, so a pass has one model or none of this.
+    if let Some(p) = profile {
+        for step in &mut def.steps {
+            if step.writing_model != WritingModel::NotAsked {
+                step.writing_model = WritingModel::On(p.model_tag.clone());
+            }
+        }
     }
     inject_check_settings(def, resolved)
 }

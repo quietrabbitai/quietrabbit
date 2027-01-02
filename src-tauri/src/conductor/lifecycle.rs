@@ -94,7 +94,7 @@ use crate::conductor::run_retention::{purge_after_for, CheckpointPark};
 use crate::conductor::store_op;
 use crate::conductor::store_writer::Collection;
 use crate::conductor::tokens::{
-    validate_step, ActionDefinition, ExternalAccess, FieldRequirement, StepType,
+    validate_step, ActionDefinition, ExternalAccess, FieldRequirement, StepType, WritingModel,
 };
 use crate::conductor::types::{
     PersonalContextManifest, PersonalTrack, PromotedContentEntry, SharedStateTrack, TaskStep,
@@ -493,6 +493,7 @@ struct NormalizedRawStep {
     /// items.id=879: names an external step's template may use, beyond its own
     /// field_requirements (conductor::declared_inputs). None = declares nothing.
     declared_inputs: Option<Vec<String>>,
+    uses_writing_model: bool,
 }
 
 /// Shared ActionDefinition derivation (items.id=496): the routing_tier ->
@@ -551,6 +552,16 @@ fn build_action_definition(
         Some(routing_tier)
     };
     let revisitable = step_type.default_revisitable();
+    // items.id=902: only a step that is written here, on this computer.
+    let writing_model = if !raw.uses_writing_model {
+        WritingModel::NotAsked
+    } else if step_type == StepType::Generate && routing_tier == ExternalAccess::LocalOnly {
+        WritingModel::Asked
+    } else {
+        return Err(format!(
+            "step '{action_id}': uses_writing_model is for a local generate step"
+        ));
+    };
 
     Ok(ActionDefinition {
         display_name: raw.display_name.unwrap_or_else(|| action_id.clone()),
@@ -574,6 +585,7 @@ fn build_action_definition(
         and_guards: Vec::new(),
         requirement: None,
         action_id,
+        writing_model,
     })
 }
 
@@ -709,6 +721,7 @@ fn parse_focus_definition(raw: RawFocusFile) -> Result<FocusDefinition, Lifecycl
                         field_requirements,
                         options_override,
                         declared_inputs: raw_step.declared_inputs,
+                        uses_writing_model: false,
                     },
                 )
                 .map_err(|e| {
@@ -775,6 +788,7 @@ pub(crate) const ORDINARY_STEP_KEYS: &[&str] = &[
     "field_requirements",
     "options_override",
     "declared_inputs",
+    "uses_writing_model",
 ];
 
 /// items.id=496: DB-composition path's per-step JSON shape -- mirrors
@@ -797,6 +811,8 @@ struct RawStepFromDb {
     options_override: Option<serde_json::Value>,
     // items.id=879: see RawStep::declared_inputs.
     declared_inputs: Option<Vec<String>>,
+    /// items.id=902: see tokens::WritingModel. Not read from a .focus file.
+    uses_writing_model: Option<bool>,
 }
 
 /// items.id=496: the DB-composition path. Returns Ok(None) when no
@@ -976,6 +992,7 @@ pub(crate) async fn load_focus_definition_from_db(
                         field_requirements,
                         options_override,
                         declared_inputs: raw_step.declared_inputs,
+                        uses_writing_model: raw_step.uses_writing_model.unwrap_or(false),
                     },
                 )
                 .map_err(|e| LifecycleError::ValidationFailed(format!("Focus '{focus_id}': {e}")))?
@@ -1048,6 +1065,7 @@ pub(crate) async fn load_focus_definition_from_db(
                             store_op: None,
                             and_guards: Vec::new(),
                             requirement: None,
+                            writing_model: crate::conductor::tokens::WritingModel::NotAsked,
                         }
                     }
                     RegisteredBlock::Model(spec) => {
@@ -1344,6 +1362,7 @@ fn store_writer_step(
         requirement: None,
         declared_inputs: Vec::new(),
         store_op: Some(op),
+        writing_model: crate::conductor::tokens::WritingModel::NotAsked,
     })
 }
 
@@ -11525,6 +11544,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             });
             run.focus_def = Some(def);
             let mut personal_track = PersonalTrack::new();
@@ -11604,6 +11624,7 @@ mod tests {
             store_op: None,
             and_guards: Vec::new(),
             requirement: None,
+            writing_model: crate::conductor::tokens::WritingModel::NotAsked,
         });
         run.focus_def = Some(def);
         let mut personal_track = PersonalTrack::new();

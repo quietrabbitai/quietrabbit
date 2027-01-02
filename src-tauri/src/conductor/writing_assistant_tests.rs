@@ -25,7 +25,7 @@ use crate::conductor::model_block::document_type::registry;
 use crate::conductor::run_settings::{reexpand, resolve, LaunchResolution, StoredAnswers};
 use crate::conductor::seeding::seed_pass;
 use crate::conductor::store_writer::{run_store_op, Collection, Entities, WriterContext};
-use crate::conductor::tokens::ActionDefinition;
+use crate::conductor::tokens::{ActionDefinition, WritingModel};
 use crate::conductor::types::{TaskStep, TaskTrack};
 use crate::persistence::output_store::open_outputs_db;
 use crate::persistence::pass_artifact_store::{self, ArtifactKind};
@@ -1452,6 +1452,34 @@ async fn the_profile_puts_every_model_row_on_its_model() {
                     .all(|m| m.as_deref() == Some("gemma4:12b-it-q4_K_M")));
                 let (without, _) = wa_for(&p, mode, &t.id).await;
                 assert!(models(&without).iter().all(Option::is_none));
+                // items.id=902: and so does every ordinary row that calls a model.
+                let writes = |s: &&ActionDefinition| {
+                    s.store_op.is_none() && (s.block_stable_id.is_none() || s.requirement.is_some())
+                };
+                assert!(with
+                    .steps
+                    .iter()
+                    .filter(writes)
+                    .all(|s| s.own_local_model() == models(&with)[0].as_deref()));
+                assert!(without.steps.iter().all(|s| s.own_local_model().is_none()));
+                let asking: Vec<&str> = without
+                    .steps
+                    .iter()
+                    .filter(|s| s.writing_model != WritingModel::NotAsked)
+                    .map(|s| s.action_id.as_str())
+                    .collect();
+                assert_eq!(
+                    asking,
+                    [
+                        "brief_ask_purpose",
+                        "brief_ask_recipient",
+                        "brief_ask_points",
+                        "brief_ask_both",
+                        "brief_retry",
+                        "section_too_long",
+                        "section_none"
+                    ]
+                );
             }
         }
     })

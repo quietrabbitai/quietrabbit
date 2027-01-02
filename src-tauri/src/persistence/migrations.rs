@@ -812,6 +812,11 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/shared_063.sql"),
     },
     SchemaFile {
+        prefix: "shared",
+        version: 64,
+        sql: include_str!("../../schema/shared_064.sql"),
+    },
+    SchemaFile {
         prefix: "tier3_cookies",
         version: 1,
         sql: include_str!("../../schema/tier3_cookies_001.sql"),
@@ -3202,15 +3207,15 @@ mod tests {
             .await
             .expect("shared migration chain must apply cleanly on a fresh db");
         assert_eq!(
-            applied, 62,
-            "expected all sixty-two shared schema versions to apply"
+            applied, 63,
+            "expected all sixty-three shared schema versions to apply"
         );
 
         let version: (i64,) = sqlx::query_as("SELECT MAX(version) FROM schema_version")
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(version.0, 63);
+        assert_eq!(version.0, 64);
     }
 
     /// items.id=708 / items.id=703 / items.id=724: shared_026.sql and
@@ -3806,8 +3811,8 @@ mod tests {
             .expect("drift-healing run must succeed");
 
         assert_eq!(
-            applied, 61,
-            "shared v2 through v63 should count as newly applied from a stale v1 database"
+            applied, 62,
+            "shared v2 through v64 should count as newly applied from a stale v1 database"
         );
 
         // items.id=427: shared_013.sql drops tier3_providers (generalized
@@ -5229,7 +5234,7 @@ mod tests {
         let versions: Vec<i64> = versions.into_iter().map(|v| v.0).collect();
         assert_eq!(
             versions,
-            (1..=58).chain([60, 61, 62, 63]).collect::<Vec<i64>>()
+            (1..=58).chain([60, 61, 62, 63, 64]).collect::<Vec<i64>>()
         );
         let description: String =
             sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 8")
@@ -6221,7 +6226,12 @@ mod tests {
         assert_eq!(writing.1, "gemma4:12b");
         writing.1 = "gemma4:12b-it-q4_K_M".to_owned();
 
-        assert_eq!(run_migrations(&mut conn, "shared", None).await.unwrap(), 1);
+        // Counted from the manifest: later versions run with it.
+        let above = get_migration_files("shared")
+            .into_iter()
+            .filter(|(v, _)| *v > 62);
+        let applied = run_migrations(&mut conn, "shared", None).await.unwrap();
+        assert_eq!(applied as usize, above.count());
         assert_eq!(rows(&mut conn).await, want);
         assert_eq!(run_migrations(&mut conn, "shared", None).await.unwrap(), 0);
     }
@@ -9871,6 +9881,53 @@ mod item_1079_tests {
         )
         .await;
         assert_eq!(rows, vec!["c1|chat-1|kept|1"]);
+    }
+
+    /// items.id=902 (shared_064): the seven Writing Assistant rows that only ask the
+    /// user something say that they use the writing model. Nothing else of the Focus
+    /// changes, its prompts included.
+    #[tokio::test]
+    async fn the_question_rows_ask_for_the_writing_model_and_nothing_else_changes() {
+        const FOCUS: &str = "SELECT p.sequence_index || '|' || p.action_id || '|'
+                || COALESCE(p.block_stable_id, '') || '|' || COALESCE(p.guard_var, '') || '|'
+                || COALESCE(p.guard_op, '') || '|' || COALESCE(p.guard_value, '') || '|'
+                || COALESCE(p.guard_clauses, '') || '|' || COALESCE(p.store_op, '') || '|'
+                || COALESCE(p.store_target, '') || '|' || COALESCE(p.store_args, '')
+             FROM focus_block_compositions p WHERE p.focus_id = 'writing-assistant'
+             ORDER BY p.sequence_index";
+        const ROWS: &str = "SELECT c.customization FROM focus_block_compositions p
+             JOIN focus_block_customization c ON c.composition_id = p.id
+             WHERE p.focus_id = 'writing-assistant' ORDER BY p.sequence_index, c.id";
+        let (mut conn, _dir) = old_db("shared", 63, None).await;
+        let focus = strings(&mut conn, FOCUS).await;
+        let before = strings(&mut conn, ROWS).await;
+        assert_eq!(run_migrations(&mut conn, "shared", None).await.unwrap(), 1);
+        assert_eq!(strings(&mut conn, FOCUS).await, focus);
+        let after = strings(&mut conn, ROWS).await;
+        assert_eq!(after.len(), before.len());
+        let mut asking = Vec::new();
+        for (old, new) in before.iter().zip(&after) {
+            let old: serde_json::Value = serde_json::from_str(old).unwrap();
+            let mut new: serde_json::Value = serde_json::from_str(new).unwrap();
+            let asked = new.as_object_mut().unwrap().remove("uses_writing_model");
+            assert_eq!(old, new);
+            if let Some(asked) = asked {
+                assert_eq!(asked, true);
+                asking.push(new["output_var"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(
+            asking,
+            [
+                "brief_ask_purpose",
+                "brief_ask_recipient",
+                "brief_ask_points",
+                "brief_ask_both",
+                "brief_retry",
+                "length_reply",
+                "section_none_reply"
+            ]
+        );
     }
 
     /// Every outputs table with a Focus column is seeded, so a table added to the

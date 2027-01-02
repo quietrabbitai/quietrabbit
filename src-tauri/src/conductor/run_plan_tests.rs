@@ -87,6 +87,7 @@ pub(crate) fn step(id: &str) -> ActionDefinition {
         store_op: None,
         and_guards: Vec::new(),
         requirement: None,
+        writing_model: crate::conductor::tokens::WritingModel::NotAsked,
     }
 }
 

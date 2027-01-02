@@ -598,21 +598,25 @@ impl StepExecutor {
                     )));
                 }
             },
-            (None, None) => {
-                select_model(
-                    pool,
-                    &ctx.step.task_type,
-                    ctx.effective_access,
-                    ctx.qr_hosted_provider_preference.as_deref(),
-                    Some(SelectionLookup {
-                        user_id: &ctx.user_id,
-                        key_hex: &ctx.key_hex,
-                        persona_id: &ctx.persona_id,
-                        focus_id: &ctx.focus_id,
-                    }),
-                )
-                .await?
-            }
+            (None, None) => match ctx.step.own_local_model() {
+                // items.id=902: an ordinary row on the computer's writing model.
+                Some(model) => SelectedModel::local(model.to_owned()),
+                None => {
+                    select_model(
+                        pool,
+                        &ctx.step.task_type,
+                        ctx.effective_access,
+                        ctx.qr_hosted_provider_preference.as_deref(),
+                        Some(SelectionLookup {
+                            user_id: &ctx.user_id,
+                            key_hex: &ctx.key_hex,
+                            persona_id: &ctx.persona_id,
+                            focus_id: &ctx.focus_id,
+                        }),
+                    )
+                    .await?
+                }
+            },
         };
 
         // items.id=921: from here to the end of the step, the privacy treatment keys
@@ -2826,11 +2830,7 @@ fn handle_step_error(
     error: &ConductorError,
     retry_count: u32,
 ) -> FailureResult {
-    let own_model = ctx
-        .step
-        .requirement
-        .as_ref()
-        .and_then(|r| r.local_model.as_deref());
+    let own_model = ctx.step.own_local_model();
     let handle = if own_model.is_some() {
         FailureHandler::handle_own_model
     } else {
@@ -5677,6 +5677,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "f".to_owned(),
             focus_run_id: "fr".to_owned(),
@@ -5754,6 +5755,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "f".to_owned(),
             focus_run_id: "fr".to_owned(),
@@ -5817,6 +5819,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "f".to_owned(),
             focus_run_id: "fr".to_owned(),
@@ -5891,6 +5894,7 @@ mod tests {
                 store_op: None,
                 and_guards: Vec::new(),
                 requirement: None,
+                writing_model: crate::conductor::tokens::WritingModel::NotAsked,
             },
             focus_id: "focus-1".to_owned(),
             focus_run_id: "run-1".to_owned(),
