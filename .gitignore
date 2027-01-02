@@ -57,3 +57,5 @@ src-tauri/resources/cef-stage.json
 # The pinned Ollama baseline, staged by scripts/ollama/stage_ollama.py
 src-tauri/resources/ollama/
 src-tauri/resources/ollama.tmp-*/
+# Third-party notices, written by scripts/release/generate_notices.py (items.id=600)
+src-tauri/resources/THIRD_PARTY_NOTICES.txt

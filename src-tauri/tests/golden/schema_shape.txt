@@ -321,6 +321,7 @@ TABLE user_provider_preference
   created_at TEXT notnull=1 pk=0 default=None
   plan_key TEXT notnull=0 pk=0 default=None
   model_id TEXT notnull=0 pk=0 default=None
+  copied_from_scope TEXT notnull=0 pk=0 default=None
 === messages ===
 TABLE chat_binding_targets
   context_key TEXT notnull=1 pk=1 default=None

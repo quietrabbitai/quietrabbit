@@ -982,7 +982,7 @@ pub async fn begin_new_recovery_phrase(
     // items.id=1091: wrapped before anything can return.
     let password = Zeroizing::new(password);
     // items.id=638: the session guard, before anything else.
-    crate::auth::session::require_session(&key_registry)
+    let session = crate::auth::session::require_session(&key_registry)
         .await
         .map_err(|_| KeyRotationError::NotLoggedIn)?;
     authorise_session_change(&key_registry, &pool, &password).await?;
@@ -993,6 +993,7 @@ pub async fn begin_new_recovery_phrase(
     let confirm_positions = random_positions()?;
     key_registry
         .set_pending_new_phrase(NewPhraseSlot {
+            user_id: session.user_id().to_owned(),
             entropy,
             confirm_positions: confirm_positions.clone(),
             failed_confirmations: 0,
@@ -1145,7 +1146,7 @@ async fn confirm_new_recovery_phrase_inner(
 
     // Check the words before anything else is spent.
     let verdict = key_registry
-        .with_pending_new_phrase(|slot| {
+        .with_pending_new_phrase(&resident.user_id, |slot| {
             let correct = answers_match(slot, &answers);
             if !correct {
                 slot.failed_confirmations += 1;
@@ -1166,7 +1167,7 @@ async fn confirm_new_recovery_phrase_inner(
 
     authorise_session_change(key_registry, pool, &password).await?;
     let entropy = key_registry
-        .with_pending_new_phrase(|slot| slot.entropy.clone())
+        .with_pending_new_phrase(&resident.user_id, |slot| slot.entropy.clone())
         .await
         .ok_or(KeyRotationError::NoPendingPhrase)?;
 
@@ -1752,6 +1753,44 @@ pub async fn get_rotation_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Handoff 28 task 213: tests that catch mutations no existing test noticed
+    // (main 568ad49d). Every value is invented. Written here, not include!d: the
+    // resident-slot scan (auth/writer_gate.rs) reads each file alone, and Harness::new
+    // is this file's guard helper.
+    mod mutation_guard_213 {
+        use super::*;
+        use crate::commands::auth::LOGIN_ACCOUNT_LOCKED_PREFIX;
+
+        /// L07 (commands/auth.rs, the sign-in that meets an interrupted password
+        /// change): a wrong password there is a counted failure like any other, so
+        /// repeated wrong passwords end in a lock, and the lock then refuses even the
+        /// right password.
+        #[tokio::test]
+        async fn l07_wrong_passwords_after_an_interrupted_change_end_in_a_lock() {
+            let h = Harness::new().await;
+            h.account().await;
+            h.crash_a_password_change(FaultPoint::AfterItemCommitted(0))
+                .await;
+            h.restart().await;
+
+            for attempt in 1..=4 {
+                assert_eq!(
+                    h.login("not my password").await.unwrap_err(),
+                    "invalid credentials",
+                    "attempt {attempt}"
+                );
+            }
+            // The fifth wrong password locks the account.
+            let _ = h.login("not my password").await.unwrap_err();
+            let answer = h.login(NEW_PASSWORD).await.unwrap_err();
+            assert!(
+                answer.starts_with(LOGIN_ACCOUNT_LOCKED_PREFIX),
+                "locked after five wrong passwords, got {answer}"
+            );
+            assert!(!h.registry().is_occupied().await);
+        }
+    }
     use tauri::Manager;
 
     use crate::auth::key_rotation::{FaultPoint, Phase};
@@ -1980,10 +2019,7 @@ mod tests {
         async fn assert_nothing_resident(&self, user_id: &str, old_key: &str) {
             assert!(self.registry().user_id().await.is_none(), "registry key");
             assert!(
-                self.registry()
-                    .with_pending_new_phrase(|_| ())
-                    .await
-                    .is_none(),
+                self.registry().take_pending_new_phrase().await.is_none(),
                 "pending phrase slot"
             );
             assert_eq!(epoch_guard::resident_epoch(user_id), None, "resident epoch");

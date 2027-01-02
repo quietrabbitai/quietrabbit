@@ -2,7 +2,7 @@
 //   node --experimental-strip-types src/chat/heldSends.test.ts
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { awayNotice, composer, refused, splitRefusal, takeForSend, shownAs, typed, type Composer } from './heldSends.ts'
+import { awayNotice, composer, refused, savedAnyway, splitRefusal, takeForSend, shownAs, typed, type Composer } from './heldSends.ts'
 
 /** Typed and sent from A's box, which the send then clears. */
 const sent = (text: string): Composer => takeForSend(typed(composer('A'), text), text)
@@ -88,11 +88,24 @@ assert.equal(shownAs(c, 'B').draft, 'mine')
 const pane = readFileSync(new URL('./ChatPane.tsx', import.meta.url), 'utf8')
 assert.ok(!pane.includes("current === '' ? text : current"))
 assert.ok(pane.includes('if (box.persona !== personaId) setBox(shownAs(box, personaId))'))
-assert.match(pane, /if \(chat\.stale\) \{\s*if \(result\.status !== 'ok'\) keep\(true\)/)
+assert.match(pane, /if \(chat\.stale\) \{\s*if \(result\.status !== 'ok' && !savedAnyway\(result\.error\)\) keep\(true\)/)
 
 // items.id=908's typed answer to a draft check is a send like any other.
 assert.ok(!/setDraft\(/.test(pane))
 assert.match(pane, /if \(answered\.status === 'error' \|\| !answered\.data\) keep\(true\)/)
+
+// items.id=823 IPC-7 (task 200 F3): a send refused after its turn was saved does not
+// go back to the box (a second Send would store the turn twice), and the pane
+// shows the chat as stored instead.
+assert.equal(savedAnyway('turn_saved_no_reply'), true)
+for (const other of ['plan_required', 'internal error', 'persona_not_found', '']) {
+  assert.equal(savedAnyway(other), false, other)
+}
+const errorBranch = pane.slice(pane.indexOf("if (result.error === 'plan_required')"))
+const saved = errorBranch.indexOf('if (savedAnyway(result.error))')
+assert.ok(saved > 0, 'the error branch asks savedAnyway')
+assert.ok(saved < errorBranch.indexOf('keep(false)'), 'before the text goes back to the box')
+assert.match(errorBranch.slice(saved, errorBranch.indexOf('keep(false)')), /listMessages\(personaId, contextKey\)[\s\S]*return/)
 
 console.log('heldSends.test.ts: all assertions passed')
 
@@ -126,7 +139,7 @@ console.log('heldSends.test.ts: all assertions passed')
   assert.ok(chat.indexOf('result.error = code', split) > split)
   assert.ok(chat.indexOf("if (result.error === 'plan_required')") > split)
   // Set before a left chat returns early, so it is not lost with the chat.
-  assert.ok(chat.indexOf('setRefusedCrisis(crisis)') < chat.indexOf("if (result.status !== 'ok') keep(true)"))
+  assert.ok(chat.indexOf('setRefusedCrisis(crisis)') < chat.indexOf("if (result.status !== 'ok' && !savedAnyway(result.error)) keep(true)"))
   // Cleared as a send starts, before a plan's re-send can bring it again.
   const send = chat.slice(chat.indexOf('const handleSend = useCallback('))
   assert.ok(send.indexOf('setRefusedCrisis(null)') < send.indexOf('.sendMessage('))

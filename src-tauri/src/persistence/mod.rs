@@ -60,6 +60,8 @@ pub mod provider_spend_store;
 pub mod provider_store;
 pub mod quality_score_store;
 #[cfg(test)]
+mod real_file_store_more_tests;
+#[cfg(test)]
 mod real_file_store_tests;
 pub mod recovery_confirmation_store;
 pub mod run_park_store;

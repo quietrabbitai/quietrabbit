@@ -97,3 +97,10 @@ export function splitRefusal(error: string): { code: string; crisis: string | nu
   if (at < 0) return { code: error, crisis: null }
   return { code: error.slice(0, at), crisis: error.slice(at + CRISIS_BLOCK_MARK.length) }
 }
+
+/** items.id=823 IPC-7 (task 200 F3): a send that was refused AFTER its turn was
+ *  saved (`turn_saved_no_reply`). The turn is in the chat, so it does not go back
+ *  to the box, where a second press of Send would store it twice. */
+export function savedAnyway(error: string): boolean {
+  return error === 'turn_saved_no_reply'
+}

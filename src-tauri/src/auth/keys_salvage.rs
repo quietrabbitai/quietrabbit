@@ -91,6 +91,52 @@ const TABLES: &[(&str, Carry)] = &[
 
 const VIEW_SHARE_TABLE: &str = "persona_view_share_settings";
 
+const LEDGER_TABLE: &str = "provider_usage_ledger";
+
+/// The model_id of a ledger row written by [`count_cost_limits_as_reached`],
+/// not by a call, so a screen can tell it apart.
+pub const SALVAGED_MODEL_ID: &str = "salvaged";
+
+/// items.id=1083 (182-F1): a ledger that did not come across whole has lost
+/// spending, and the newest rows are the ones lost (they end the file), while
+/// the limits came across whole. Counted as it is, every cost limit would have
+/// more room than before the damage. So each carried cost limit gets one row,
+/// dated now, in its own scope, at the limit's own value: it counts as reached
+/// until its period turns. Run limits are left out: they count one run.
+/// Written into the new file before it is put in place, so a stop before that
+/// writes it again.
+async fn count_cost_limits_as_reached(
+    new: &mut SqliteConnection,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), SalvageError> {
+    let limits: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT scope_kind, scope_id, limit_value FROM provider_limits \
+         WHERE metric = 'cost_usd' AND period <> 'run'",
+    )
+    .fetch_all(&mut *new)
+    .await?;
+    let at = crate::persistence::provider_spend_store::ledger_timestamp(now);
+    for (kind, scope_id, limit) in limits {
+        let scoped = |want: &str| scope_id.as_deref().filter(|_| kind == want);
+        sqlx::query(
+            "INSERT INTO provider_usage_ledger \
+             (id, recorded_at, provider_id, model_id, persona_id, focus_id, run_id, \
+              tokens_in, tokens_out, requests, cost_micros, price_source, outcome, usage_source) \
+             VALUES (?, ?, ?, ?, ?, ?, NULL, 0, 0, 0, ?, 'unknown', 'ok', 'none')",
+        )
+        .bind(format!("salvaged-{}", uuid::Uuid::new_v4()))
+        .bind(&at)
+        .bind(scoped("provider").unwrap_or(SALVAGED_MODEL_ID))
+        .bind(SALVAGED_MODEL_ID)
+        .bind(scoped("persona"))
+        .bind(scoped("focus"))
+        .bind(limit)
+        .execute(&mut *new)
+        .await?;
+    }
+    Ok(())
+}
+
 /// A view-only share received, whose folder did not come across, can no longer
 /// be told that it was withdrawn: its copy is set aside, not shown on. Before
 /// the new file is in place, so that a stopped run does this again.
@@ -311,6 +357,9 @@ pub async fn replace(
         .connect()
         .await?;
     let salvage = copy_rows(&aside, old_key, &mut new).await?;
+    if salvage.incomplete.contains(LEDGER_TABLE) {
+        count_cost_limits_as_reached(&mut new, chrono::Utc::now()).await?;
+    }
     if salvage.incomplete.contains(VIEW_SHARE_TABLE) {
         set_aside_view_caches(path, &mut new, epoch).await?;
     }

@@ -1360,7 +1360,8 @@
   "errors": {
     "personaLookupUnavailable": "Couldn't check this Persona just now. Try again.",
     "writingModelNeeded": "I need the larger writing model before I can write here. Try again once it is ready.",
-    "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it."
+    "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it.",
+    "turnSavedNoReply": "Your message was saved, but the reply could not be started. Send a new message to continue."
   },
   "screenErrors": {
     "fileDamaged": "This file is damaged and can't be opened.",

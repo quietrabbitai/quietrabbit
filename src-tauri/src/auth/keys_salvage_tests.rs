@@ -383,3 +383,159 @@ async fn lost_contacts_leave_the_identity_and_the_share_keys() {
     assert_eq!(salvage.incomplete, BTreeSet::from(["identity_contacts"]));
     assert_eq!(sharing_rows(&path).await, [1, 0, 1]);
 }
+
+// ---------------------------------------------------------------------------
+// items.id=1083 (182-F1): a ledger that lost rows never gives a cost limit
+// more room than it had.
+// ---------------------------------------------------------------------------
+
+/// What each limit has used this period, as the spend gate counts it.
+async fn used_per_limit(path: &Path) -> Vec<(String, i64, i64)> {
+    use crate::persistence::provider_spend_store as store;
+    let mut conn = open(path, OLD).await;
+    let now = chrono::Utc::now();
+    let mut out = Vec::new();
+    for row in store::list_limits_conn(&mut conn).await.unwrap() {
+        let since =
+            store::period_start(row.spec.period, now, &chrono::Utc).map(store::ledger_timestamp);
+        let filter = crate::spend::gate::filter_for(&row, None, since.as_deref());
+        let used = store::usage_totals_conn(&mut conn, &filter).await.unwrap();
+        out.push((row.id.clone(), used.cost_micros, row.spec.limit_value));
+    }
+    conn.close().await.unwrap();
+    out
+}
+
+async fn salvaged_rows(path: &Path) -> Vec<(String, Option<String>, Option<String>, i64, i64)> {
+    let mut conn = open(path, OLD).await;
+    let rows = sqlx::query_as(
+        "SELECT provider_id, persona_id, focus_id, cost_micros, requests \
+         FROM provider_usage_ledger WHERE model_id = ? ORDER BY cost_micros",
+    )
+    .bind(SALVAGED_MODEL_ID)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    rows
+}
+
+/// The case of task 182: a monthly cap of $10 with $9.00 spent this month, the
+/// last pages of the file damaged. The cap must still have no more than $1.00
+/// of room: it now counts as reached.
+#[tokio::test]
+async fn damage_to_the_ledger_never_lowers_what_a_cost_limit_has_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("integration_keys.db");
+    crate::persistence::migrations::migrate_keys_db_with_key(&path, OLD)
+        .await
+        .unwrap();
+    let mut c = open(&path, OLD).await;
+    sqlx::query(
+        "INSERT INTO provider_limits (id, metric, period, scope_kind, limit_value, created_at, \
+         updated_at) VALUES ('cap', 'cost_usd', 'month', 'all', 10000000, 'n', 'n')",
+    )
+    .execute(&mut c)
+    .await
+    .unwrap();
+    let at = crate::persistence::provider_spend_store::ledger_timestamp(chrono::Utc::now());
+    // This month's spending, written last, so its newest pages end the file.
+    for i in 0..3000 {
+        sqlx::query(
+            "INSERT INTO provider_usage_ledger (id, recorded_at, provider_id, model_id, \
+             cost_micros) VALUES (?, ?, 'p', 'm', 3000)",
+        )
+        .bind(format!("u{i:05}"))
+        .bind(&at)
+        .execute(&mut c)
+        .await
+        .unwrap();
+    }
+    c.close().await.unwrap();
+    let before = used_per_limit(&path).await;
+    assert_eq!(before, vec![("cap".to_owned(), 9_000_000, 10_000_000)]);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    let pages = bytes.len() / 4096;
+    for page in pages - 6..pages {
+        let at = page * 4096 + 100;
+        bytes[at..at + 16].iter_mut().for_each(|b| *b ^= 0xA5);
+    }
+    std::fs::write(&path, &bytes).unwrap();
+
+    let salvage = replace(&path, OLD, OLD, 4).await.unwrap().unwrap();
+    assert!(
+        salvage.incomplete.contains("provider_usage_ledger"),
+        "{salvage:?}"
+    );
+    assert!(
+        !salvage.incomplete.contains("provider_limits"),
+        "{salvage:?}"
+    );
+    let after = used_per_limit(&path).await;
+    let (_, used, limit) = &after[0];
+    assert!(
+        used >= limit,
+        "the cap has room again after the damage: {before:?} became {after:?}"
+    );
+}
+
+/// Every carried cost limit counts as reached, in its own scope and no other;
+/// a run limit and a token limit get nothing; and a ledger that came across
+/// whole gets nothing at all.
+#[tokio::test]
+async fn each_cost_limit_gets_one_marked_row_in_its_own_scope() {
+    let limits = "INSERT INTO provider_limits (id, metric, period, scope_kind, scope_id, \
+         limit_value, created_at, updated_at) VALUES \
+         ('all', 'cost_usd', 'week', 'all', NULL, 7000000, 'n', 'n'), \
+         ('prov', 'cost_usd', 'day', 'provider', 'anthropic', 2000000, 'n', 'n'), \
+         ('pers', 'cost_usd', 'month', 'persona', 'pe', 3000000, 'n', 'n'), \
+         ('foc', 'cost_usd', 'month', 'focus', 'writing', 4000000, 'n', 'n'), \
+         ('tok', 'tokens_out', 'month', 'all', NULL, 9000, 'n', 'n')";
+
+    // The ledger's only page damaged: none of it crosses.
+    let (_dir, path) = filled().await;
+    let mut c = open(&path, OLD).await;
+    sqlx::query(limits).execute(&mut c).await.unwrap();
+    c.close().await.unwrap();
+    damage_table(&path, "provider_usage_ledger").await;
+    let salvage = replace(&path, OLD, OLD, 3).await.unwrap().unwrap();
+    assert!(salvage.incomplete.contains("provider_usage_ledger"));
+    assert_eq!(
+        salvaged_rows(&path).await,
+        vec![
+            ("anthropic".to_owned(), None, None, 2_000_000, 0),
+            (
+                "salvaged".to_owned(),
+                Some("pe".to_owned()),
+                None,
+                3_000_000,
+                0
+            ),
+            (
+                "salvaged".to_owned(),
+                None,
+                Some("writing".to_owned()),
+                4_000_000,
+                0
+            ),
+            ("salvaged".to_owned(), None, None, 7_000_000, 0),
+        ],
+        "one row per daily, weekly or monthly cost limit; none for the run or token limit"
+    );
+    for (id, used, limit) in used_per_limit(&path).await {
+        if id != "tok" && id != "l" {
+            assert!(used >= limit, "{id}: {used} of {limit}");
+        }
+    }
+
+    // Another table damaged, the ledger whole: nothing is added.
+    let (_dir2, path2) = filled().await;
+    let mut c = open(&path2, OLD).await;
+    sqlx::query(limits).execute(&mut c).await.unwrap();
+    c.close().await.unwrap();
+    damage_table(&path2, "persona_registry").await;
+    let salvage = replace(&path2, OLD, OLD, 3).await.unwrap().unwrap();
+    assert_eq!(salvage.incomplete, BTreeSet::from(["persona_registry"]));
+    assert!(salvaged_rows(&path2).await.is_empty());
+}

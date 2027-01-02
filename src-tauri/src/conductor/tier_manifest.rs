@@ -49,6 +49,69 @@ pub const SHIPPED_FOCUS_TIERS: &[(&str, ExternalAccess)] = &[
     ("writing-assistant", ExternalAccess::AnonymousRequired),
 ];
 
+/// items.id=762 (PLAN_762 C2): the user ceiling each Focus that create_persona
+/// seeds starts at, per Focus instead of one literal shared by all of them.
+/// focus_settings.max_permitted_tier of a new Persona is seeded from this. Every
+/// value is what the literal was (anonymous_required): no default changes value.
+/// The authoring home of a YAML Focus's value is its .focus file's
+/// default_user_ceiling key, which the loader does not read; this compiled table
+/// is what seeds, because the .focus files are editable resources at run time
+/// (decision D1 (a), built on recommendation). cloud-chat is a settings key with
+/// no Focus and no .focus file: its entry lives here only. A drift test holds
+/// table, files and SEEDED_FOCUS_IDS together. Keep sorted by focus_id.
+pub const SHIPPED_DEFAULT_USER_CEILINGS: &[(&str, ExternalAccess)] = &[
+    ("cloud-chat", ExternalAccess::AnonymousRequired),
+    ("quiet-rabbit-chat", ExternalAccess::AnonymousRequired),
+    ("research-and-buy", ExternalAccess::AnonymousRequired),
+    ("writing-assistant", ExternalAccess::AnonymousRequired),
+];
+
+/// The user ceiling a new Persona's focus_settings row for `focus_id` starts at:
+/// its entry, or LocalOnly for any other id (fail closed).
+pub fn default_user_ceiling(focus_id: &str) -> ExternalAccess {
+    #[cfg(test)]
+    if let Some(tier) = test_override::get(focus_id) {
+        return tier;
+    }
+    SHIPPED_DEFAULT_USER_CEILINGS
+        .iter()
+        .find(|(id, _)| *id == focus_id)
+        .map_or(ExternalAccess::LocalOnly, |(_, tier)| *tier)
+}
+
+/// Test-only: a per-thread table that default_user_ceiling consults first, so a
+/// test can prove the seed follows the table (every shipped value is the same,
+/// so the real table cannot).
+#[cfg(test)]
+pub(crate) mod test_override {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    use crate::conductor::tokens::ExternalAccess;
+
+    thread_local! {
+        static TABLE: RefCell<HashMap<String, ExternalAccess>> = RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn get(focus_id: &str) -> Option<ExternalAccess> {
+        TABLE.with(|t| t.borrow().get(focus_id).copied())
+    }
+
+    /// Set for this thread until the guard drops.
+    pub(crate) fn set(focus_id: &str, tier: ExternalAccess) -> Guard {
+        TABLE.with(|t| t.borrow_mut().insert(focus_id.to_owned(), tier));
+        Guard
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TABLE.with(|t| t.borrow_mut().clear());
+        }
+    }
+}
+
 /// The manifest's entry for `focus_id`, if any.
 pub fn manifest_tier(focus_id: &str) -> Option<ExternalAccess> {
     SHIPPED_FOCUS_TIERS
@@ -106,6 +169,88 @@ mod tests {
             apply_manifest("not-a-shipped-focus", ExternalAccess::LocalOnly),
             ExternalAccess::LocalOnly
         );
+    }
+
+    #[test]
+    fn the_default_ceiling_table_is_sorted_and_unknown_ids_fail_closed() {
+        let ids: Vec<&str> = SHIPPED_DEFAULT_USER_CEILINGS
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(ids, sorted);
+        assert_eq!(
+            default_user_ceiling("not-a-seeded-focus"),
+            ExternalAccess::LocalOnly
+        );
+        assert_eq!(
+            default_user_ceiling("role-assessment"),
+            ExternalAccess::LocalOnly
+        );
+    }
+
+    /// The seeded set, the table and the .focus files agree (PLAN_762 C3). No
+    /// default changes value: every entry is still anonymous_required.
+    #[test]
+    fn the_default_ceilings_match_the_seeded_set_and_the_focus_files() {
+        use crate::persistence::persona_store::{CLOUD_CHAT_SETTINGS_ID, SEEDED_FOCUS_IDS};
+        let mut seeded: Vec<&str> = SEEDED_FOCUS_IDS.to_vec();
+        seeded.sort_unstable();
+        let table: Vec<&str> = SHIPPED_DEFAULT_USER_CEILINGS
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(
+            table, seeded,
+            "every seeded id has an entry, and only those"
+        );
+        for (_, tier) in SHIPPED_DEFAULT_USER_CEILINGS {
+            assert_eq!(
+                *tier,
+                ExternalAccess::AnonymousRequired,
+                "no default changes value"
+            );
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Key {
+            id: String,
+            default_user_ceiling: Option<String>,
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("app")
+            .join("core_artifacts")
+            .join("focuses");
+        for (id, tier) in SHIPPED_DEFAULT_USER_CEILINGS {
+            let path = dir.join(format!("{id}.focus"));
+            if *id == CLOUD_CHAT_SETTINGS_ID {
+                assert!(!path.exists(), "cloud-chat is a settings key, not a Focus");
+                continue;
+            }
+            let key: Key = serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap())
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(key.id, *id);
+            assert_eq!(
+                key.default_user_ceiling.as_deref(),
+                Some(tier.as_str()),
+                "{id}.focus default_user_ceiling differs from the table"
+            );
+        }
+        // A .focus file that states one must be in the table.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("focus") {
+                continue;
+            }
+            let key: Key = serde_saphyr::from_str(&std::fs::read_to_string(&path).unwrap())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            if key.default_user_ceiling.is_some() {
+                assert!(table.contains(&key.id.as_str()), "{} is not seeded", key.id);
+            }
+        }
     }
 
     #[test]

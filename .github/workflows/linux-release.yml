@@ -322,6 +322,17 @@ jobs:
         working-directory: frontend
         run: npm ci
 
+      # items.id=600: the notices every package carries, from Cargo.lock, the
+      # npm lockfile and licenses/notices.json. Only this job ships them: the
+      # two Tauri commands below pass tauri.notices.conf.json, and
+      # check_dependencies.py fails a package without them.
+      - name: Write the third-party notices
+        run: |
+          (cd src-tauri && cargo fetch --locked)
+          python3 scripts/release/generate_notices.py --target x86_64-unknown-linux-gnu \
+            --out src-tauri/resources/THIRD_PARTY_NOTICES.txt
+          cp src-tauri/resources/THIRD_PARTY_NOTICES.txt "$REPORTS/"
+
       # Only the release_ tests and the two encrypted-database test targets,
       # never the whole release suite (items.id=618). The two targets show that
       # the statically linked SQLCipher encrypts, refuses a wrong key and no
@@ -353,7 +364,7 @@ jobs:
       - name: Build the app
         if: matrix.leg != 'tests'
         run: |
-          cargo tauri build --no-bundle -- --locked
+          cargo tauri build --no-bundle --config tauri.notices.conf.json -- --locked
           df -h /
 
       # Before the bundler runs: it rewrites three bytes of linuxdeploy, and
@@ -381,7 +392,7 @@ jobs:
           export NO_STRIP=true
           export LDAI_RUNTIME_FILE="$XDG_CACHE_HOME/tauri/runtime-x86_64"
           export CARGO_NET_OFFLINE=true
-          unshare --net cargo tauri bundle --verbose --bundles "$BUNDLES" \
+          unshare --net cargo tauri bundle --config tauri.notices.conf.json --verbose --bundles "$BUNDLES" \
             2>&1 | tee "$REPORTS/bundle.txt"
           df -h /
 

@@ -85,7 +85,8 @@ check('FE-3, IPC-3, FE-4, G5-6', () => {
   assert.match(send, /if \(!sendGuard\.tryBegin\(\)\) return/, 'FE-3: no in-flight guard on send')
   assert.match(send, /sendGuard\.end\(\)/, 'FE-3: the send guard is never released')
   assert.match(src, /disabled=\{draft\.trim\(\)\.length === 0 \|\| sending\}/, 'FE-3: Send stays enabled while sending')
-  assert.match(send, /if \(chat\.stale\) \{\s*if \(result\.status !== 'ok'\) keep\(true\)\s*return\s*\}/, 'FE-4: a send answer is painted onto another chat')
+  // items.id=823 IPC-7 (task 200 F3): a turn already saved is not held back for later.
+  assert.match(send, /if \(chat\.stale\) \{\s*if \(result\.status !== 'ok'( && !savedAnyway\(result\.error\))?\) keep\(true\)\s*return\s*\}/, 'FE-4: a send answer is painted onto another chat')
   assert.match(send, /\bkeep\(false\)\s*\}\s*\}\)/, 'IPC-3: a refused send loses the draft')
   const contextEffect = src.slice(src.indexOf('// Re-fetch on mount / contextKey change'), src.indexOf('commands.listMessages(userId, personaId, contextKey)'))
   assert.match(contextEffect, /crossPersonaResolverRef\.current\?\.\(null\)/, 'G5-6: a Persona or chat switch leaves the cross-Persona prompt up')

@@ -26,7 +26,7 @@ import {
 import { CONTINUE_MESSAGE, continuableReplyId } from './continueReply'
 import { PLAIN_CHAT_FOCUS_ID } from './plainChat'
 import { openAtMessage, requestToServe } from './openAtMessage'
-import { awayNotice, composer, refused, splitRefusal, takeForSend, shownAs, typed } from './heldSends'
+import { awayNotice, composer, refused, savedAnyway, splitRefusal, takeForSend, shownAs, typed } from './heldSends'
 import { atEnd, canStop, replyNews, type ReplyNews } from './replyStream'
 import { useReplyStream } from './useReplyStream'
 import { cancelRetryWait } from './retryWait'
@@ -918,7 +918,7 @@ export function ChatPane({
           result.error = code
         }
         if (chat.stale) {
-          if (result.status !== 'ok') keep(true)
+          if (result.status !== 'ok' && !savedAnyway(result.error)) keep(true)
           return
         }
         if (result.status === 'ok') {
@@ -935,6 +935,13 @@ export function ChatPane({
             setPlanRequest({ kind: 'send', text })
           } else {
             setSendError(result.error)
+          }
+          // items.id=823 IPC-7 (task 200 F3): the turn was saved; it is shown from
+          // the chat and does not go back to the box.
+          if (savedAnyway(result.error)) {
+            const shown = await commands.listMessages(personaId, contextKey).catch(() => null)
+            if (!chat.stale && shown?.status === 'ok') setMessages(shown.data)
+            return
           }
           // IPC-3: the box was cleared for the send; a refused send puts it
           // back, above anything typed since.

@@ -521,3 +521,35 @@ async fn a_failure_after_the_version_is_shown_still_reports_the_change() {
     })
     .await;
 }
+
+/// items.id=1086: a new version is saved without the output scan, as any
+/// finished output is; it reads back as never scanned.
+#[tokio::test]
+async fn a_new_version_is_saved_without_the_output_scan() {
+    sandbox(async {
+        let (check, pool) = drafted(true).await;
+        answer(
+            &chat(),
+            &pool,
+            &check,
+            &[a(0, Choice::Yours)],
+            false,
+            no_model,
+        )
+        .await
+        .unwrap();
+        let docs = documents().await;
+        assert_eq!(docs.len(), 2);
+        let mut conn = output_store::open_outputs_db(USER, PERSONA, KEY)
+            .await
+            .unwrap();
+        let scanned: Option<String> =
+            sqlx::query_scalar("SELECT pg_scan_completed_at FROM outputs WHERE id = ?")
+                .bind(&docs[1].0)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(scanned, None, "the new version is saved as never scanned");
+    })
+    .await;
+}

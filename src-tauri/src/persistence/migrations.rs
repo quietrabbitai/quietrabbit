@@ -192,6 +192,16 @@ static SCHEMA_FILES: &[SchemaFile] = &[
         sql: include_str!("../../schema/keys_011.sql"),
     },
     SchemaFile {
+        prefix: "keys",
+        version: 12,
+        sql: include_str!("../../schema/keys_012.sql"),
+    },
+    SchemaFile {
+        prefix: "keys",
+        version: 13,
+        sql: include_str!("../../schema/keys_013.sql"),
+    },
+    SchemaFile {
         prefix: "messages",
         version: 1,
         sql: include_str!("../../schema/messages_001.sql"),
@@ -768,8 +778,8 @@ static SCHEMA_FILES: &[SchemaFile] = &[
     },
     SchemaFile {
         prefix: "shared",
-        version: 62,
-        sql: include_str!("../../schema/shared_062.sql"),
+        version: 61,
+        sql: include_str!("../../schema/shared_061.sql"),
     },
     SchemaFile {
         prefix: "tier3_cookies",
@@ -1807,6 +1817,26 @@ async fn run_migrations_with_steps(
         }
     }
 
+    // items.id=1083 (180-F1): these are the first reads of the file, so a file
+    // damaged badly enough fails here, before run_pending's check.
+    let locked = open_steps(conn, db_path.is_some())
+        .await
+        .map_err(|e| damaged_if_corrupt(e, prefix, db_path))?;
+    if !locked {
+        return Err(MigrationError::Locked);
+    }
+
+    let result = run_pending(conn, prefix, db_path, steps).await;
+    release_lock(conn).await;
+    result
+}
+
+/// The journal mode, the busy timeout, the lock table and the lock. False when
+/// the lock is held by another process.
+async fn open_steps(
+    conn: &mut SqliteConnection,
+    path_locked: bool,
+) -> Result<bool, MigrationError> {
     let network_storage = std::env::var("QR_NETWORK_STORAGE")
         .map(|v| v.to_lowercase() == "true")
         .unwrap_or(false);
@@ -1827,15 +1857,33 @@ async fn run_migrations_with_steps(
 
     bootstrap_lock_table(conn).await?;
 
-    // db_path is Some only for migrate_db_file, which holds the file's
-    // path_lock for the whole call.
-    if !acquire_lock_with_retry(conn, db_path.is_some()).await? {
-        return Err(MigrationError::Locked);
-    }
+    // path_locked: only migrate_db_file passes a path, and it holds the
+    // file's path_lock for the whole call.
+    acquire_lock_with_retry(conn, path_locked).await
+}
 
-    let result = run_pending(conn, prefix, db_path, steps).await;
-    release_lock(conn).await;
-    result
+/// SQLite's primary result code of `e`, if it is a database error.
+fn sqlite_primary_code(e: &MigrationError) -> Option<i32> {
+    let MigrationError::Sqlx(sqlx::Error::Database(db)) = e else {
+        return None;
+    };
+    db.code()?.parse::<i32>().ok().map(|code| code & 0xff)
+}
+
+/// items.id=1083 (180-F1): SQLITE_CORRUPT (11) raised while the file is first
+/// read is the damaged-file answer, recorded as a failed check like the one
+/// run_pending gives, and its text goes to the log only. Code 11 only, never
+/// SQLITE_NOTADB (26): a wrong key gives 26 on the first read too, and a wrong
+/// key must never look like damage (account_files::diagnose tells them apart).
+fn damaged_if_corrupt(e: MigrationError, prefix: &str, db_path: Option<&Path>) -> MigrationError {
+    if sqlite_primary_code(&e) != Some(11) {
+        return e;
+    }
+    log::warn!("migrations: {prefix} is damaged, found before any version: {e}");
+    if let Some(path) = db_path {
+        record_integrity_result(path, false);
+    }
+    damaged_file(prefix)
 }
 
 /// A table this codebase has retired but which a v1 schema file still
@@ -3132,7 +3180,7 @@ mod tests {
             .fetch_one(&mut conn)
             .await
             .unwrap();
-        assert_eq!(version.0, 62);
+        assert_eq!(version.0, 61);
     }
 
     /// items.id=708 / items.id=703 / items.id=724: shared_026.sql and
@@ -3729,7 +3777,7 @@ mod tests {
 
         assert_eq!(
             applied, 59,
-            "shared v2 through v62 should count as newly applied from a stale v1 database"
+            "shared v2 through v61 should count as newly applied from a stale v1 database"
         );
 
         // items.id=427: shared_013.sql drops tier3_providers (generalized
@@ -4732,8 +4780,9 @@ mod tests {
         // and model speed). items.id=637: keys_009.sql added a ninth (confirmed
         // recovery phrases). items.id=1038: keys_010.sql added a tenth (sharing
         // identity, checked codes, share keys). items.id=731: keys_011.sql an
-        // eleventh (consent per model).
-        assert_eq!(result.expect("migration must apply cleanly"), 11);
+        // eleventh (consent per model). items.id=756: keys_012.sql a twelfth and
+        // keys_013.sql a thirteenth.
+        assert_eq!(result.expect("migration must apply cleanly"), 13);
 
         let mut conn = open_verify_conn(
             &db_path,
@@ -5144,7 +5193,7 @@ mod tests {
                 .await
                 .unwrap();
         let versions: Vec<i64> = versions.into_iter().map(|v| v.0).collect();
-        assert_eq!(versions, (1..=58).chain([60, 62]).collect::<Vec<i64>>());
+        assert_eq!(versions, (1..=58).chain([60, 61]).collect::<Vec<i64>>());
         let description: String =
             sqlx::query_scalar("SELECT description FROM schema_version WHERE version = 8")
                 .fetch_one(&mut conn)
@@ -7904,6 +7953,276 @@ mod tests {
         assert_old_rows_survive(&mut conn).await;
     }
 
+    // -- items.id=756: keys_012 (one Preferred per scope, newest wins) --------
+
+    /// id, user, persona, focus, provider, preference, enabled_at, created_at
+    type PreferenceFixtureRow<'a> = (
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+    );
+
+    /// A version 9 file in a real encrypted file holding two and three
+    /// Preferred providers at one scope, as rows written before items.id=756.
+    async fn keys_v9_with_double_preferred(path: &Path) -> SqliteConnection {
+        let mut conn = open_keyed_scratch(path).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(9),
+        )
+        .await
+        .expect("version 9");
+        let rows: &[PreferenceFixtureRow] = &[
+            // id, user, persona, focus, provider, preference, enabled_at, created_at
+            (
+                "a-old",
+                "u1",
+                None,
+                None,
+                "prov-a",
+                "preferred",
+                Some("2026-01-01T00:00:00Z"),
+                "2026-01-01T00:00:00Z",
+            ),
+            (
+                "a-new",
+                "u1",
+                None,
+                None,
+                "prov-b",
+                "preferred",
+                Some("2026-02-01T00:00:00Z"),
+                "2026-01-02T00:00:00Z",
+            ),
+            (
+                "a-none",
+                "u1",
+                None,
+                None,
+                "prov-c",
+                "preferred",
+                None,
+                "2026-03-01T00:00:00Z",
+            ),
+            (
+                "a-allowed",
+                "u1",
+                None,
+                None,
+                "prov-d",
+                "allowed",
+                Some("2026-04-01T00:00:00Z"),
+                "2026-01-01T00:00:00Z",
+            ),
+            // A tie on enabled_at: the later created_at wins.
+            (
+                "p-first",
+                "u1",
+                Some("p1"),
+                None,
+                "prov-a",
+                "preferred",
+                Some("2026-05-01T00:00:00Z"),
+                "2026-05-01T00:00:00Z",
+            ),
+            (
+                "p-second",
+                "u1",
+                Some("p1"),
+                None,
+                "prov-b",
+                "preferred",
+                Some("2026-05-01T00:00:00Z"),
+                "2026-05-02T00:00:00Z",
+            ),
+            // One Preferred at a scope, and the same providers at another scope.
+            (
+                "f-only",
+                "u1",
+                None,
+                Some("f1"),
+                "prov-a",
+                "preferred",
+                Some("2026-01-01T00:00:00Z"),
+                "2026-01-01T00:00:00Z",
+            ),
+            (
+                "u2-a",
+                "u2",
+                None,
+                None,
+                "prov-a",
+                "preferred",
+                Some("2026-01-01T00:00:00Z"),
+                "2026-01-01T00:00:00Z",
+            ),
+        ];
+        for (id, user, persona, focus, provider, pref, enabled, created) in rows {
+            sqlx::query(
+                "INSERT INTO user_provider_preference
+                 (id, user_id, persona_id, focus_id, provider_id, login_available,
+                  user_preference, enabled_at, created_at, plan_key, model_id)
+                 VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 'plan', 'model')",
+            )
+            .bind(id)
+            .bind(user)
+            .bind(persona)
+            .bind(focus)
+            .bind(provider)
+            .bind(pref)
+            .bind(enabled)
+            .bind(created)
+            .execute(&mut conn)
+            .await
+            .expect("fixture row");
+        }
+        conn
+    }
+
+    async fn preference_of(conn: &mut SqliteConnection, id: &str) -> (String, Option<String>) {
+        sqlx::query_as(
+            "SELECT user_preference, enabled_at FROM user_provider_preference WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("row")
+    }
+
+    #[tokio::test]
+    async fn keys_012_keeps_the_newest_preferred_at_each_scope_and_changes_nothing_else() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = keys_v9_with_double_preferred(&tmp.path().join("integration_keys.db")).await;
+        let three_preferred: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_provider_preference
+             WHERE user_id = 'u1' AND persona_id IS NULL AND focus_id IS NULL
+               AND user_preference = 'preferred'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            three_preferred, 3,
+            "the file holds three Preferred at one scope"
+        );
+
+        run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+            .await
+            .expect("migrate");
+
+        for (id, want) in [
+            ("a-old", "allowed"),
+            ("a-new", "preferred"),
+            ("a-none", "allowed"),
+            ("a-allowed", "allowed"),
+            ("p-first", "allowed"),
+            ("p-second", "preferred"),
+            ("f-only", "preferred"),
+            ("u2-a", "preferred"),
+        ] {
+            assert_eq!(preference_of(&mut conn, id).await.0, want, "{id}");
+        }
+        // Only user_preference changed.
+        assert_eq!(
+            preference_of(&mut conn, "a-old").await.1.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_provider_preference
+             WHERE plan_key = 'plan' AND model_id = 'model'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(kept, 8);
+        // A second run changes nothing.
+        assert_eq!(
+            run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+                .await
+                .unwrap(),
+            0
+        );
+        conn.close().await.unwrap();
+    }
+
+    /// keys_013 adds copied_from_scope to the existing rows as NULL (a copy made
+    /// before it cannot be told from a choice) and checks its values.
+    #[tokio::test]
+    async fn keys_013_adds_the_copy_mark_as_null_and_checks_it() {
+        use sqlx::Connection;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = keys_v9_with_double_preferred(&tmp.path().join("integration_keys.db")).await;
+        run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+            .await
+            .unwrap();
+        let marked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_provider_preference WHERE copied_from_scope IS NOT NULL",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(marked, 0);
+        for ok in ["account", "persona"] {
+            sqlx::query(
+                "UPDATE user_provider_preference SET copied_from_scope = ? WHERE id = 'f-only'",
+            )
+            .bind(ok)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        assert!(sqlx::query(
+            "UPDATE user_provider_preference SET copied_from_scope = 'focus' WHERE id = 'f-only'"
+        )
+        .execute(&mut conn)
+        .await
+        .is_err());
+        conn.close().await.unwrap();
+    }
+
+    /// items.id=756: keys_012 and keys_013 come straight after keys_011. A file at 11, the
+    /// version of next, reaches 13 and records every listed version once.
+    #[tokio::test]
+    async fn the_keys_versions_after_11_follow_on() {
+        use sqlx::Connection;
+        let listed: Vec<u32> = get_migration_steps("keys")
+            .iter()
+            .map(|s| s.version)
+            .collect();
+        assert_eq!(listed, (1..=13).collect::<Vec<u32>>());
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = keys_v9_with_double_preferred(&tmp.path().join("integration_keys.db")).await;
+        run_migrations_with_steps(
+            &mut conn,
+            "keys",
+            Some(TEST_KEY_HEX),
+            None,
+            &keys_steps_up_to(11),
+        )
+        .await
+        .unwrap();
+        let applied = run_migrations(&mut conn, "keys", Some(TEST_KEY_HEX))
+            .await
+            .unwrap();
+        assert_eq!(applied, 2);
+        let recorded: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM schema_version ORDER BY version")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(recorded, (1..=13).collect::<Vec<i64>>());
+        conn.close().await.unwrap();
+    }
+
     // -- items.id=1061: keys_008 (user-added library models, model speed) ---
 
     const KEYS_008_TABLES: [&str; 2] = ["user_local_models", "model_speed"];
@@ -9441,3 +9760,7 @@ mod item_1079_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "migrations_damaged_open_tests.rs"]
+mod damaged_open_tests;

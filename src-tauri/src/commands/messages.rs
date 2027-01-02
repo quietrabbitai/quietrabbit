@@ -538,8 +538,16 @@ pub(crate) async fn finalize_chat_reply(
                 }
             }
             Err(e) => {
+                // items.id=651 IPC-6: the output could not be read. Words already
+                // shown stay; otherwise the reply says it failed instead of
+                // staying an empty bubble.
                 log::warn!("finalize_chat_reply: failed to fetch output for run {run_id}: {e}");
-                None
+                if holds_reply {
+                    is_real_reply = true;
+                    None
+                } else {
+                    Some(GENERIC_FAILURE_MESSAGE.to_owned())
+                }
             }
         }
     };
@@ -573,6 +581,9 @@ pub(crate) async fn finalize_chat_reply(
                 crate::write_failure::Lost::Reply,
                 &format!("finalize_chat_reply: the reply of run {run_id} was not saved"),
             );
+            // items.id=651 IPC-6: the chat still hears that this reply is done,
+            // so it reloads what is stored instead of waiting on the bubble.
+            emit_content_ready(app_handle, run_id, &msg.id);
             return ReplyOutcome::WriteFailed;
         }
     }
@@ -647,16 +658,26 @@ pub(crate) async fn finalize_chat_reply(
                 }
             }
         }
-        let payload = MessageContentReadyPayload {
-            focus_run_id: run_id.to_owned(),
-            message_id: msg.id.clone(),
-        };
-        if let Err(e) = handle.emit("message-content-ready", &payload) {
-            log::warn!("finalize_chat_reply: emit message-content-ready failed: {e}");
-        }
     }
+    emit_content_ready(app_handle, run_id, &msg.id);
 
     outcome
+}
+
+/// The last event of every finalisation that found its reply row (items.id=651
+/// IPC-6): the chat reloads the reply on it.
+fn emit_content_ready(app_handle: Option<&tauri::AppHandle>, run_id: &str, message_id: &str) {
+    let Some(handle) = app_handle else {
+        return;
+    };
+    use tauri::Emitter;
+    let payload = MessageContentReadyPayload {
+        focus_run_id: run_id.to_owned(),
+        message_id: message_id.to_owned(),
+    };
+    if let Err(e) = handle.emit("message-content-ready", &payload) {
+        log::warn!("finalize_chat_reply: emit message-content-ready failed: {e}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -925,6 +946,44 @@ async fn send_message_body(
     .await
 }
 
+/// The error of a send whose turn was saved and whose reply could not be started
+/// (items.id=823 rider IPC-7, D4 A): the chat must not send the turn again.
+pub const TURN_SAVED_NO_REPLY: &str = "turn_saved_no_reply";
+
+/// Step 4 of start_reply: the placeholder reply row. When it cannot be saved, the
+/// user's turn and the run are already written, so the run ends failed (no
+/// 'running' row is left for the next login) and the error says the turn was saved,
+/// so that a retry does not store it twice (items.id=823 rider IPC-7, D4 A).
+pub(crate) async fn reserve_placeholder_or_fail_run(
+    user_id: &str,
+    persona_id: &str,
+    key_hex_str: &str,
+    context_key: &str,
+    run_id: &str,
+    provenance: &message_store::MessageProvenance<'_>,
+) -> Result<(), String> {
+    let saved = message_store::save_message_with_provenance(
+        user_id,
+        persona_id,
+        key_hex_str,
+        context_key,
+        "assistant",
+        "",
+        Some(run_id),
+        provenance,
+    )
+    .await;
+    let Err(e) = saved else {
+        return Ok(());
+    };
+    log::warn!("start_reply: the placeholder of run {run_id} was not saved: {e}");
+    match output_store::fail_run_left_live(user_id, persona_id, key_hex_str, run_id).await {
+        Ok(_) => {}
+        Err(e) => log::warn!("start_reply: run {run_id} could not be marked failed: {e}"),
+    }
+    Err(TURN_SAVED_NO_REPLY.to_owned())
+}
+
 /// The user's newest turns, oldest first, as detection reads them (items.id=939):
 /// never a reply, an error or an empty row. A crisis-flagged turn is left out too
 /// (decisions.id=1007 addendum 3), checked again here because nothing is stored. No
@@ -980,18 +1039,15 @@ pub(crate) async fn start_reply(
     // into) while generation is in flight. Its own id isn't needed beyond
     // this point -- finalize_chat_reply (step 5) finds this row again by
     // focus_run_id, not by id.
-    message_store::save_message_with_provenance(
+    reserve_placeholder_or_fail_run(
         user_id,
         persona_id,
         key_hex_str,
         context_key,
-        "assistant",
-        "",
-        Some(&run_id),
+        &run_id,
         provenance,
     )
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
 
     // 5. Await completion in the background, then hand off to
     // finalize_chat_reply -- the single point every run completion or
@@ -1991,6 +2047,173 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "failed");
+    }
+
+    /// items.id=651 IPC-6: when the run's output cannot be read, an empty
+    /// placeholder gets the generic failure text instead of staying empty, and
+    /// words already shown are kept.
+    #[tokio::test]
+    async fn an_unreadable_output_finishes_the_reply_as_failed_and_keeps_shown_words() {
+        let _env = setup().await;
+        let key = key_hex_str();
+        for (chat, run) in [("chat-ipc6-a", "run-ipc6-a"), ("chat-ipc6-b", "run-ipc6-b")] {
+            message_store::save_message(
+                USER_ID,
+                PERSONA_ID,
+                &key,
+                chat,
+                "assistant",
+                "",
+                Some(run),
+            )
+            .await
+            .unwrap();
+        }
+        message_store::set_reply_outcome(
+            USER_ID,
+            PERSONA_ID,
+            &key,
+            "run-ipc6-b",
+            message_store::ReplyStatus::Complete,
+            Some("words the user read"),
+        )
+        .await
+        .unwrap();
+        // outputs.db is not a database any more, so get_output_for_run fails.
+        let outputs = crate::persistence::path_segment::persona_dir(USER_ID, PERSONA_ID)
+            .unwrap()
+            .join("outputs.db");
+        std::fs::create_dir_all(outputs.parent().unwrap()).unwrap();
+        std::fs::write(&outputs, vec![0x5Au8; 8192]).unwrap();
+        let result = Err(LifecycleError::OutputStore("gone".to_owned()));
+
+        let outcome =
+            finalize_chat_reply(USER_ID, PERSONA_ID, &key, "run-ipc6-a", &result, None).await;
+        assert_eq!(outcome, ReplyOutcome::ErrorShown);
+        let row = message_store::find_assistant_message_by_focus_run_id(
+            USER_ID,
+            PERSONA_ID,
+            &key,
+            "run-ipc6-a",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.content, GENERIC_FAILURE_MESSAGE, "not an empty bubble");
+        assert!(row.is_error);
+
+        finalize_chat_reply(USER_ID, PERSONA_ID, &key, "run-ipc6-b", &result, None).await;
+        let kept = message_store::find_assistant_message_by_focus_run_id(
+            USER_ID,
+            PERSONA_ID,
+            &key,
+            "run-ipc6-b",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(kept.content, "words the user read");
+        assert!(!kept.is_error);
+    }
+
+    /// items.id=651 IPC-6: every finalisation that found its reply row ends on
+    /// message-content-ready, the write failure included.
+    #[test]
+    fn every_path_that_found_the_reply_row_ends_on_content_ready() {
+        let src = include_str!("messages.rs");
+        let body = src
+            .split("pub(crate) async fn finalize_chat_reply(")
+            .nth(1)
+            .and_then(|b| b.split("\n}\n").next())
+            .unwrap();
+        let after_row = body.split("let kept_partial =").nth(1).unwrap();
+        let returns = after_row.matches("return ReplyOutcome::").count();
+        let emits = after_row.matches("emit_content_ready(").count();
+        assert_eq!(returns, 1, "one early return after the row is found");
+        assert_eq!(emits, 2, "it and the normal end both emit");
+    }
+
+    /// items.id=823 rider IPC-7: a placeholder that cannot be saved after the turn
+    /// and the run are written ends the run failed and says the turn was saved.
+    #[tokio::test]
+    async fn a_failed_placeholder_save_ends_the_run_failed_and_says_the_turn_was_saved() {
+        let _env = setup().await;
+        let key = key_hex_str();
+        message_store::save_message(
+            USER_ID,
+            PERSONA_ID,
+            &key,
+            "chat-ipc7",
+            "user",
+            "hello",
+            None,
+        )
+        .await
+        .unwrap();
+        crate::persistence::output_store::test_seed_focus_run(
+            USER_ID,
+            PERSONA_ID,
+            &key,
+            "run-ipc7",
+            "quiet-rabbit-chat",
+        )
+        .await
+        .unwrap();
+        {
+            let mut conn =
+                crate::persistence::output_store::open_outputs_db(USER_ID, PERSONA_ID, &key)
+                    .await
+                    .unwrap();
+            sqlx::query("UPDATE focus_runs SET status = 'running' WHERE id = 'run-ipc7'")
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        // An assistant row cannot be written now.
+        {
+            let mut conn = message_store::open_messages_db(USER_ID, PERSONA_ID, &key)
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER ipc7_no_reply BEFORE INSERT ON messages
+                 WHEN NEW.sender = 'assistant' BEGIN SELECT RAISE(ABORT, 'test'); END",
+            )
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let got = reserve_placeholder_or_fail_run(
+            USER_ID,
+            PERSONA_ID,
+            &key,
+            "chat-ipc7",
+            "run-ipc7",
+            &message_store::MessageProvenance::default(),
+        )
+        .await;
+        assert_eq!(got, Err(TURN_SAVED_NO_REPLY.to_owned()));
+        let mut conn = crate::persistence::output_store::open_outputs_db(USER_ID, PERSONA_ID, &key)
+            .await
+            .unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM focus_runs WHERE id = 'run-ipc7'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(status, "failed", "no run is left running");
+        let rows = message_store::list_messages(USER_ID, PERSONA_ID, &key, "chat-ipc7")
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the user's turn stays, once");
+        assert!(rows.iter().all(|m| m.sender == "user"));
+    }
+
+    #[test]
+    fn the_turn_saved_error_has_its_text_in_en_json() {
+        let json: serde_json::Value =
+            serde_json::from_str(include_str!("../../../frontend/src/i18n/en.json")).unwrap();
+        let text = json["errors"]["turnSavedNoReply"].as_str().unwrap();
+        assert!(!text.trim().is_empty() && !text.contains("QR"));
     }
 
     #[tokio::test]

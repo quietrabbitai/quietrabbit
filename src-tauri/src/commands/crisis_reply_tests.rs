@@ -264,9 +264,17 @@ async fn an_unreadable_output_shows_the_block() {
         let run = format!("lost-{tag}");
         assert_eq!(
             finish(&run, &ended("complete")).await,
-            ReplyOutcome::NothingToBackfill
+            ReplyOutcome::ErrorShown
         );
-        check_row(&run, fires, "", false, ReplyStatus::Complete).await;
+        // items.id=651 IPC-6: with no words shown the row says that it failed.
+        check_row(
+            &run,
+            fires,
+            GENERIC_FAILURE_MESSAGE,
+            true,
+            ReplyStatus::Complete,
+        )
+        .await;
 
         let run = format!("lost-words-{tag}");
         finish(&run, &ended("complete")).await;
