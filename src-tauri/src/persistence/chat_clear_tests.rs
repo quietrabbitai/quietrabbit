@@ -546,6 +546,7 @@ async fn archiving_by_the_chats_row_id_clears_what_its_context_saved() {
         KEY_HEX,
         CHAT,
         Some("A chat"),
+        None,
     )
     .await
     .unwrap();

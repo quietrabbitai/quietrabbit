@@ -69,7 +69,7 @@ async fn the_fixed_set_through_the_apps_own_search() {
     crate::test_support::populate_registry(&app.state::<KeyRegistry>(), USER, KEY).await;
 
     let key = key_hex(&KEY);
-    chat_store::ensure_chat_and_bump_activity(USER, PERSONA, &key, "chat-1", None)
+    chat_store::ensure_chat_and_bump_activity(USER, PERSONA, &key, "chat-1", None, None)
         .await
         .unwrap();
     let mut conn = message_store::open_messages_db(USER, PERSONA, &key)

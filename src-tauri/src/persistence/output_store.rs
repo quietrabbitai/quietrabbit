@@ -655,6 +655,40 @@ pub async fn get_output_for_run(
     }
 }
 
+/// The Focus of run `run_id` (items.id=902). None when no such run is stored.
+pub async fn focus_of_run(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    run_id: &str,
+) -> Result<Option<String>, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    Ok(
+        sqlx::query_scalar("SELECT focus_id FROM focus_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(&mut conn)
+            .await?,
+    )
+}
+
+/// The Focus of the first stored run of chat `context_key` (items.id=902): the
+/// chat's own, while it has no `chats` row yet. None when no run is stored.
+pub async fn focus_of_first_run(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    context_key: &str,
+) -> Result<Option<String>, OutputStoreError> {
+    let mut conn = open_outputs_db(user_id, persona_id, key_hex).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT focus_id FROM focus_runs WHERE context_key = ?
+         ORDER BY started_at, rowid LIMIT 1",
+    )
+    .bind(context_key)
+    .fetch_optional(&mut conn)
+    .await?)
+}
+
 /// The model and provider that wrote a run's newest output (items.id=939): the
 /// `producing_*` keys of extra_metadata. None when the run has no output.
 pub async fn get_producer_for_run(

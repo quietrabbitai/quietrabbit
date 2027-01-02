@@ -128,6 +128,9 @@ impl LaunchQuestion {
     }
 }
 
+/// The mode that writes a document section by section, and its Focus.
+const SECTION_MODE: (&str, &str) = ("writing-assistant", "high");
+
 /// What one mode narrows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeProfile {
@@ -163,6 +166,28 @@ impl LaunchConfig {
             .iter()
             .find(|p| p.option_id == option_id)
             .map(|p| &p.envelope)
+    }
+
+    /// The mode a run uses for `document_type`: `mode`, or the question's default
+    /// where `mode` writes section by section and the type is a letter, an email or a
+    /// note. Rider of 2026-12-25 on items.id=902 (from items.id=906): there nearly
+    /// every section came out as a whole letter, and corrections did not reach them.
+    /// The types are those written to a recipient. A custom type goes by its base.
+    pub fn mode_for_type<'a>(
+        &'a self,
+        mode: &'a str,
+        document_type: &str,
+        registry: &Registry,
+    ) -> &'a str {
+        let letter = registry
+            .document_type(document_type)
+            .is_some_and(|t| t.needs_recipient);
+        match self.mode_question() {
+            Some(q) if letter && (self.focus_id.as_str(), mode) == SECTION_MODE => {
+                &q.default_option
+            }
+            _ => mode,
+        }
     }
 
     /// Every rule of the shipped data. `registry` is the shipped document types: a

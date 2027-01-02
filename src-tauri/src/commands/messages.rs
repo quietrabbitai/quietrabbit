@@ -604,12 +604,21 @@ pub(crate) async fn finalize_chat_reply(
                 .and_then(|msgs| msgs.into_iter().find(|m| m.sender == "user"))
                 .and_then(|m| derive_chat_title(&m.content));
 
+        // items.id=902: the chat keeps the Focus that answered it. If that cannot be
+        // read the chat is filed as plain chat: its words stay reachable.
+        let focus = output_store::focus_of_run(user_id, persona_id, key_hex, run_id)
+            .await
+            .unwrap_or_else(|e| {
+                log::warn!("finalize_chat_reply: the Focus of run {run_id} is not readable: {e}");
+                None
+            });
         match chat_store::ensure_chat_and_bump_activity(
             user_id,
             persona_id,
             key_hex,
             &msg.context_key,
             title_candidate.as_deref(),
+            focus.as_deref(),
         )
         .await
         {
@@ -805,6 +814,9 @@ async fn send_message_body(
         }
     }
 
+    // 0.2. items.id=902 (D5): a chat belongs to one Focus.
+    refuse_other_focus(&user_id, &persona_id, &key_hex_str, &context_key, &focus_id).await?;
+
     // 0.4. R1 crisis-handling floor (decisions.id=607, items.id=265): the command
     // above ran the local check on the raw fresh turn (`content`), NOT the blended
     // history window built in step 2 below -- detecting on the blended window would
@@ -944,6 +956,25 @@ async fn send_message_body(
         detection,
     )
     .await
+}
+
+/// The refusal of a send in another Focus than the chat's own (items.id=902, D5).
+pub const CHAT_FOCUS_MISMATCH: &str = "chat_focus_mismatch";
+
+/// items.id=902 (D5): a chat belongs to the Focus of its first message, whose launch
+/// answers and plan memory are per chat and Focus. Asked before the turn is saved.
+pub(crate) async fn refuse_other_focus(
+    user_id: &str,
+    persona_id: &str,
+    key_hex_str: &str,
+    context_key: &str,
+    focus_id: &str,
+) -> Result<(), String> {
+    match chat_store::focus_of_chat(user_id, persona_id, key_hex_str, context_key).await {
+        Ok(Some(own)) if own != focus_id => Err(CHAT_FOCUS_MISMATCH.to_owned()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The error of a send whose turn was saved and whose reply could not be started

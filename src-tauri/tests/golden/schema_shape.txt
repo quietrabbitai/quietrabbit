@@ -348,6 +348,7 @@ TABLE chats
   archived_at TEXT notnull=0 pk=0 default=None
   created_at TEXT notnull=1 pk=0 default=None
   last_message_at TEXT notnull=1 pk=0 default=None
+  focus_id TEXT notnull=0 pk=0 default=None
 TABLE message_vectors
   message_id TEXT notnull=1 pk=1 default=None
   piece INTEGER notnull=1 pk=2 default=None

@@ -589,6 +589,24 @@ async fn chat_custom_type(
     .map_err(|e| unavailable("read the custom document type", e))
 }
 
+/// The mode a run of the chat would use. None when its answers do not resolve: a run
+/// would stop on them, and the state shows which one is stale.
+fn mode_used(
+    config: &LaunchConfig,
+    answers: &crate::conductor::run_settings::StoredAnswers,
+    custom: Option<&crate::conductor::model_block::document_type::DocumentType>,
+) -> Result<Option<String>, String> {
+    let reg = registry().map_err(|e| unavailable("document types", e))?;
+    let resolved = crate::conductor::run_settings::resolve_with_custom(
+        Some(config),
+        answers,
+        None,
+        reg,
+        custom,
+    );
+    Ok(resolved.ok().and_then(|r| r.resolution.mode))
+}
+
 /// `custom`: the Persona's custom type the stored document_type answer names (task
 /// 202); such an answer is valid, not stale, when its base is an option.
 async fn state_from(
@@ -627,6 +645,19 @@ async fn state_from(
             answer: answer.clone(),
             stale,
         });
+    }
+    if let Some(config) = config {
+        let used = mode_used(config, &stored, custom)?;
+        let mode = config.mode_question().map(|q| q.id.as_str());
+        let shown = questions
+            .iter_mut()
+            .find(|q| Some(q.question_id.as_str()) == mode);
+        if let (Some(used), Some(q)) = (used, shown) {
+            if q.effective != used {
+                q.effective = used;
+                q.from_default = true;
+            }
+        }
     }
     // A stored per-run change that fails its validator is a store problem, never
     // shown.
@@ -729,6 +760,18 @@ pub(crate) async fn submit_launch_answers_for_session(
     let mut conn = output_store::open_outputs_db_retrying(user_id, persona_id, key_hex)
         .await
         .map_err(|e| unavailable("open outputs.db", e))?;
+    if let Some(mode) = as_stored.get(launch_config::SLOT_LAUNCH_MODE) {
+        // Rider of 2026-12-25: a mode this chat's document type does not take is not
+        // one of its options. (One stored before the type changed gives the default.)
+        let mut all = launch_answer_store::read_answers(&mut conn, context_key, focus_id)
+            .await
+            .map_err(|e| unavailable("read the stored answers", e))?;
+        all.extend(as_stored.clone());
+        let custom = chat_custom_type(user_id, persona_id, key_hex, Some(&config), &all).await?;
+        if mode_used(&config, &all, custom.as_ref())?.is_some_and(|used| used != *mode) {
+            return Err("invalid_answer".to_owned());
+        }
+    }
     launch_answer_store::put_answers(&mut conn, context_key, focus_id, &validated)
         .await
         .map_err(|e| match e {
@@ -936,6 +979,47 @@ mod tests {
             &e.pool, &e.user, &e.key, &e.persona, chat, WA, answers, run_change,
         )
         .await
+    }
+
+    /// Rider of 2026-12-25 on items.id=902: section by section is no choice for a
+    /// letter, an email or a note, and one stored before the type changed is not used.
+    #[tokio::test]
+    async fn section_by_section_is_not_taken_for_a_letter() {
+        let e = env().await;
+        let mode = |s: LaunchState| {
+            let q = s.questions.into_iter().find(|q| q.question_id == "mode");
+            q.map(|q| (q.effective, q.from_default)).unwrap()
+        };
+        for kind in [
+            "rma_letter",
+            "complaint_email",
+            "personal_note",
+            "cover_letter",
+        ] {
+            let chat = format!("chat-{kind}");
+            let both = [a("kind", kind), a("mode", "high")];
+            let refused = submit_wa(&e, &chat, &both, None).await;
+            assert_eq!(refused, Err("invalid_answer".to_owned()), "{kind}");
+            // Asked for alone, the stored type decides.
+            submit_wa(&e, &chat, &[a("kind", kind)], None)
+                .await
+                .unwrap();
+            let refused = submit_wa(&e, &chat, &[a("mode", "high")], None).await;
+            assert_eq!(refused, Err("invalid_answer".to_owned()), "{kind}");
+            submit_wa(&e, &chat, &[a("mode", "quick")], None)
+                .await
+                .unwrap();
+        }
+        // No type stored: the default is a note.
+        let refused = submit_wa(&e, "chat-new", &[a("mode", "high")], None).await;
+        assert_eq!(refused, Err("invalid_answer".to_owned()));
+        // An essay takes it; the same chat changed to a letter goes back to the default.
+        let essay = [a("kind", "essay_section"), a("mode", "high")];
+        let s = submit_wa(&e, "chat-essay", &essay, None).await.unwrap();
+        assert_eq!(mode(s), ("high".to_owned(), false));
+        let letter = [a("kind", "cover_letter")];
+        let s = submit_wa(&e, "chat-essay", &letter, None).await.unwrap();
+        assert_eq!(mode(s), ("medium".to_owned(), true));
     }
 
     #[tokio::test]

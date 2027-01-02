@@ -37,6 +37,8 @@ use sqlx::Row;
 use thiserror::Error;
 
 use crate::persistence::message_store::{self, MessageStoreError};
+use crate::persistence::output_store::{self, OutputStoreError};
+use crate::persistence::persona_store::PLAIN_CHAT_FOCUS_ID;
 
 // ---------------------------------------------------------------------------
 // ChatRecord
@@ -51,6 +53,8 @@ pub struct ChatRecord {
     pub archived_at: Option<String>,
     pub created_at: String,
     pub last_message_at: String,
+    /// items.id=902 (messages_013.sql): None is the plain chat.
+    pub focus_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -63,6 +67,8 @@ pub enum ChatStoreError {
     Database(#[from] sqlx::Error),
     #[error(transparent)]
     MessagesDb(#[from] MessageStoreError),
+    #[error(transparent)]
+    OutputsDb(#[from] OutputStoreError),
 }
 
 // ---------------------------------------------------------------------------
@@ -78,7 +84,14 @@ fn row_to_chat_record(r: &sqlx::sqlite::SqliteRow) -> Result<ChatRecord, sqlx::E
         archived_at: r.try_get("archived_at")?,
         created_at: r.try_get("created_at")?,
         last_message_at: r.try_get("last_message_at")?,
+        focus_id: r.try_get("focus_id")?,
     })
+}
+
+/// chats.focus_id for a chat of `focus_id`. NULL is the plain chat, and an API Chat,
+/// which chat_bindings names (its older rows have no Focus either).
+fn stored_focus(focus_id: Option<&str>) -> Option<&str> {
+    focus_id.filter(|f| *f != PLAIN_CHAT_FOCUS_ID && *f != crate::api_chat::API_CHAT_FOCUS_ID)
 }
 
 // ---------------------------------------------------------------------------
@@ -108,12 +121,16 @@ fn row_to_chat_record(r: &sqlx::sqlite::SqliteRow) -> Result<ChatRecord, sqlx::E
 /// non-fatal -- the message itself still saves under context_key even if
 /// this fails; the chat just won't have a `chats` row (won't appear in
 /// History) until a later successful send retries this for the same key.
+///
+/// `focus_id` (items.id=902) is the Focus of the run that replied. It is stored
+/// with the row and never changed after.
 pub async fn ensure_chat_and_bump_activity(
     user_id: &str,
     persona_id: &str,
     key_hex: &str,
     context_key: &str,
     title_candidate: Option<&str>,
+    focus_id: Option<&str>,
 ) -> Result<bool, ChatStoreError> {
     let mut conn = message_store::open_messages_db(user_id, persona_id, key_hex).await?;
     if !context_key.starts_with("chat-") {
@@ -131,8 +148,8 @@ pub async fn ensure_chat_and_bump_activity(
 
     sqlx::query(
         "INSERT INTO chats
-         (id, persona_id, context_key, title, archived_at, created_at, last_message_at)
-         VALUES (?, ?, ?, ?, NULL, ?, ?)
+         (id, persona_id, context_key, title, archived_at, created_at, last_message_at, focus_id)
+         VALUES (?, ?, ?, ?, NULL, ?, ?, ?)
          ON CONFLICT(context_key) DO UPDATE SET
              last_message_at = excluded.last_message_at,
              title = COALESCE(chats.title, excluded.title)",
@@ -143,10 +160,37 @@ pub async fn ensure_chat_and_bump_activity(
     .bind(title_candidate)
     .bind(&timestamp)
     .bind(&timestamp)
+    .bind(stored_focus(focus_id))
     .execute(&mut conn)
     .await?;
 
     Ok(true)
+}
+
+/// items.id=902: the Focus chat `context_key` belongs to: its row's, else that of
+/// its first run (a row is made only with the first reply). None when nothing was
+/// started in it yet.
+pub async fn focus_of_chat(
+    user_id: &str,
+    persona_id: &str,
+    key_hex: &str,
+    context_key: &str,
+) -> Result<Option<String>, ChatStoreError> {
+    let mut conn = message_store::open_messages_db(user_id, persona_id, key_hex).await?;
+    let row: Option<Option<String>> =
+        sqlx::query_scalar("SELECT focus_id FROM chats WHERE context_key = ?")
+            .bind(context_key)
+            .fetch_optional(&mut conn)
+            .await?;
+    drop(conn);
+    match row {
+        Some(focus) => Ok(Some(
+            focus.unwrap_or_else(|| PLAIN_CHAT_FOCUS_ID.to_owned()),
+        )),
+        None => {
+            Ok(output_store::focus_of_first_run(user_id, persona_id, key_hex, context_key).await?)
+        }
+    }
 }
 
 /// items.id=1079: at sign-in, a History entry for each chat that holds messages
@@ -192,11 +236,15 @@ pub async fn file_unlisted_chats(
             .last()
             .map_or(&question.created_at, |m| &m.created_at);
 
+        // items.id=902: a cut-off chat keeps its Focus, or it would open as plain chat.
+        let focus =
+            output_store::focus_of_first_run(user_id, persona_id, key_hex, context_key).await?;
         let mut conn = message_store::open_messages_db(user_id, persona_id, key_hex).await?;
         let made = sqlx::query(
             "INSERT INTO chats
-             (id, persona_id, context_key, title, archived_at, created_at, last_message_at)
-             VALUES (?, ?, ?, ?, NULL, ?, ?)
+             (id, persona_id, context_key, title, archived_at, created_at, last_message_at,
+              focus_id)
+             VALUES (?, ?, ?, ?, NULL, ?, ?, ?)
              ON CONFLICT(context_key) DO NOTHING",
         )
         .bind(uuid::Uuid::new_v4().to_string())
@@ -207,6 +255,7 @@ pub async fn file_unlisted_chats(
         ))
         .bind(&messages[0].created_at)
         .bind(last_at)
+        .bind(stored_focus(focus.as_deref()))
         .execute(&mut conn)
         .await?;
         filed += made.rows_affected();
@@ -232,7 +281,8 @@ pub async fn list_chats(
     let mut conn = message_store::open_messages_db(user_id, persona_id, key_hex).await?;
 
     let rows = sqlx::query(
-        "SELECT id, persona_id, context_key, title, archived_at, created_at, last_message_at
+        "SELECT id, persona_id, context_key, title, archived_at, created_at, last_message_at,
+                focus_id
          FROM chats
          WHERE persona_id = ? AND archived_at IS NULL
          ORDER BY last_message_at DESC",
@@ -354,6 +404,7 @@ mod tests {
             KEY_HEX,
             "chat-round-trip",
             Some("first title"),
+            None,
         )
         .await
         .expect("ensure_chat_and_bump_activity must succeed");
@@ -379,6 +430,7 @@ mod tests {
             KEY_HEX,
             "chat-bump",
             Some("original title"),
+            None,
         )
         .await
         .expect("first call must succeed");
@@ -402,6 +454,7 @@ mod tests {
             KEY_HEX,
             "chat-bump",
             Some("a later message's title -- must not win"),
+            None,
         )
         .await
         .expect("second call must succeed");
@@ -433,6 +486,7 @@ mod tests {
             KEY_HEX,
             "tier3-access-persona-chat-test",
             Some("should never be used"),
+            None,
         )
         .await
         .expect("must not error for a non-chat-shaped context_key");
@@ -471,10 +525,10 @@ mod tests {
     async fn list_chats_sorts_most_recent_first() {
         let _env = setup().await;
 
-        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-first", None)
+        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-first", None, None)
             .await
             .expect("ensure_chat_and_bump_activity must succeed");
-        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-second", None)
+        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-second", None, None)
             .await
             .expect("ensure_chat_and_bump_activity must succeed");
 
@@ -515,7 +569,7 @@ mod tests {
     async fn list_chats_excludes_archived() {
         let _env = setup().await;
 
-        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-archive-me", None)
+        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-archive-me", None, None)
             .await
             .expect("ensure_chat_and_bump_activity must succeed");
 
@@ -539,7 +593,7 @@ mod tests {
     async fn list_chats_scopes_by_persona_id() {
         let _env = setup().await;
 
-        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-mine", None)
+        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-mine", None, None)
             .await
             .expect("ensure_chat_and_bump_activity must succeed");
 
@@ -573,7 +627,7 @@ mod tests {
     #[tokio::test]
     async fn context_key_of_maps_the_row_id_for_its_own_persona_only() {
         let _env = setup().await;
-        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-ctx-939", None)
+        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-ctx-939", None, None)
             .await
             .unwrap();
         let mut conn = message_store::open_messages_db(USER_ID, PERSONA_ID, KEY_HEX)
@@ -638,7 +692,7 @@ mod tests {
         // context_key-based rows still work with chat_id left NULL.
         let _env = setup().await;
 
-        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-msg-id-test", None)
+        ensure_chat_and_bump_activity(USER_ID, PERSONA_ID, KEY_HEX, "chat-msg-id-test", None, None)
             .await
             .expect("ensure_chat_and_bump_activity must succeed");
         let chats = list_chats(USER_ID, PERSONA_ID, KEY_HEX)

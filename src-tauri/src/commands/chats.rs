@@ -47,6 +47,8 @@ pub struct ChatInfo {
     /// The provider and model an API Chat is bound to; None for a QR chat.
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
+    /// items.id=902: the Focus the chat belongs to. None is the plain chat.
+    pub focus_id: Option<String>,
 }
 
 pub(crate) fn to_chat_info(
@@ -69,6 +71,7 @@ pub(crate) fn to_chat_info(
             .to_owned(),
         provider_id: target.map(|t| t.provider_id.clone()),
         model_id: target.map(|t| t.model_id.clone()),
+        focus_id: r.focus_id,
     }
 }
 

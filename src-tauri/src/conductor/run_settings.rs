@@ -180,6 +180,14 @@ pub fn resolve_with_custom(
             }
             values.insert(name, value);
         }
+        if let (Some(asked), Some(t)) = (&mode, &document_type) {
+            let used = config.mode_for_type(asked, t, registry).to_owned();
+            if *asked != used {
+                mode_envelope = config.mode_profile(&used).cloned();
+                values.insert(SLOT_LAUNCH_MODE, used.clone());
+                mode = Some(used);
+            }
+        }
     }
 
     // The per-run change, read whether or not the Focus has questions (a step may

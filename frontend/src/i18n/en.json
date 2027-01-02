@@ -1191,6 +1191,16 @@
       "handoff_state_unavailable": "Couldn't check where your hand-off stands. Try again in a moment."
     }
   },
+  "focusScreen": {
+    "plainChat": "Chat",
+    "start": "Start",
+    "tryAgain": "Try again",
+    "title": "{{focus}} · {{choice}}",
+    "change": "Change",
+    "changeLabel": "Change what you are writing",
+    "close": "Close {{focus}}",
+    "closeUnnamed": "Close"
+  },
   "launch": {
     "error": {
       "persona_not_found": "This persona is not available.",
@@ -1381,7 +1391,8 @@
     "writingModelNeeded": "I need the larger writing model before I can write here. Try again once it is ready.",
     "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it.",
     "focusLimitUnavailable": "Couldn't read this Focus's own limit just now. Try again.",
-    "turnSavedNoReply": "Your message was saved, but the reply could not be started. Send a new message to continue."
+    "turnSavedNoReply": "Your message was saved, but the reply could not be started. Send a new message to continue.",
+    "chatFocusMismatch": "This chat belongs to another assistant. Start a new chat to send this."
   },
   "screenErrors": {
     "fileDamaged": "This file is damaged and can't be opened.",
