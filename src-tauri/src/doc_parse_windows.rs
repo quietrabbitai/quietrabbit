@@ -135,10 +135,16 @@ mod tests {
     use super::*;
 
     use std::process::Command;
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::JobObjects::{IsProcessInJob, QueryInformationJobObject};
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    /// A child that runs until it is killed. `for /L` with a step of 0 never
+    /// reaches its end, and both it and `rem` are part of cmd.exe, so this is
+    /// one process (ActiveProcessLimit is 1). It reads no stdin.
+    const RUNS_UNTIL_KILLED: &str = "for /L %i in (1,0,1) do @rem";
 
     #[test]
     fn the_limit_block_carries_every_limit() {
@@ -188,7 +194,7 @@ mod tests {
         use std::os::windows::process::CommandExt;
         let job = ParseJob::new(2 * GIB, 20).expect("a job");
         let mut child = Command::new("cmd.exe")
-            .args(["/c", "ping -n 30 127.0.0.1 >NUL"])
+            .args(["/c", RUNS_UNTIL_KILLED])
             .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
             .spawn()
             .expect("spawn");
@@ -199,9 +205,23 @@ mod tests {
         unsafe { IsProcessInJob(child.as_raw_handle(), job.handle(), &mut in_job) };
         assert_ne!(in_job, 0, "in the job while still suspended");
         resume(child.id()).expect("resume");
+        std::thread::sleep(Duration::from_secs(1));
+        let early = child.try_wait().expect("try_wait");
+        assert!(
+            early.is_none(),
+            "ended before the job was closed: {early:?}"
+        );
         drop(job);
-        let status = child.wait().expect("wait");
-        assert!(!status.success(), "closing the job killed it: {status:?}");
+        // The exit code of a child killed this way is not asserted.
+        let closed = Instant::now();
+        while child.try_wait().expect("try_wait").is_none() {
+            if closed.elapsed() >= Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("closing the job did not kill the child");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Runner test (items.id=700): ActiveProcessLimit = 1, so the child

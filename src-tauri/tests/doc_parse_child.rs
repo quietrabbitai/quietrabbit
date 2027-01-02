@@ -561,13 +561,15 @@ async fn the_mac_child_refuses_to_parse_without_a_cap() {
     assert_eq!(status.code(), Some(quietrabbit_lib::doc_parse::EXIT_USAGE));
 }
 
-/// Windows: a hung child is ended at the wall clock by the job.
+/// Windows: a hung child is ended at the wall clock by the job. The helper is
+/// one process that runs until it is killed: an endless `for /L` inside
+/// cmd.exe, whose `rem` also takes the appended memory cap arguments.
 #[cfg(windows)]
 #[tokio::test]
 async fn a_hung_windows_child_is_killed_at_the_wall_clock() {
     let command = ParseCommand {
         program: PathBuf::from("cmd.exe"),
-        args: vec!["/c".into(), "ping -n 60 127.0.0.1 >NUL".into()],
+        args: vec!["/c".into(), "for /L %i in (1,0,1) do @rem".into()],
     };
     let started = Instant::now();
     let got = extract_in_child(&command, b"x", limits(Duration::from_secs(1), 1000)).await;
