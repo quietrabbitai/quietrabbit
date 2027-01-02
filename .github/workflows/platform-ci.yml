@@ -4,7 +4,8 @@
 #
 # Early gates, one per platform: build the SQLCipher and OpenSSL prefix, build
 # the library against it and the pinned CEF, run the SQLCipher linkage tests and
-# the library's Ollama sidecar tests (items.id=1074, items.id=1075). The macOS
+# the library's Ollama sidecar tests (items.id=1074, items.id=1075), its hardware
+# probe tests and its document parser tests (items.id=608, 609, 838). The macOS
 # job also checks what the library, the test binaries and the app binaries link,
 # export and import. No clippy, no full test run, no package, and on Windows no
 # import check: those are the rest of items.id=700.
@@ -159,6 +160,20 @@ jobs:
         working-directory: src-tauri
         run: |
           cargo test --locked --lib -- ollama_sidecar:: ollama_mac_ports::
+
+      # items.id=608, 609 and 838: what differs per platform in reading the
+      # graphics memory and in limiting the document parser. The list comes
+      # first, as in windows-gate. doc_parse_child starts the app binary.
+      - name: Hardware probe and document parser tests
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        shell: bash
+        working-directory: src-tauri
+        run: |
+          cargo test --locked --lib -- --list >"$RUNNER_TEMP/lib-tests.txt"
+          python3 -I ../.github/scripts/ci-require-tests.py "$RUNNER_TEMP/lib-tests.txt" \
+            hardware_probe:: doc_parse::
+          cargo test --locked --lib -- hardware_probe:: doc_parse
+          cargo test --locked --test doc_parse_child
 
       - name: Self-test of the linkage check
         if: ${{ !cancelled() }}
@@ -328,3 +343,16 @@ jobs:
           cargo test --locked --lib -- --list > "%RUNNER_TEMP%\lib-tests.txt" || exit /b 1
           python -I ..\.github\scripts\ci-require-tests.py "%RUNNER_TEMP%\lib-tests.txt" ollama_sidecar:: ollama_job:: || exit /b 1
           cargo test --locked --lib -- ollama_sidecar:: ollama_job:: || exit /b 1
+
+      # As in macos-gate (items.id=608, 838).
+      - name: Hardware probe and document parser tests
+        if: ${{ !cancelled() && steps.library.outcome == 'success' }}
+        shell: cmd
+        working-directory: src-tauri
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cargo test --locked --lib -- --list > "%RUNNER_TEMP%\lib-tests-2.txt" || exit /b 1
+          python -I ..\.github\scripts\ci-require-tests.py "%RUNNER_TEMP%\lib-tests-2.txt" hardware_probe:: doc_parse:: || exit /b 1
+          cargo test --locked --lib -- hardware_probe:: doc_parse || exit /b 1
+          cargo test --locked --test doc_parse_child || exit /b 1
