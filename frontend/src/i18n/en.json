@@ -1392,7 +1392,7 @@
     "frictionGateNonceInvalid": "This confirmation has expired. Save your change again to see it.",
     "focusLimitUnavailable": "Couldn't read this Focus's own limit just now. Try again.",
     "turnSavedNoReply": "Your message was saved, but the reply could not be started. Send a new message to continue.",
-    "chatFocusMismatch": "This chat belongs to another assistant. Start a new chat to send this."
+    "chatFocusMismatch": "This chat was started in a different Focus. Start a new chat to send this."
   },
   "screenErrors": {
     "fileDamaged": "This file is damaged and can't be opened.",

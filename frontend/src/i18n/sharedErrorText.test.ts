@@ -49,7 +49,7 @@ assert.equal(
 )
 assert.equal(
   sharedErrorText(t, 'chat_focus_mismatch'),
-  'This chat belongs to another assistant. Start a new chat to send this.',
+  'This chat was started in a different Focus. Start a new chat to send this.',
 )
 assert.deepEqual([...SHARED_ERROR_CODES].sort(), [
   'chat_focus_mismatch',
