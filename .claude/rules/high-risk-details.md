@@ -1,6 +1,7 @@
 ---
 paths:
   - "src-tauri/src/conductor/privacy/high_risk*.rs"
+  - "src-tauri/src/conductor/privacy/invisible.rs"
   - "src-tauri/src/conductor/privacy/gate3*.rs"
   - "src-tauri/src/conductor/privacy/outgoing_review_tests.rs"
   - "src-tauri/src/conductor/web_search/check.rs"
@@ -51,9 +52,20 @@ Kind::may_be_denied, and import_sensitivity (J8).
   (is_inline_space; the groups of one number may mix them). '\n', VT, FF, NEL, U+2028 and U+2029 are line
   breaks (UAX 14 breaks a line at each): one per gap between groups; '\r' is the other half of CRLF. A US
   number wants both separators alike (dash, space or line break). A PIN stays on its line and a tab or
-  '\r' ends it. NOT widened (all outside a number): a passphrase wants a plain space or tab between its
-  words, a naming label of several words ASCII white space, "_" or "-", and "is" or "was" a plain space on
-  both sides.
+  '\r' ends it. OUTSIDE A NUMBER too (items.id=1087 P1): the words of a passphrase (up to three characters
+  apart; a lone '\r' ends it), the words of a naming label (any white space, '_' or '-', eight characters
+  at most), the connectors "is", "was" and "are" (is_inline_space on both sides; "is" may end its line),
+  "to" after a password's name, the owner words and "is" of "X is my passport number", a full stop that
+  ends a thought, a space inside a quoted passphrase, a fact's label, a multi-word list entry ("sort
+  code", has_word) and a private key's BEGIN header. The near distances (NEAR_AFTER, VETO_NEAR,
+  BANK_WORDS_NEAR, the phrase label windows) count such a space as one place (back, ahead), so a wide
+  space reaches no shorter; ASCII text is measured as before. A test runs the document pass marks with
+  every space an NBSP, U+3000 or U+2009.
+- INVISIBLE CHARACTERS (items.id=1087 P2, decision D2 (a)): every entry point (check_document, locate,
+  locate_all, check_fact, same_detail_key) reads the text without its Default_Ignorable_Code_Points
+  (privacy/invisible.rs Folded; a test holds the list equal to regex's \p{Default_Ignorable_Code_Point}).
+  Each range maps back to the original and covers the invisible characters inside it, so Keep private
+  removes them too. What is visible and neither white space nor a dash still parts a number.
 - LINEAR TIME: every rule looks a bounded distance. Never walk to the end of the text from a match.
 
 ### Reviews of outgoing text (items.id=1087 part one, decisions.id=1012 addendum of 2026-12-26)

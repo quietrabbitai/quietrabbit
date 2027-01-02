@@ -35,6 +35,7 @@ import type { PhraseReminderKind } from '../auth/firstRun'
 import type { SignOutNotice } from '../auth/rotationErrors'
 import { StepReviewHost } from '../stepReview/StepReviewHost'
 import { WorkspaceShell } from './WorkspaceShell'
+import { PanelBoundary } from '../ErrorBoundary'
 import { showFirstPersonaCard } from './firstPersona'
 import { FirstPersonaCard } from './persona/FirstPersonaCard'
 import { showPrivacyCheckBanner, showPrivacyRetry } from './privacyCheckBanner'
@@ -203,7 +204,9 @@ export function NavShell({ onSignOut, phraseReminder }: NavShellProps) {
       )}
       <div className="nav-shell__content">
         {showFirstPersonaCard(personas) ? (
-          <FirstPersonaCard onReady={setPersonas} />
+          <PanelBoundary>
+            <FirstPersonaCard onReady={setPersonas} />
+          </PanelBoundary>
         ) : (
           <WorkspaceShell
             userId={requireCurrentUserId()}
@@ -232,17 +235,18 @@ export function NavShell({ onSignOut, phraseReminder }: NavShellProps) {
           for every run of the active Persona (keyed by it, so nothing carries over a
           Persona switch); it hides the native Cloud Chat pane itself while it shows. */}
       {navState.activePersonaId && (
-        <StepReviewHost
-          key={`review-${navState.activePersonaId}`}
-          personaId={navState.activePersonaId}
-        />
+        <PanelBoundary key={`review-${navState.activePersonaId}`}>
+          <StepReviewHost personaId={navState.activePersonaId} />
+        </PanelBoundary>
       )}
       {accountSecurityOpen !== false && (
+        <PanelBoundary>
         <AccountSecurityScreen
           openRecoveryPhrase={accountSecurityOpen === 'recoveryPhrase'}
           onClose={() => setAccountSecurityOpen(false)}
           onSignOut={onSignOut}
         />
+        </PanelBoundary>
       )}
     </main>
   )

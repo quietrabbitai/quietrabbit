@@ -156,6 +156,17 @@ mod tests {
         assert!(texts(&[row(V, None, true, "1")]).is_empty());
     }
 
+    /// items.id=1087 P2: an invisible character inside the value hides nothing.
+    #[test]
+    fn a_held_value_among_invisible_characters_is_found() {
+        for c in crate::conductor::privacy::invisible::SAMPLES {
+            let content = format!("Meet at quiet{c} harbour la{c}ne today");
+            let spans = held_spans(&[row(V, Some(1), true, "1")], &content);
+            let got: Vec<String> = spans.into_iter().map(|s| s.entity.span_text).collect();
+            assert_eq!(got, [format!("quiet{c} harbour la{c}ne")], "{content:?}");
+        }
+    }
+
     #[test]
     fn an_earlier_or_removed_value_is_still_found() {
         assert_eq!(texts(&[row(V, Some(1), false, "1")]), [V]);

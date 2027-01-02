@@ -1308,10 +1308,105 @@ fn a_password_straight_after_its_word_is_taken_out_across_any_space() {
 }
 
 #[test]
-fn what_is_not_white_space_still_parts_a_number() {
-    for c in ['\u{180e}', '\u{200b}', '\u{2060}', '\u{feff}'] {
+fn what_is_neither_white_space_nor_invisible_still_parts_a_number() {
+    // items.id=1087 P2: an invisible character is read as nothing (see below).
+    for c in ['_', 'x', '\u{b7}', '\u{2022}', '\u{2219}', '\u{30fb}'] {
         let text = format!("card 4111{c}1111{c}1111{c}1111");
         assert!(locate(&text).is_empty(), "{text:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1087 P2: invisible characters are read as nothing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_invisible_character_anywhere_in_a_detail_is_read_as_nothing() {
+    use crate::conductor::privacy::invisible::SAMPLES;
+    let mut missed = Vec::new();
+    for c in SAMPLES {
+        for (kind, template, want) in GROUPED {
+            // Before each separator, and inside the first group of the value.
+            let mut text = spaced(&template.replace('_', &format!("{c}_")), &[' ']);
+            let value_at = text.find(|ch: char| ch.is_ascii_digit()).unwrap();
+            text.insert(value_at + 1, c);
+            missed.extend(wrong(kind, &text, want));
+        }
+        // Between groups with nothing else, where the groups still make the number.
+        let joined = format!("card 4111{c}1111{c}1111{c}1111 ok");
+        missed.extend(wrong(Kind::CardNumber, &joined, "card  ok"));
+        // Inside a naming word and inside a password.
+        let named = format!("pass{c}word: Rm4{c}vexed9 ok");
+        missed.extend(wrong(Kind::Password, &named, &format!("pass{c}word:  ok")));
+        let phrase = format!("my social{c} security number is 123{c}456789 ok");
+        missed.extend(wrong(
+            Kind::NationalIdentityNumber,
+            &phrase,
+            &format!("my social{c} security number is  ok"),
+        ));
+    }
+    assert!(missed.is_empty(), "{}: {missed:#?}", missed.len());
+}
+
+#[test]
+fn a_value_twice_one_with_invisible_characters_is_one_detail() {
+    use crate::conductor::privacy::invisible::SAMPLES;
+    for c in SAMPLES {
+        let text = format!("card 4111 1111 1111 1111, again 41{c}11 1111 1111 1111 end");
+        let hits = locate_all(&text);
+        let keys: Vec<String> = hits
+            .iter()
+            .map(|h| same_detail_key(h.kind, &text[h.start..h.end]))
+            .collect();
+        assert_eq!(hits.len(), 2, "{text:?}");
+        assert_eq!(keys[0], keys[1], "{text:?}");
+        assert!(hits.iter().any(|h| text[h.start..h.end].contains(c)));
+    }
+}
+
+#[test]
+fn a_saved_fact_with_invisible_characters_is_held() {
+    use crate::conductor::privacy::invisible::SAMPLES;
+    for c in SAMPLES {
+        let card = format!("4111{c}1111{c}1111{c}1111");
+        assert_eq!(
+            held("colour", &card, None).unwrap().kind,
+            Some(Kind::CardNumber),
+            "{card:?}"
+        );
+        let label = format!("pass{c}word");
+        assert_eq!(
+            held(&label, "tulip", None).and_then(|h| h.kind),
+            Some(Kind::Password),
+            "{label:?}"
+        );
+    }
+}
+
+#[test]
+fn invisible_characters_anywhere_cut_no_character() {
+    use crate::conductor::privacy::invisible::SAMPLES;
+    let mut rng = Rng(1088);
+    let bits = [
+        "4111", "1111", "123", "45", "6789", "GB82", "WEST", "PIN", "is", ":", "passport",
+        "number", "password", " ", "-", ".", "\"", "\u{e9}", "\u{20ac}", "\u{3000}",
+    ];
+    for _ in 0..20_000 {
+        let text: String = (0..2 + rng.next(30))
+            .map(|_| {
+                let c = SAMPLES[rng.next(SAMPLES.len() as u64) as usize];
+                let bit = rng.pick(&bits);
+                if rng.next(2) == 0 {
+                    format!("{bit}{c}")
+                } else {
+                    format!("{c}{bit}")
+                }
+            })
+            .collect();
+        assert_same_verdict(&text);
+        for h in locate_all(&text) {
+            assert!(text.get(h.start..h.end).is_some(), "{text:?}");
+        }
     }
 }
 
@@ -1362,5 +1457,180 @@ fn a_saved_fact_with_unusual_spaces_is_held() {
             Some(Kind::CardNumber),
             "{card:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// items.id=1087 P1: white space outside a number counts like a plain space
+// ---------------------------------------------------------------------------
+
+/// (kind, sentence with "_" where the space under test stands, what taking the
+/// value out leaves, with the same "_")
+const SPACED_WORDS: [(Kind, &str, &str); 16] = [
+    // Rider 2026-12-26 18:38: a passphrase after an NBSP, taken whole.
+    (
+        Kind::Password,
+        "password: sunflower_meadow_river",
+        "password: ",
+    ),
+    (Kind::Password, "password_is_hunter2x ok", "password_is_ ok"),
+    (
+        Kind::Password,
+        "the_password_was_Rm4vexed9 ok",
+        "the_password_was_ ok",
+    ),
+    (
+        Kind::Password,
+        "password_to_Harbour2031lamp ok",
+        "password_to_ ok",
+    ),
+    (
+        Kind::Password,
+        "The password is \"the_quick_brown_fox\" ok",
+        "The password is \"\" ok",
+    ),
+    (
+        Kind::Password,
+        "My_passphrase_is_correct_horse_battery_staple.",
+        "My_passphrase_is_.",
+    ),
+    (
+        Kind::Password,
+        "the_passcode_is_purple_elephant_dancing",
+        "the_passcode_is_",
+    ),
+    (Kind::Pin, "my_PIN_is_4821 ok", "my_PIN_is_ ok"),
+    (
+        Kind::NationalIdentityNumber,
+        "my_social_security_number_is_123456789 ok",
+        "my_social_security_number_is_ ok",
+    ),
+    (
+        Kind::DriversLicence,
+        "driving_licence_number_123456789 ok",
+        "driving_licence_number_ ok",
+    ),
+    (
+        Kind::DriversLicence,
+        "my_driver's_licence_is_D1234567 ok",
+        "my_driver's_licence_is_ ok",
+    ),
+    (
+        Kind::Passport,
+        "12345678_is_my_passport_number",
+        "_is_my_passport_number",
+    ),
+    (
+        Kind::Passport,
+        "12345678,_which_is_my_passport_number",
+        ",_which_is_my_passport_number",
+    ),
+    (
+        Kind::NationalId,
+        "My_national_ID_number_is_123456789 ok",
+        "My_national_ID_number_is_ ok",
+    ),
+    (
+        Kind::BankAccount,
+        "My_bank_account_number_is_1234567890 ok",
+        "My_bank_account_number_is_ ok",
+    ),
+    (
+        Kind::SecurityCode,
+        "the_card_security_code_is_123 ok",
+        "the_card_security_code_is_ ok",
+    ),
+];
+
+#[test]
+fn every_space_counts_like_a_plain_one_between_words() {
+    let mut missed = Vec::new();
+    for sp in inline_spaces() {
+        for (kind, template, want) in SPACED_WORDS {
+            // A tab or '\r' ends a PIN's line.
+            if kind == Kind::Pin && matches!(sp, '\t' | '\r') {
+                continue;
+            }
+            // A lone '\r' ends the line of a passphrase of plain words (below).
+            let inside = template.matches('_').count() - want.matches('_').count();
+            if sp == '\r' && inside > 0 && !template.contains('"') {
+                continue;
+            }
+            let text = spaced(template, &[sp]);
+            missed.extend(wrong(kind, &text, &spaced(want, &[sp])));
+        }
+    }
+    assert!(missed.is_empty(), "{}: {missed:#?}", missed.len());
+}
+
+#[test]
+fn ordinary_sentences_with_unusual_spaces_raise_nothing() {
+    let mut raised = Vec::new();
+    for sp in inline_spaces() {
+        for sentence in ORDINARY_ABOUT_SECRETS {
+            let text = sentence.replace(' ', &sp.to_string());
+            if !check_document(&text).is_empty() {
+                raised.push(text);
+            }
+        }
+    }
+    assert!(raised.is_empty(), "{}: {raised:#?}", raised.len());
+}
+
+#[test]
+fn a_full_stop_and_an_unusual_space_end_the_thought() {
+    for sp in inline_spaces() {
+        // As with a plain space, the passport number of the next sentence is not
+        // named by the word before the full stop.
+        let plain = "I lost my passport. 12345678 was the ticket.";
+        let text = plain.replace(' ', &sp.to_string());
+        assert_eq!(
+            check_document(&text).count(Kind::Passport),
+            check_document(plain).count(Kind::Passport),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn a_passphrase_stays_on_its_line_after_a_carriage_return() {
+    let text = "password: sunflower\rmeadow river";
+    assert_eq!(without_hits(text), "password: \rmeadow river");
+}
+
+#[test]
+fn a_fact_label_with_unusual_spaces_names_its_kind() {
+    for sp in inline_spaces() {
+        let label = format!("social{sp}security");
+        assert_eq!(
+            held(&label, "123456789", None).and_then(|h| h.kind),
+            Some(Kind::NationalIdentityNumber),
+            "{label:?}"
+        );
+    }
+}
+
+#[test]
+fn the_pass_marks_hold_with_unusual_spaces_between_words() {
+    // The document pass marks, with every space of each letter another kind.
+    for sp in ['\u{a0}', '\u{3000}', '\u{2009}'] {
+        let swap = |text: &str| text.replace(' ', &sp.to_string());
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut missed = Vec::new();
+        for kind in Kind::ALL {
+            for sentence in positives(kind, &mut rng) {
+                let text = swap(&letter(&mut rng, Some(&sentence)));
+                if check_document(&text).count(kind) == 0 {
+                    missed.push(format!("{}: {sentence:?}", kind.id()));
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{sp:?} {}: {missed:#?}", missed.len());
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        for _ in 0..1000 {
+            let text = swap(&letter(&mut rng, None));
+            let found = check_document(&text);
+            assert!(found.is_empty(), "{sp:?} {found:?}\n{text}");
+        }
     }
 }

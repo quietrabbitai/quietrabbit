@@ -75,12 +75,12 @@ function typingFor(providerId: string, popup: boolean, field: (to: PaneField) =>
         popup
           ? commands.forwardPopupKey(providerId, type, keyCode, code, character, modifiers)
           : commands.forwardPaneKey(providerId, type, keyCode, code, character, modifiers),
-      )
+      'typed')
     },
     text(step: TextInput) {
       sendInput(() =>
         popup ? commands.forwardPopupText(providerId, step) : commands.forwardPaneText(providerId, step),
-      )
+      'typed')
     },
   })
 }

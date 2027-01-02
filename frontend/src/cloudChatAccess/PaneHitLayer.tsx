@@ -228,7 +228,7 @@ export function PaneHitLayer({ rects, labels, covered }: PaneHitLayerProps) {
               detail,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            ))
+            ), 'typed')
           }}
           onContextMenu={(e) => {
             // items.id=379: without this, a right-click still reaches CEF
@@ -258,7 +258,7 @@ export function PaneHitLayer({ rects, labels, covered }: PaneHitLayerProps) {
               e.nativeEvent.detail || 1,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            ))
+            ), 'typed')
           }}
           onPointerCancel={(e) => {
             flushPendingMove(providerId)
@@ -274,7 +274,7 @@ export function PaneHitLayer({ rects, labels, covered }: PaneHitLayerProps) {
               down.detail,
               e.nativeEvent.buttons,
               domModifiers(e.nativeEvent),
-            ))
+            ), 'typed')
           }}
           onPointerMove={(e) => {
             scheduleMove(

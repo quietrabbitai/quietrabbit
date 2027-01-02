@@ -10,3 +10,16 @@
   font-size: var(--text-lg);
   color: var(--heading);
 }
+
+/* items.id=696: one panel's notice; the rest of the screen stays. */
+.panel-error {
+  margin: 12px;
+  padding: 16px;
+  max-width: 32em;
+  color: var(--text);
+}
+
+.panel-error__title {
+  font-weight: 600;
+  color: var(--heading);
+}

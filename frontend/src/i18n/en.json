@@ -4,6 +4,11 @@
     "body": "What you had saved is still there. Text you had typed and not sent may be lost.",
     "reload": "Reload"
   },
+  "panelError": {
+    "title": "This part of the screen failed to draw.",
+    "body": "The rest of the screen still works. Text typed here and not sent may be lost.",
+    "retry": "Try again"
+  },
   "auth": {
     "createAccount": {
       "heading": "Create your account",
@@ -927,7 +932,8 @@
       "errorNotWaiting": "This search is no longer waiting. Nothing was sent. Ask again to search.",
       "errorRecordFailed": "Quiet Rabbit could not record this search, so it was not sent.",
       "errorTooLong": "This search is too long. Shorten it to 500 characters or fewer.",
-      "errorEmpty": "Type something to search for."
+      "errorEmpty": "Type something to search for.",
+      "keptEdit": "Your edited search, kept here so that you can use it again:"
     },
     "activeBoardPane": {
       "loadError": "Could not load the board: {{message}}",
@@ -1026,6 +1032,8 @@
       "loadingProviders": "Loading providers…",
       "providerError": "Could not load providers: {{message}}",
       "openError": "Could not open pane(s): {{message}}",
+      "inputLost": "Something you typed or clicked did not reach the Cloud Chat page. Check the page before you go on.",
+      "inputLostDismiss": "Dismiss",
       "contentEmptyPrompt": "Select a provider to start a Cloud Chat.",
       "contentCloseButton": "Close this session",
       "popupCloseButton": "Close popup",
