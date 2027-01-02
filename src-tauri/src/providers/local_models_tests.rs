@@ -22,7 +22,7 @@ fn the_shipped_file_reads_and_holds_todays_names() {
     assert_eq!(m.num_ctx("llama3.2:3b"), Some(4096));
     assert_eq!(m.num_ctx("llama3.1:8b"), Some(8192));
     assert_eq!(m.num_ctx("qwen2.5:7b"), Some(8192));
-    assert_eq!(m.num_ctx("gemma4:12b"), Some(8192));
+    assert_eq!(m.num_ctx("gemma4:12b-it-q4_K_M"), Some(8192));
     assert_eq!(m.num_ctx("not-a-model:1b"), None);
     assert_eq!(m.judges, ["llama3.1:8b", "qwen2.5:7b"]);
     assert_eq!(
@@ -84,6 +84,28 @@ fn the_curated_set_is_the_models_the_file_uses() {
     let mut curated = crate::providers::curated_models::CURATED_LOCAL_MODEL_TAGS.to_vec();
     curated.sort_unstable();
     assert_eq!(used, curated);
+}
+
+/// Why web search offers would stop for the chat role's model, if they would.
+fn web_search_would_stop(m: &LocalModels) -> Option<String> {
+    let chat = m.for_task("generic");
+    (!m.web_search_calibrated.iter().any(|t| t == chat)).then(|| {
+        format!(
+            "web search offers would stop for the chat model {chat}: it is not in \
+             web_search_calibrated (block_data/local_models.json). Calibrate it first."
+        )
+    })
+}
+
+/// Jason, 2027-01-02 (items.id=753): changing the chat model must not turn web
+/// search off unnoticed.
+#[test]
+fn the_chat_model_is_calibrated_for_web_search() {
+    assert_eq!(web_search_would_stop(&bundled().unwrap()), None);
+    // The check notices another chat model.
+    let text = changed(r#""chat": "llama3.1:8b""#, r#""chat": "qwen2.5:7b""#);
+    let stops = web_search_would_stop(&LocalModels::parse(&text).unwrap());
+    assert!(stops.is_some_and(|why| why.contains("qwen2.5:7b")));
 }
 
 #[test]
