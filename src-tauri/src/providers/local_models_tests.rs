@@ -101,7 +101,7 @@ fn web_search_would_stop(m: &LocalModels) -> Option<String> {
 /// search off unnoticed.
 #[test]
 fn the_chat_model_is_calibrated_for_web_search() {
-    assert_eq!(web_search_would_stop(&bundled().unwrap()), None);
+    assert_eq!(web_search_would_stop(bundled().unwrap()), None);
     // The check notices another chat model.
     let text = changed(r#""chat": "llama3.1:8b""#, r#""chat": "qwen2.5:7b""#);
     let stops = web_search_would_stop(&LocalModels::parse(&text).unwrap());
