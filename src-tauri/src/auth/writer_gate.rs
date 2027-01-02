@@ -1960,11 +1960,12 @@ mod tests {
         ),
         (
             "commands/ingest.rs::extract_text",
-            "items.id=837: the non-Linux in-process fallback (until items.id=838). It is awaited \
+            "items.id=837/838: the in-process fallback of targets other than Linux, Windows and \
+             macOS (none is built for Release 1). It is awaited \
              inline by store_ingested_document, which holds the Ingest lease across the whole \
              call. It only parses in-memory bytes and writes nothing, so a blocking thread that \
-             outlives the lease after a timeout touches no store. The Linux path spawns a child \
-             process, not a task.",
+             outlives the lease after a timeout touches no store. The Linux, Windows and macOS \
+             path spawns a child process, not a task.",
         ),
         (
             "cloud_chat_gpu_pane/session_hygiene.rs::install",

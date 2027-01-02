@@ -74,18 +74,19 @@ use crate::providers::types::{GenerateOptions, GenerateRequest};
 /// it here only (the user-facing strings below say "100 MB"). Peak memory at
 /// the cap is about 3x this for a text file (the shared bytes, plus the
 /// ciphertext and assembled file bytes of ingest_blob's seal step). What the
-/// PDF/DOCX parsers expand it to is not counted here: on Linux that happens in
-/// a child process under a memory cap (doc_parse.rs, items.id=837), which is
-/// still unbounded on other targets until items.id=838.
+/// PDF/DOCX parsers expand it to is not counted here: on Linux, Windows and
+/// macOS that happens in a child process under a memory cap (doc_parse.rs,
+/// items.id=837 and 838).
 const MAX_INGEST_BYTES: u64 = 100 * 1024 * 1024;
 
 /// How long the command waits for PDF/DOCX text extraction before it stores the
 /// document without a text mirror (items.id=664). Under writer_gate's
 /// COMMAND_DRAIN_CEILING (30 s) because the ingest lease is held across the
-/// wait. On Linux this is the child's wall clock (items.id=837): at the limit
-/// the child's whole process group is killed and reaped, so a hung parser
-/// holds neither a thread nor memory afterwards. Other targets still only stop
-/// the WAIT and leave the blocking thread running (items.id=838).
+/// wait. On Linux, Windows and macOS this is the child's wall clock
+/// (items.id=837, 838): at the limit the child (its process group, or its job
+/// on Windows) is killed and reaped, so a hung parser holds neither a thread nor
+/// memory afterwards. Any other target only stops the WAIT and leaves the
+/// blocking thread running.
 const EXTRACTION_TIMEOUT: Duration = Duration::from_secs(20);
 const _: () = assert!(
     EXTRACTION_TIMEOUT.as_secs() < crate::auth::writer_gate::COMMAND_DRAIN_CEILING.as_secs(),
@@ -176,9 +177,10 @@ async fn open_regular_file(path: &Path, cap: u64) -> Result<(tokio::fs::File, u6
 /// Waits for a blocking task for at most `limit`. None on timeout or when the
 /// task failed. A timeout drops the handle, which detaches the task: it keeps
 /// running (see EXTRACTION_TIMEOUT). Only the in-process fallback of targets
-/// without child limits uses it (items.id=838); on Linux extraction is a child
-/// process that is killed instead.
-#[cfg(not(target_os = "linux"))]
+/// without child limits uses it; on Linux, Windows and macOS extraction is a
+/// child process that is killed instead (items.id=837, 838). Compiled for tests
+/// everywhere, so its tests still run.
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos", windows))))]
 async fn await_bounded<T>(handle: tokio::task::JoinHandle<T>, limit: Duration) -> Option<T> {
     match tokio::time::timeout(limit, handle).await {
         Ok(joined) => joined.ok(),
@@ -433,9 +435,10 @@ async fn extract_mirror(path: &Path, bytes: &Arc<Vec<u8>>) -> Extraction {
 #[cfg(test)]
 static PARSE_IN_PROCESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Linux: the parser runs in a child process of this binary under a memory cap,
-/// a CPU limit and a wall-clock kill (doc_parse.rs, items.id=837).
-#[cfg(target_os = "linux")]
+/// Linux, Windows and macOS: the parser runs in a child process of this binary
+/// under a memory cap, a CPU limit and a wall-clock kill (doc_parse.rs,
+/// items.id=837 and 838).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 async fn extract_text(kind: DocumentKind, bytes: &Arc<Vec<u8>>) -> Result<String, String> {
     // A test binary has no parse mode to start.
     #[cfg(test)]
@@ -451,10 +454,9 @@ async fn extract_text(kind: DocumentKind, bytes: &Arc<Vec<u8>>) -> Result<String
     .map_err(|e| e.to_string())
 }
 
-/// Other targets keep the in-process parser until their child limits exist
-/// (items.id=838: a Job Object on Windows, an allocator cap on macOS). Not
-/// isolated: a hostile file can still exhaust this process.
-#[cfg(not(target_os = "linux"))]
+/// Any other target keeps the in-process parser (none is built for Release 1).
+/// Not isolated: a hostile file can still exhaust this process.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 async fn extract_text(kind: DocumentKind, bytes: &Arc<Vec<u8>>) -> Result<String, String> {
     let bytes = Arc::clone(bytes);
     let extraction =
@@ -1056,7 +1058,6 @@ mod tests {
 
     // -- bounded wait on extraction (items.id=664) ---------------------------
 
-    #[cfg(not(target_os = "linux"))]
     mod bounded_tests {
         use super::*;
 

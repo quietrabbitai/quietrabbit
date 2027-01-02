@@ -8,8 +8,8 @@
 // absent or any call fails, the result is simply "no NVML GPUs" and the
 // caller degrades to Unknown; never an error.
 //
-// Kept platform-neutral on purpose: items.id=608 (Windows) can reuse
-// `query()` with "nvml.dll". NOT verified against real NVIDIA hardware in
+// Platform-neutral on purpose: items.id=608 (Windows) calls `query()` with
+// "nvml.dll", which loads from System32 only (open_library). NOT verified against real NVIDIA hardware in
 // items.id=606 (no NVIDIA machine available) -- the pure conversion logic is
 // fixture-tested, the FFI itself is not.
 
@@ -18,7 +18,35 @@ use std::ffi::{c_char, c_int, c_uint, c_void};
 use super::support_table;
 use super::{GpuInfo, GpuVendor};
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const NVML_LIB_LINUX: &str = "libnvidia-ml.so.1";
+
+/// Windows (items.id=608): the driver puts nvml.dll in System32, and it is
+/// loaded from there only (ruled 2026-12-19), never from the app's folder,
+/// the working directory or PATH.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const NVML_LIB_WINDOWS: &str = "nvml.dll";
+
+/// Opens the NVML library. On Windows the search is System32 only.
+///
+/// # Safety
+/// Loading a library runs its initialisers; callers name only the system's
+/// NVML library.
+unsafe fn open_library(lib_name: &str) -> Option<libloading::Library> {
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        // SAFETY: as this function's own contract.
+        unsafe { Library::load_with_flags(lib_name, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            .ok()
+            .map(Into::into)
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: as this function's own contract.
+        unsafe { libloading::Library::new(lib_name) }.ok()
+    }
+}
 
 /// NVML-shaped raw values for one device, before conversion to GpuInfo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +94,7 @@ pub fn query(lib_name: &str) -> Vec<NvmlDevice> {
     // checked; the library handle outlives all function pointers (they are
     // only used inside this function, before `lib` drops).
     unsafe {
-        let Ok(lib) = libloading::Library::new(lib_name) else {
+        let Some(lib) = open_library(lib_name) else {
             return Vec::new();
         };
         let (Ok(init), Ok(shutdown), Ok(count), Ok(by_index), Ok(name), Ok(mem), Ok(cc)) = (
@@ -147,6 +175,23 @@ mod tests {
         });
         assert_eq!(g.architecture.as_deref(), Some("sm_37"));
         assert_eq!(g.usable_by_ollama, OllamaUsability::Unusable);
+    }
+
+    /// items.id=608, ruled 2026-12-19: nvml.dll is loaded from System32
+    /// only. The Windows branch cannot run here, so its source is checked.
+    #[test]
+    fn windows_loads_nvml_from_system32_only() {
+        let source = include_str!("nvml.rs");
+        let body = source
+            .split("unsafe fn open_library")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("open_library");
+        let windows = body.split("#[cfg(not(windows))]").next().unwrap();
+        assert!(windows.contains("#[cfg(windows)]"));
+        assert!(windows.contains("load_with_flags(lib_name, LOAD_LIBRARY_SEARCH_SYSTEM32)"));
+        assert!(!windows.contains("Library::new"));
+        assert_eq!(NVML_LIB_WINDOWS, "nvml.dll");
     }
 
     #[test]

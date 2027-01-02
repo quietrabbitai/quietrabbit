@@ -77,15 +77,28 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
 
+// The macOS reader's rules, compiled for tests on every OS (items.id=609).
+#[cfg(any(target_os = "macos", test))]
+mod apple_parse;
+// The Windows reader's rules, compiled for tests on every OS (items.id=608).
+#[cfg(any(windows, test))]
+mod dxgi_parse;
 #[cfg(target_os = "linux")]
 mod linux;
-// Only the Linux backend uses these so far; they stay compiled everywhere so
-// the Windows backend can reuse them (items.id=608). Unused, not dead, off
-// Linux (items.id=798).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(target_os = "macos")]
+mod macos;
+// The Linux and Windows backends use NVML, and every reader uses the support
+// table; they stay compiled everywhere. Unused, not dead, elsewhere
+// (items.id=798).
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod nvml;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos")),
+    allow(dead_code)
+)]
 mod support_table;
+#[cfg(windows)]
+mod windows;
 
 const CACHE_KEY_PROFILE: &str = "hardware_profile_json";
 const CACHE_KEY_DETECTED_AT: &str = "hardware_profile_detected_at";
@@ -180,7 +193,9 @@ pub struct GpuInfo {
     pub name: Option<String>,
     /// "gfx1032" (AMD), "sm_86" (NVIDIA), ... None when not determinable.
     pub architecture: Option<String>,
-    /// Shares system RAM (APU / unified memory): vram_mb is None for these.
+    /// Shares system RAM (APU / unified memory): vram_mb is None for these,
+    /// except Apple Silicon, whose vram_mb is Metal's working-set budget
+    /// (items.id=609, ruled 2026-12-19).
     pub is_integrated: bool,
     /// Dedicated VRAM in decimal megabytes (same unit as ram_mb; specta
     /// forbids u64 across IPC). None when unknown or shared with system RAM.
@@ -257,9 +272,9 @@ pub struct BackendReading {
     pub gaps: Vec<GpuReadingGap>,
 }
 
-/// Per-OS GPU backend. Linux is implemented (items.id=606); Windows
-/// (items.id=608) and macOS (items.id=609) implement this and replace the
-/// no-op backend below. Backends return only what they can verify, plus a gap
+/// Per-OS GPU backend: Linux (items.id=606), Windows (items.id=608, DXGI and
+/// NVML) and macOS (items.id=609, Metal). Other OSes get the no-op backend
+/// below. Backends return only what they can verify, plus a gap
 /// for what they could not read; vendors they miss fall back to a
 /// wgpu-derived Unknown entry.
 pub trait GpuBackend {
@@ -270,9 +285,9 @@ pub trait GpuBackend {
 /// supplies presence-only entries with usable_by_ollama = Unknown, and the
 /// reading is not Complete when an adapter was seen (so it is not cached for
 /// good, and a build with a reader re-detects).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 struct NoopBackend;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 impl GpuBackend for NoopBackend {
     fn probe(&self, hints: &[AdapterHint]) -> BackendReading {
         noop_reading(hints)
@@ -280,7 +295,10 @@ impl GpuBackend for NoopBackend {
 }
 
 /// NoopBackend's reading, platform-neutral so Linux tests cover it.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(
+    any(target_os = "linux", windows, target_os = "macos"),
+    allow(dead_code)
+)]
 fn noop_reading(hints: &[AdapterHint]) -> BackendReading {
     BackendReading {
         gpus: Vec::new(),
@@ -296,13 +314,24 @@ fn noop_reading(hints: &[AdapterHint]) -> BackendReading {
 fn platform_backend() -> impl GpuBackend {
     linux::LinuxBackend
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn platform_backend() -> impl GpuBackend {
+    windows::WindowsBackend
+}
+#[cfg(target_os = "macos")]
+fn platform_backend() -> impl GpuBackend {
+    macos::MacBackend
+}
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 fn platform_backend() -> impl GpuBackend {
     NoopBackend
 }
 
 /// Decimal megabytes, matching ram_mb's unit. None if it overflows u32.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos")),
+    allow(dead_code)
+)]
 pub(crate) fn bytes_to_mb(bytes: u64) -> Option<u32> {
     u32::try_from(bytes / 1_000_000).ok()
 }
@@ -671,7 +700,7 @@ mod tests {
         let fixture = fixture_profile();
         store_profile(&pool, &fixture).await;
 
-        let reused = get_or_detect(&pool).await;
+        let reused = detect_in_own_session(&pool).await;
         assert_eq!(reused.ram_mb, fixture.ram_mb);
         assert_eq!(reused.cpu_cores, fixture.cpu_cores);
         assert_eq!(reused.primary_gpu, fixture.primary_gpu);
@@ -716,7 +745,7 @@ mod tests {
         // panicking on empty-string JSON parse -- runs against this
         // machine's real hardware, so only RAM/CPU (always present) are
         // asserted, not any specific GPU outcome.
-        let profile = get_or_detect(&pool).await;
+        let profile = detect_in_own_session(&pool).await;
         assert!(profile.ram_mb > 0);
         assert!(profile.cpu_cores > 0);
 
@@ -724,6 +753,15 @@ mod tests {
             Some(v) => std::env::set_var("QR_DATA_ROOT", v),
             None => std::env::remove_var("QR_DATA_ROOT"),
         }
+    }
+
+    /// get_or_detect as at an app start: with a memo of its own. The real one
+    /// (SESSION_PROFILE) is shared by every test of the process, so where the
+    /// reading is not Complete (an OS or a runner with no reader) the first test
+    /// fills it and the others get its profile, with nothing stored in their pool.
+    async fn detect_in_own_session(pool: &sqlx::SqlitePool) -> HardwareProfile {
+        let memo = tokio::sync::Mutex::const_new(None);
+        get_or_detect_with(pool, &memo, detect).await
     }
 
     async fn pool_for_cache_test() -> sqlx::SqlitePool {
@@ -763,7 +801,7 @@ mod tests {
         )
         .await;
 
-        let profile = get_or_detect(&pool).await;
+        let profile = detect_in_own_session(&pool).await;
         assert_eq!(profile.profile_version, PROFILE_VERSION);
         assert_ne!(profile.ram_mb, 17_179, "must be a fresh detection");
 
@@ -795,7 +833,7 @@ mod tests {
         stale.profile_version = PROFILE_VERSION + 1;
         put_raw_cache(&pool, &serde_json::to_string(&stale).unwrap()).await;
 
-        let profile = get_or_detect(&pool).await;
+        let profile = detect_in_own_session(&pool).await;
         assert_eq!(profile.profile_version, PROFILE_VERSION);
         assert_ne!(profile.ram_mb, stale.ram_mb);
 
