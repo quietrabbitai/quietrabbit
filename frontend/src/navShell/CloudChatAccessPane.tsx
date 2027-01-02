@@ -45,6 +45,7 @@ import { ChatPane } from '../chat/ChatPane'
 import { PLAIN_CHAT_FOCUS_ID } from '../chat/plainChat'
 import { chosenLabel, focusChatView, focusOfChat, storedAnswer } from '../focusScreen/focusChat'
 import { FocusSetUp, FocusSetUpError } from '../focusScreen/FocusSetUp'
+import { NewChatMenu } from '../focusScreen/NewChatMenu'
 import { useFocusChat } from '../focusScreen/useFocusChat'
 import { ChatHistoryList } from '../chat/ChatHistoryList'
 import { PersonaBox } from './persona/PersonaBox'
@@ -803,15 +804,7 @@ export function CloudChatAccessPane({
                     : t('focusScreen.close', { focus: focus.name })}
                 </button>
               )}
-              {personaId && (
-                <button
-                  type="button"
-                  className="chat-history-list__toggle"
-                  onClick={() => handleNewChat(PLAIN_CHAT_FOCUS_ID)}
-                >
-                  {t('navShell.cloudChatAccessPane.newChatButton')}
-                </button>
-              )}
+              {personaId && <NewChatMenu key={personaId} personaId={personaId} onStart={handleNewChat} />}
               {personaId && (
                 <ChatHistoryList
                   onOpenHistory={() => onOpenHistory({ personaId })}

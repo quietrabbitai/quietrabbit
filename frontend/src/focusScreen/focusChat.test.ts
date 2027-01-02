@@ -14,6 +14,7 @@ import {
   focusOfChat,
   mustAsk,
   setUpQuestion,
+  startable,
   storedAnswer,
 } from './focusChat.ts'
 import { launchErrorText } from './launchErrorText.ts'
@@ -25,6 +26,13 @@ assert.equal(focusOfChat(null), 'quiet-rabbit-chat')
 assert.equal(focusOfChat(createUnsentChat('p')), 'quiet-rabbit-chat')
 assert.equal(createUnsentChat('p').focus_id, null)
 assert.equal(focusOfChat(createUnsentChat('p', 'writing-assistant')), 'writing-assistant')
+
+// --- New chat offers a Focus that has a screen AND that the Persona has ---
+const has = (...ids: string[]) => ids.map((focus_id) => ({ focus_id }))
+assert.deepEqual(startable(has('quiet-rabbit-chat', 'cloud-chat', 'writing-assistant', 'research-and-buy')), [
+  'writing-assistant',
+])
+assert.deepEqual(startable(has('quiet-rabbit-chat', 'research-and-buy')), [])
 
 // --- set-up asks the choice question only, never how much care (D3) ---
 const option = (id: string, label: string) => ({ id, label, hint: '' })

@@ -1181,6 +1181,7 @@
     }
   },
   "focusScreen": {
+    "plainChat": "Chat",
     "start": "Start",
     "tryAgain": "Try again",
     "title": "{{focus}} · {{choice}}",

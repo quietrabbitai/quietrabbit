@@ -1,12 +1,21 @@
 // items.id=902: which Focus a chat belongs to, which Focuses a person can start,
 // and what holds the chat's messages back until "What are you writing?" is answered.
 // Pure, so a node test covers it (focusChat.test.ts).
-import type { ChatInfo, FocusLaunchConfig, LaunchQuestionView, LaunchState } from '../bindings.ts'
+import type { ChatInfo, FocusInfo, FocusLaunchConfig, LaunchQuestionView, LaunchState } from '../bindings.ts'
 import { PLAIN_CHAT_FOCUS_ID } from '../chat/plainChat.ts'
+
+/** The Focuses that have a screen. Any other is never offered, whatever the
+ *  Persona has. */
+export const FOCUSES_WITH_A_SCREEN: readonly string[] = ['writing-assistant']
 
 /** chats.focus_id: null is the plain chat. */
 export function focusOfChat(chat: Pick<ChatInfo, 'focus_id'> | null): string {
   return chat?.focus_id ?? PLAIN_CHAT_FOCUS_ID
+}
+
+/** The Focuses of a Persona that "New chat" offers, in the order above. */
+export function startable(personas: readonly Pick<FocusInfo, 'focus_id'>[]): string[] {
+  return FOCUSES_WITH_A_SCREEN.filter((id) => personas.some((f) => f.focus_id === id))
 }
 
 /** What set-up asks: the first choice question. How much care goes in is not asked
